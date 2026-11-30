@@ -633,6 +633,8 @@ pub fn dispatch(gpa: std.mem.Allocator, command: Dispatch) void {
 /// (`sendAfterHide`).
 pub fn batch(gpa: std.mem.Allocator, commands: []const Dispatch) void {
     os.assertMainThread();
+    // `layoutCommands` gives none when the window is already in place.
+    if (commands.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const texts = Dispatch.writeAll(
@@ -655,6 +657,8 @@ fn batchWith(
     flush_queued: *const fn () void,
     send_direct: *const fn (std.mem.Allocator, []const []const u8) void,
 ) void {
+    // Nothing to send: no idle source for it either.
+    if (commands.len == 0) return;
     if (!dispatch_queue.append(commands)) {
         // Flush queued commands first so the oversized batch never overtakes them.
         if (dispatch_queue.len > 0) {
@@ -713,8 +717,9 @@ const DispatchQueue = struct {
     idle_source: c_uint = 0,
 
     /// Appends `commands`; false when they do not fit, and then nothing of
-    /// them was queued.
+    /// them was queued. None leaves the queue as it was, even empty.
     fn append(queue: *DispatchQueue, commands: []const []const u8) bool {
+        if (commands.len == 0) return true;
         var writer: std.Io.Writer = .fixed(queue.buffer[queue.len..]);
         for (commands) |command| {
             const empty = queue.len + writer.end == 0;
@@ -1393,6 +1398,44 @@ test "batch flushes queued commands before overflowing and afterFocusChange upda
     try testing.expect(focus_waiter.timer_source != first_timer);
     focus_waiter.fire();
     try testing.expectEqual(@as(usize, 2), Seen.ctx);
+}
+
+test "no commands leave the queue empty and schedule nothing (MYP-641)" {
+    dispatch_queue.cancelIdle();
+    dispatch_queue.len = 0;
+    defer {
+        dispatch_queue.cancelIdle();
+        dispatch_queue.len = 0;
+    }
+
+    const Stub = struct {
+        var calls: usize = 0;
+        fn flush() void {
+            calls += 1;
+        }
+        fn direct(_: std.mem.Allocator, _: []const []const u8) void {
+            calls += 1;
+        }
+    };
+
+    // An empty queue used to fail append's prefix assert.
+    try testing.expect(dispatch_queue.append(&.{}));
+    try testing.expectEqual(@as(usize, 0), dispatch_queue.len);
+
+    batchWith(testing.allocator, &.{}, &Stub.flush, &Stub.direct);
+    try testing.expectEqual(@as(usize, 0), dispatch_queue.len);
+    try testing.expectEqual(@as(c_uint, 0), dispatch_queue.idle_source);
+    try testing.expectEqual(@as(usize, 0), Stub.calls);
+
+    // A queue that holds commands keeps them as they were.
+    try testing.expect(dispatch_queue.append(&.{"exit"}));
+    const queued = dispatch_queue.len;
+    try testing.expect(dispatch_queue.append(&.{}));
+    try testing.expectEqualStrings(
+        batch_prefix ++ dispatch_keyword ++ "exit",
+        dispatch_queue.buffer[0..queued],
+    );
+    try testing.expectEqual(queued, dispatch_queue.len);
 }
 
 test "isAllOk accepts concatenated ok replies and rejects errors" {
