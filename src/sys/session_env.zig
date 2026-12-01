@@ -187,37 +187,106 @@ fn withoutFolder(arena: std.mem.Allocator, search_path: []const u8, folder: []co
     return kept.items;
 }
 
+const hypr_entries_max = 256;
+
 /// The Hyprland instances under `runtime_dir`/hypr that answer on their
-/// socket. In `arena`.
+/// socket and belong to the current user (refusing symlinks and foreign
+/// sockets). In `arena`.
 pub fn liveInstances(arena: std.mem.Allocator, runtime_dir: []const u8) []const Instance {
+    const my_uid = linux.getuid();
     const hypr_dir = std.fmt.allocPrintSentinel(arena, "{s}/hypr", .{runtime_dir}, 0) catch return &.{};
-    const folders = os.subdirs(arena, hypr_dir, &anyFolder);
+    const hypr_fd = os.openDirNoFollow(hypr_dir.ptr) catch return &.{};
+    defer os.close(hypr_fd);
+    if (!isOwnedType(hypr_fd, "", linux.AT.EMPTY_PATH, linux.S.IFDIR, my_uid)) return &.{};
+
+    var iter: os.DirIter = .{ .fd = hypr_fd };
     var live: std.ArrayList(Instance) = .empty;
-    for (folders) |signature| {
-        const socket_path = std.fmt.allocPrint(arena, "{s}/{s}/.socket.sock", .{ hypr_dir, signature }) catch break;
+    var entries_seen: usize = 0;
+    while (iter.next() catch null) |entry| {
+        if (entries_seen >= hypr_entries_max) break;
+        entries_seen += 1;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        var name_buf: [256]u8 = undefined;
+        const name_z = std.mem.printSentinel(&name_buf, "{s}", .{entry.name}, 0) catch continue;
+        const sig_res = linux.openat(
+            hypr_fd,
+            name_z.ptr,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        );
+        if (linux.errno(sig_res) != .SUCCESS) continue;
+        const sig_fd: i32 = @intCast(sig_res);
+        defer os.close(sig_fd);
+        if (!isOwnedType(sig_fd, "", linux.AT.EMPTY_PATH, linux.S.IFDIR, my_uid)) continue;
+
+        const socket_path = std.fmt.allocPrint(
+            arena,
+            "{s}/{s}/.socket.sock",
+            .{ hypr_dir, entry.name },
+        ) catch break;
         switch (os.unix.open(socket_path, .{})) {
-            .fd => |fd| os.close(fd),
-            // Alive, not answering now: still the compositor.
-            .busy => {},
+            .fd => |fd| {
+                const peer_uid = os.unix.peerUid(fd);
+                os.close(fd);
+                if (peer_uid != my_uid) continue;
+            },
+            // Alive, not answering now: still check socket ownership and type without following links.
+            .busy => if (!isOwnedType(
+                sig_fd,
+                ".socket.sock",
+                linux.AT.SYMLINK_NOFOLLOW,
+                linux.S.IFSOCK,
+                my_uid,
+            )) continue,
             .none => continue,
         }
-        const lock_path = std.fmt.allocPrintSentinel(arena, "{s}/{s}/hyprland.lock", .{ hypr_dir, signature }, 0) catch break;
-        var lock_buffer: [256]u8 = undefined;
-        // "<pid>\n<wayland socket>\n".
-        var lines = std.mem.splitScalar(u8, os.readHead(lock_path, &lock_buffer), '\n');
-        _ = lines.next();
-        const display = std.mem.trim(u8, lines.next() orelse "", " \t\r");
+        const signature = arena.dupe(u8, entry.name) catch break;
         live.append(arena, .{
             .signature = signature,
-            .wayland_display = if (display.len == 0) null else arena.dupe(u8, display) catch break,
+            .wayland_display = readWaylandDisplay(arena, sig_fd, my_uid),
             .started_s = startedSeconds(signature),
         }) catch break;
     }
     return live.items;
 }
 
-fn anyFolder(_: []const u8) bool {
-    return true;
+fn isOwnedType(dir_fd: i32, path: [*:0]const u8, flags: u32, file_type: u16, uid: u32) bool {
+    var stx: linux.Statx = undefined;
+    const res = linux.statx(dir_fd, path, flags, .{ .TYPE = true, .UID = true }, &stx);
+    if (linux.errno(res) != .SUCCESS) return false;
+    return stx.uid == uid and (stx.mode & linux.S.IFMT) == file_type;
+}
+
+fn readWaylandDisplay(arena: std.mem.Allocator, sig_fd: i32, uid: u32) ?[]const u8 {
+    const fd_res = linux.openat(
+        sig_fd,
+        "hyprland.lock",
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true },
+        0,
+    );
+    if (linux.errno(fd_res) != .SUCCESS) return null;
+    const fd: i32 = @intCast(fd_res);
+    defer os.close(fd);
+    if (!isOwnedType(fd, "", linux.AT.EMPTY_PATH, linux.S.IFREG, uid)) return null;
+    var lock_buffer: [256]u8 = undefined;
+    var total: usize = 0;
+    while (total < lock_buffer.len) {
+        const rest = lock_buffer[total..];
+        const bytes_read = linux.read(fd, rest.ptr, rest.len);
+        switch (linux.errno(bytes_read)) {
+            .SUCCESS => {
+                if (bytes_read == 0) break;
+                total += bytes_read;
+            },
+            .INTR => continue,
+            else => return null,
+        }
+    }
+    // "<pid>\n<wayland socket>\n".
+    var lines = std.mem.splitScalar(u8, lock_buffer[0..total], '\n');
+    _ = lines.next();
+    const display = std.mem.trim(u8, lines.next() orelse "", " \t\r");
+    return if (display.len == 0) null else arena.dupe(u8, display) catch null;
 }
 
 /// The start time in a signature (`<hash>_<unix seconds>_<random>`), 0 if
@@ -352,4 +421,62 @@ test "liveInstances: a runtime folder without Hyprland has none" {
     try testing.expectEqual(@as(usize, 0), liveInstances(arena_state.allocator(), "/nonexistent-lumen").len);
     try testing.expectEqual(@as(u64, 1795804276), startedSeconds(running.signature));
     try testing.expectEqual(@as(u64, 0), startedSeconds("nounderscore"));
+}
+
+fn bindListeningSocket(path: []const u8) !linux.fd_t {
+    const fd_res = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (os.unix.failed(fd_res)) |_| return error.SocketFailed;
+    const fd: linux.fd_t = @intCast(fd_res);
+    errdefer _ = linux.close(fd);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+    if (path.len >= addr.path.len) return error.PathTooLong;
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    const socklen: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
+    if (os.unix.failed(linux.bind(fd, @ptrCast(&addr), socklen)) != null) return error.BindFailed;
+    if (os.unix.failed(linux.listen(fd, 4)) != null) return error.ListenFailed;
+    return fd;
+}
+
+test "liveInstances rejects symlinks and accepts owned socket and hyprland.lock" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    try test_dir.write("target/real_1_1/hyprland.lock", "42\nwayland-7\n");
+    var sock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const target_sock = try test_dir.path(&sock_buf, "target/real_1_1/.socket.sock");
+    const listen_fd = try bindListeningSocket(target_sock);
+    defer _ = linux.close(listen_fd);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Symlinked `hypr` directory must be rejected.
+    var target_hypr_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const target_hypr = try test_dir.path(&target_hypr_buf, "target");
+    var link_hypr_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const link_hypr = try test_dir.path(&link_hypr_buf, "hypr");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_hypr, link_hypr)));
+    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute).len);
+    _ = linux.unlink(link_hypr);
+
+    // Symlinked instance subdirectory under a real `hypr` directory must be rejected.
+    try test_dir.mkdir("hypr");
+    var real_sig_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real_sig = try test_dir.path(&real_sig_buf, "target/real_1_1");
+    var sym_sig_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sym_sig = try test_dir.path(&sym_sig_buf, "hypr/sym_1_1");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(real_sig, sym_sig)));
+    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute).len);
+
+    // Owned real instance directory + owned listening socket + hyprland.lock is accepted.
+    try test_dir.write("hypr/ok_1795804276_9/hyprland.lock", "42\nwayland-7\n");
+    var ok_sock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const ok_sock = try test_dir.path(&ok_sock_buf, "hypr/ok_1795804276_9/.socket.sock");
+    const ok_fd = try bindListeningSocket(ok_sock);
+    defer _ = linux.close(ok_fd);
+    const got = liveInstances(arena, test_dir.absolute);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("ok_1795804276_9", got[0].signature);
+    try testing.expectEqualStrings("wayland-7", got[0].wayland_display.?);
 }

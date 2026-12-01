@@ -172,6 +172,7 @@ pub const Parser = struct {
         parser.offset += operator_len;
         parser.saw_operator = true;
         const exponent = try parser.parseUnary();
+        parser.percent_end = null;
         return std.math.pow(f64, base, exponent);
     }
 
@@ -232,7 +233,7 @@ pub const Parser = struct {
             const digits_start = parser.offset;
             parser.skipWhile(std.ascii.isAlphanumeric);
             const digits = parser.source[digits_start..parser.offset];
-            const integer = std.fmt.parseInt(i64, digits, radix) catch return error.Syntax;
+            const integer = std.fmt.parseInt(u64, digits, radix) catch return error.Syntax;
             // "0xff" alone is a calculation: its answer is 255.
             parser.saw_operator = true;
             return @floatFromInt(integer);

@@ -103,7 +103,11 @@ fn splitConversion(text: []const u8) ?Result {
         parser.skipSpaces();
         if (parser.offset != expression.len) continue;
 
-        const base = amount * source.factor + source.offset;
+        const scaled = amount * source.factor;
+        const base = Parser.cleanNearZero(
+            scaled + source.offset,
+            @max(@abs(scaled), @abs(source.offset)),
+        );
         const shifted = Parser.cleanNearZero(
             base - target.offset,
             @max(@abs(base), @abs(target.offset)),
@@ -585,4 +589,21 @@ test "small values, exact integers up to 2^53, and cancellation dust" {
     try std.testing.expectEqualStrings("2000", formatPlain(&plain_buf, short_ton.value));
     const metric_tonne = evaluate("1 tonne to kg").?;
     try std.testing.expectEqualStrings("1000", formatPlain(&plain_buf, metric_tonne.value));
+}
+
+test "exponent percentages, absolute zero Fahrenheit to Kelvin, and u64 hex/bin literals" {
+    var plain_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("20", formatPlain(&plain_buf, evaluate("10 + 10^100%").?.value));
+    try std.testing.expectEqualStrings("48", formatPlain(&plain_buf, evaluate("50 - 2^100%").?.value));
+    try std.testing.expectEqualStrings("55", formatPlain(&plain_buf, evaluate("50 - -10%").?.value));
+
+    const abs_zero = evaluate("-459.67 f to k").?;
+    try std.testing.expectEqualStrings("0", formatPlain(&plain_buf, abs_zero.value));
+
+    const hex_hi = evaluate("0x8000000000000000").?;
+    try std.testing.expectApproxEqRel(@as(f64, 9223372036854775808.0), hex_hi.value, 1e-12);
+    const hex_max = evaluate("0xffffffffffffffff").?;
+    try std.testing.expect(std.math.isFinite(hex_max.value) and hex_max.value > 1.8e19);
+    const bin_hi = evaluate("0b1000000000000000000000000000000000000000000000000000000000000000").?;
+    try std.testing.expectApproxEqRel(@as(f64, 9223372036854775808.0), bin_hi.value, 1e-12);
 }

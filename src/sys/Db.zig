@@ -230,10 +230,11 @@ fn makeRegularFilePrivate(path: [:0]const u8, create: bool) Error!void {
 }
 
 pub fn close(db: *Db) void {
-    const rc = c.sqlite3_close_v2(db.handle);
+    const rc = c.sqlite3_close(db.handle);
     if (rc != c.SQLITE_OK) {
         log.warn("close: {s}", .{c.sqlite3_errmsg(db.handle)});
         if (builtin.is_test) assert(false);
+        _ = c.sqlite3_close_v2(db.handle);
     }
     db.* = undefined;
 }

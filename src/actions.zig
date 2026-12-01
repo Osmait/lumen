@@ -10,6 +10,7 @@ const proc = @import("sys/proc.zig");
 const hypr = @import("sys/hypr.zig");
 const core = @import("core");
 const os = @import("os");
+const Apps = @import("providers/Apps.zig");
 const settings_mod = @import("settings.zig");
 const Settings = settings_mod.Settings;
 
@@ -105,7 +106,7 @@ fn settingOf(item: *const Item) item_mod.Setting {
 fn copyPath(item: *const Item) void {
     switch (item.action) {
         .app => |app_info| {
-            const desktop_app_info: *c.GDesktopAppInfo = @ptrCast(app_info);
+            const desktop_app_info = Apps.asDesktop(app_info) orelse return;
             const filename = c.g_desktop_app_info_get_filename(desktop_app_info) orelse return;
             copy(std.mem.span(filename));
         },
