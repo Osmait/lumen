@@ -57,8 +57,9 @@ const round_pairs_max = segment_pairs_max;
 /// Outcome of reading a document for indexing:
 /// - `text`: usable text is in `text` (indexed and searched)
 /// - `none`: permanently empty/unindexable for this version (missing, non-regular, binary, oversized)
-/// - `unavailable`: transient/permission read error; do not keep as an empty live doc
-pub const ReadOutcome = enum { text, none, unavailable };
+/// - `denied`: persistent permission denial (`EACCES`/`EPERM`); suppressed until metadata changes
+/// - `unavailable`: transient open/read error (`EMFILE`/`ENFILE`/`EIO`/`ReadFailed`); retried next listing
+pub const ReadOutcome = enum { text, none, denied, unavailable };
 
 /// Reads a document's text into `text` for indexing or verifying. Running out
 /// of memory is an error, never `.none`.
@@ -81,6 +82,8 @@ pub const TextReader = struct {
     /// `error.Cancelled` (a service shutting down does not wait for a full
     /// build, ~1 s and more for 49 k files).
     stop: ?*const std.atomic.Value(bool) = null,
+    /// When set, receives doc ids whose read failed persistently (`error.Access`).
+    denied: ?*std.ArrayList(u32) = null,
 
     fn stopped(reader: TextReader) bool {
         const stop = reader.stop orelse return false;
@@ -116,6 +119,7 @@ pub fn readPlain(
     // Not a plain open: the path may have become a FIFO since it was indexed.
     const fd = sys.openRegular(path_z) catch |err| switch (err) {
         error.NotFound, error.NotRegular, error.NameTooLong => return .none,
+        error.Access => return .denied,
         else => return .unavailable,
     };
     defer sys.close(fd);
@@ -520,6 +524,7 @@ fn segmentPairs(
 ) (std.mem.Allocator.Error || error{BadIndex})!void {
     assert(flags.len >= index.docs_count);
     for (segment.keys, 0..) |key, key_index| {
+        if (key > content_format.trigram_mask) return error.BadIndex;
         var reader: ListReader = .{
             .list_encoded = segment.listAt(key_index) orelse return error.BadIndex,
             .docs_count = index.docs_count,
@@ -552,6 +557,7 @@ fn indexDocs(
     unavailable: *std.ArrayList(u32),
 ) FileError!void {
     const gpa = sink.gpa;
+    if (text.denied) |denied_out| denied_out.clearRetainingCapacity();
     var pairs: std.ArrayList(u64) = .empty;
     defer pairs.deinit(gpa);
     var scratch: std.ArrayList(u64) = .empty;
@@ -584,7 +590,15 @@ fn indexDocs(
         pool.run(@min(tasks, round_end - round_start), &round, extractTask);
         if (round.out_of_memory.load(.acquire)) return error.OutOfMemory;
         for (outcomes[0 .. round_end - round_start], 0..) |outcome, offset| {
-            if (outcome == .unavailable) try unavailable.append(gpa, @intCast(round_start + offset));
+            const doc_id: u32 = @intCast(round_start + offset);
+            switch (outcome) {
+                .denied => {
+                    try unavailable.append(gpa, doc_id);
+                    if (text.denied) |denied_out| try denied_out.append(gpa, doc_id);
+                },
+                .unavailable => try unavailable.append(gpa, doc_id),
+                .text, .none => {},
+            }
         }
         // In doc order, which the stable radix sort turns into (key, doc).
         for (spans[0 .. round_end - round_start]) |span| {
@@ -1468,4 +1482,80 @@ test "content.idx truncated by another process while mapped: no crash, marked da
     for (0..mapped.docs_count) |doc| sum +%= mapped.path(@intCast(doc)).len;
     std.mem.doNotOptimizeAway(sum);
     try testing.expect(mapped.damaged());
+}
+
+test "segmentPairs rejects keys past trigram_mask instead of panicking in pairOf" {
+    const gpa = testing.allocator;
+    const bad_keys = [_]u32{content_format.trigram_mask + 1};
+    const offsets = [_]u32{ 0, 1 };
+    const postings = [_]u8{0};
+    const segment: Index.Segment = .{
+        .entry = .{
+            .keys_offset = header_size,
+            .keys_count = 1,
+            .offsets_offset = header_size,
+            .postings_offset = header_size,
+            .postings_size = 1,
+        },
+        .keys = &bad_keys,
+        .offsets = &offsets,
+        .postings = &postings,
+    };
+    var dummy = try smallIndex(gpa);
+    defer dummy.deinit(gpa);
+    const flags = try gpa.alloc(u8, dummy.docs_count);
+    defer gpa.free(flags);
+    @memset(flags, 0);
+    var out: std.ArrayList(u64) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(error.BadIndex, segmentPairs(gpa, &dummy, segment, flags, &out));
+}
+
+test "readPlain distinguishes .denied from .unavailable and indexDocs tracks only .denied" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var test_dir = try sys.TestDir.init();
+    defer test_dir.deinit();
+    var path_buf: paths.Buffer = undefined;
+    try test_dir.write("secret.txt", "hidden");
+    const secret_path = try test_dir.path(&path_buf, "secret.txt");
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.chmod(secret_path, 0)));
+    defer _ = std.os.linux.chmod(secret_path, 0o600);
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try testing.expectEqual(ReadOutcome.denied, try readPlain(gpa, secret_path, &text));
+
+    const pool = try Pool.create(gpa, testing.io, 1);
+    defer pool.destroy();
+    const outcomes = [_]ReadOutcome{ .text, .denied, .unavailable };
+    const FakeReader = struct {
+        fn read(_: *anyopaque, doc: DocIn, out_text: *std.ArrayList(u8), alloc: std.mem.Allocator) std.mem.Allocator.Error!ReadOutcome {
+            if (std.mem.eql(u8, doc.path, "/ok")) {
+                try out_text.appendSlice(alloc, "hello world");
+                return .text;
+            }
+            if (std.mem.eql(u8, doc.path, "/denied")) return .denied;
+            return .unavailable;
+        }
+    };
+    _ = outcomes;
+    var denied_ids: std.ArrayList(u32) = .empty;
+    defer denied_ids.deinit(gpa);
+    var unused: u8 = 0;
+    const docs = [_]DocIn{
+        .{ .path = "/ok", .mtime = 1, .size = 11 },
+        .{ .path = "/denied", .mtime = 1, .size = 5 },
+        .{ .path = "/transient", .mtime = 1, .size = 5 },
+    };
+    var idx = try build(gpa, pool, &docs, .{
+        .read = FakeReader.read,
+        .context = &unused,
+        .denied = &denied_ids,
+    }, null);
+    defer idx.deinit(gpa);
+    try testing.expect(!idx.removed(0));
+    try testing.expect(idx.removed(1));
+    try testing.expect(idx.removed(2));
+    try testing.expectEqualSlices(u32, &.{1}, denied_ids.items);
 }

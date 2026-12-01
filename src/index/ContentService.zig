@@ -154,6 +154,9 @@ const Worker = struct {
     /// to by another process after it was mapped): the next build is whole,
     /// or every check would fail the same update again.
     rebuild_whole: bool = false,
+    /// A modified non-indexed file or queue overflow required a full listing
+    /// whose refresh has not finished yet; kept until `commitListing`.
+    relist_pending: bool = false,
     /// Documents whose extraction failed in passing (a timeout, a missing
     /// tool, memory): kept out of the index with attempt counts and exponential
     /// backoff so a pathological file does not thrash forever. In `retry_arena`.
@@ -650,6 +653,7 @@ fn extractMissing(
         service.build_pool.run(missing.items.len, &context, ExtractContext.extractOne);
         if (service.stop.load(.acquire)) return null;
     }
+    const finished_ns = if (missing.items.len > 0) sys.monotonicNs() else now_ns;
     const outcome = service.leaveOut(
         arena,
         docs,
@@ -658,7 +662,7 @@ fn extractMissing(
         failed,
         deferred.items,
         deferred_indices.items,
-        now_ns,
+        finished_ns,
     ) orelse return null;
     for (outcome.retry) |*entry| entry.indexed = indexed;
     return outcome;
@@ -908,7 +912,7 @@ fn diff(
     for (0..index.docs_count) |doc_index| {
         const id: u32 = @intCast(doc_index);
         if (index.removed(id)) continue;
-        ids.putAssumeCapacity(index.path(id), id);
+        try ids.put(arena, index.path(id), id);
     }
     var unreadable: std.StringHashMapUnmanaged(Unreadable) = .empty;
     for (service.worker.unreadable.items) |entry| try unreadable.put(arena, entry.path, entry);
@@ -948,15 +952,15 @@ fn stillUnreadable(entry: Unreadable, doc: content.DocIn) bool {
     return entry.mtime == doc.mtime and entry.size == doc.size and entry.ctime == doc.ctime;
 }
 
-/// Records the files the build of `input` could not read: those it added
-/// that `index`, the index built, marks removed. They replace what was
-/// recorded of the files it read again (all of them, for a whole build).
-fn commitUnreadable(service: *ContentService, input: BuildInput, index: *const content.Index) void {
+/// Records the plain files the build of `input` failed to open with persistent
+/// permission denial (`denied_ids`): transient failures (`EMFILE`, `EIO`, etc.)
+/// are left out of `worker.unreadable` so the next listing retries them.
+fn commitUnreadable(service: *ContentService, input: BuildInput, denied_ids: []const u32) void {
     service.assertWorkerThread();
     const gpa = service.gpa;
     const added: []const content.DocIn, const first_id = switch (input) {
         .whole => |docs| .{ docs, 0 },
-        .update => |changed| .{ changed.added, index.docs_count - changed.added.len },
+        .update => |changed| .{ changed.added, service.current().?.docs_count - changed.added.len },
     };
     const entries = &service.worker.unreadable;
     var kept_count: usize = 0;
@@ -972,11 +976,9 @@ fn commitUnreadable(service: *ContentService, input: BuildInput, index: *const c
         kept_count += 1;
     }
     entries.shrinkRetainingCapacity(kept_count);
-    for (added, first_id..) |doc, id| {
-        if (!index.removed(@intCast(id))) continue;
-        // What could not be read is its cached text (`TextCache.read`), not
-        // the document: tried again by the next listing, or it stayed out
-        // until the document changed.
+    for (denied_ids) |id| {
+        assert(id >= first_id and id - first_id < added.len);
+        const doc = added[id - first_id];
         if (doc.source == .extracted) continue;
         // Out of memory: read again by the next listing, nothing worse.
         entries.ensureUnusedCapacity(gpa, 1) catch return;
@@ -1054,6 +1056,7 @@ fn commitListing(service: *ContentService, listed: ?ListingStamp) void {
     const stamp = listed orelse return;
     service.worker.listed_name_changes = stamp.name_changes;
     service.worker.listed_at_ns = stamp.listed_at_ns;
+    service.worker.relist_pending = false;
 }
 
 /// Changes to the files already indexed, without listing: edits in place
@@ -1181,6 +1184,15 @@ fn slowMountsBelow(arena: std.mem.Allocator, root: []const u8) []const []const u
     return below.items;
 }
 
+fn publishVersionBump(service: *ContentService) void {
+    const next_version = service.version.load(.monotonic) + 1;
+    service.lock.lockUncancelable(service.io);
+    service.index.?.version.store(next_version, .release);
+    service.version.store(next_version, .release);
+    service.lock.unlock(service.io);
+    if (service.options.on_published) |hook| hook.callback(hook.context);
+}
+
 fn refresh(service: *ContentService) void {
     service.assertWorkerThread();
     service.counters.check_ns_last.store(sys.monotonicNs(), .release);
@@ -1191,6 +1203,9 @@ fn refresh(service: *ContentService) void {
     const arena = arena_state.allocator();
     service.worker.slow_mounts = slowMountsBelow(arena, service.root);
     defer service.worker.slow_mounts = &.{};
+    if (service.current()) |index| {
+        if (index.damaged()) service.worker.rebuild_whole = true;
+    }
     const name_changes = if (service.options.names) |names| names.nameChanges() else null;
     var docs: ?[]content.DocIn = null;
     var listed: ?ListingStamp = null;
@@ -1224,14 +1239,8 @@ fn refresh(service: *ContentService) void {
         if (service.stop.load(.acquire)) return;
         service.commitListing(listed);
         service.commitRetry(&.{ reextracted.retry, changed.waiting });
-        if (reextracted.docs.len > 0) {
-            const next_version = service.version.load(.monotonic) + 1;
-            service.lock.lockUncancelable(service.io);
-            service.index.?.version.store(next_version, .release);
-            service.version.store(next_version, .release);
-            service.lock.unlock(service.io);
-            if (service.options.on_published) |hook| hook.callback(hook.context);
-        }
+        if (reextracted.docs.len > 0) service.publishVersionBump();
+        if (service.worker.unsaved) service.retrySave();
         if (listed != null) service.sweepText(.{ .delete = true });
         return;
     }
@@ -1249,10 +1258,11 @@ fn refresh(service: *ContentService) void {
     if (whole) docs = extracted.docs else changed.added = extracted.docs;
     // What failed to re-extract keeps its attempts and backoff.
     var reextract_retry: []const RetryEntry = &.{};
+    var reextracted_count: usize = 0;
     if (!whole and changed.reextract.len > 0) {
-        if (service.extractMissing(arena, changed.reextract, true)) |reextracted| {
-            reextract_retry = reextracted.retry;
-        }
+        const reextracted = service.extractMissing(arena, changed.reextract, true) orelse return;
+        reextract_retry = reextracted.retry;
+        reextracted_count = reextracted.docs.len;
     }
     service.counters.extract_ns_last.store(sys.monotonicNs() - start_ns, .monotonic);
     if (service.stop.load(.acquire)) return;
@@ -1263,12 +1273,16 @@ fn refresh(service: *ContentService) void {
     if (!whole and changed.gone.len == 0 and changed.added.len == 0) {
         service.commitListing(listed);
         service.commitRetry(&retry);
+        if (reextracted_count > 0 and service.index != null) service.publishVersionBump();
+        if (service.worker.unsaved) service.retrySave();
         if (listed != null) service.sweepText(.{ .delete = true });
         return;
     }
     start_ns = sys.monotonicNs();
     const input: BuildInput = if (whole) .{ .whole = docs.? } else .{ .update = changed };
-    const built = service.buildNext(input) orelse return;
+    var denied: std.ArrayList(u32) = .empty;
+    defer denied.deinit(service.gpa);
+    const built = service.buildNext(input, &denied) orelse return;
     if (whole) service.worker.rebuild_whole = false;
     const next_version = service.version.load(.monotonic) + 1;
     const fresh = Shared.create(service.gpa, built, next_version) catch {
@@ -1289,7 +1303,7 @@ fn refresh(service: *ContentService) void {
     };
     service.commitListing(listed);
     service.commitRetry(&retry);
-    service.commitUnreadable(input, &fresh.index);
+    service.commitUnreadable(input, denied.items);
     if (service.options.on_published) |hook| hook.callback(hook.context);
     if (old) |old_shared| {
         // The service's reference: a search still reading it keeps it
@@ -1333,6 +1347,7 @@ fn changes(
         const modified = names.takeModified(arena) catch null;
         var relisted: std.ArrayList([]const u8) = .empty;
         if (modified != null and service.shouldRelistForModified(arena, modified.?, &relisted)) {
+            service.worker.relist_pending = true;
             if (service.listAll(arena, name_changes, listed)) |listed_docs| {
                 docs.* = listed_docs;
                 service.noteUnlisted(arena, listed_docs, relisted.items);
@@ -1428,7 +1443,14 @@ fn forgetUnlisted(service: *ContentService) void {
 
 /// Why every file must be listed again rather than only the indexed ones
 /// looked at.
-const ListingReason = enum { no_index, names_unknown, names_changed, listing_stale };
+const ListingReason = enum {
+    no_index,
+    damaged,
+    modified_relist,
+    names_unknown,
+    names_changed,
+    listing_stale,
+};
 
 fn listingReason(
     service: *const ContentService,
@@ -1436,7 +1458,9 @@ fn listingReason(
     now_ns: u64,
 ) ?ListingReason {
     service.assertWorkerThread();
-    if (service.index == null) return .no_index;
+    const index = service.current() orelse return .no_index;
+    if (index.damaged()) return .damaged;
+    if (service.worker.relist_pending) return .modified_relist;
     const name_changes_now = name_changes orelse return .names_unknown;
     const name_changes_listed = service.worker.listed_name_changes orelse return .names_unknown;
     if (name_changes_now != name_changes_listed) return .names_changed;
@@ -1501,7 +1525,11 @@ fn buildStrategy(service: *const ContentService, input: BuildInput) BuildStrateg
 /// update is appended to the file the index is mapped from, or the file
 /// rewritten if it is not that one any more. When the file cannot be
 /// written, built in memory instead. Null (logged) when it cannot be built.
-fn buildNext(service: *ContentService, input: BuildInput) ?content.Index {
+fn buildNext(
+    service: *ContentService,
+    input: BuildInput,
+    denied: *std.ArrayList(u32),
+) ?content.Index {
     service.assertWorkerThread();
     if (input == .update) assert(service.index != null);
     const reader: content.TextReader = .{
@@ -1509,6 +1537,7 @@ fn buildNext(service: *ContentService, input: BuildInput) ?content.Index {
         .context = service,
         .extracted_bytes = cachedTextBytes,
         .stop = &service.stop,
+        .denied = denied,
     };
     if (std.mem.findScalarLast(u8, service.cache_path, '/')) |slash| {
         // The save below fails and says so; the index is served from memory.
@@ -3346,4 +3375,79 @@ test "content service: editing .ignore bumps name_changes so excluded files disa
     try pokeAndWait(content_service);
     _ = try content_service.searchUntil(arena, "violetcormorant", 10, null, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
+}
+
+test "content service: diff tolerates truncated flags and listingReason tracks relist_pending" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const gpa = testing.allocator;
+    const pool = fixture.build_pool;
+    var docs = [_]content.DocIn{
+        .{ .path = "/a.txt", .mtime = 1, .size = 5 },
+        .{ .path = "/b.txt", .mtime = 1, .size = 5 },
+    };
+    const Empty = struct {
+        fn read(
+            _: *anyopaque,
+            _: content.DocIn,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!content.ReadOutcome {
+            return .none;
+        }
+    };
+    var unused: u8 = 0;
+    var idx = try content.build(gpa, pool, &docs, .{ .read = Empty.read, .context = &unused }, null);
+
+    // Simulate zero-filled MAP_PRIVATE flags making live() (0) smaller than actual non-removed docs (2).
+    idx.docs_removed_count = 2;
+    @memset(@constCast(idx.flags), 0);
+
+    const shared = Shared.create(gpa, idx, 1) catch |err| {
+        idx.deinit(gpa);
+        return err;
+    };
+    var svc: ContentService = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = fixture.root.absolute,
+        .cache_path = undefined,
+        .text_cache = undefined,
+        .search_pool = fixture.search_pool,
+        .build_pool = fixture.build_pool,
+        .options = .{},
+        .worker = .{
+            .thread_id = std.Thread.getCurrentId(),
+            .retry_arena = .init(gpa),
+            .listed_name_changes = 1,
+            .listed_at_ns = sys.monotonicNs(),
+        },
+        .index = shared,
+    };
+    defer {
+        for (svc.worker.unreadable.items) |entry| gpa.free(entry.path);
+        svc.worker.unreadable.deinit(gpa);
+        svc.worker.retry_arena.deinit();
+        shared.release();
+        svc.index = null;
+    }
+
+    const arena = fixture.arena_state.allocator();
+    const diff_res = try svc.diff(arena, &docs);
+    try testing.expectEqual(@as(usize, 0), diff_res.gone.len);
+    try testing.expectEqual(@as(usize, 0), diff_res.added.len);
+
+    // listingReason must detect relist_pending and commitListing must clear it.
+    svc.worker.relist_pending = true;
+    try testing.expectEqual(ListingReason.modified_relist, svc.listingReason(1, svc.worker.listed_at_ns).?);
+    svc.commitListing(.{ .name_changes = 1, .listed_at_ns = svc.worker.listed_at_ns });
+    try testing.expect(!svc.worker.relist_pending);
+    try testing.expectEqual(@as(?ListingReason, null), svc.listingReason(1, svc.worker.listed_at_ns));
+
+    // commitUnreadable records only explicit denied_ids, not transient removed docs.
+    svc.commitUnreadable(.{ .whole = &docs }, &.{1});
+    try testing.expectEqual(@as(usize, 1), svc.worker.unreadable.items.len);
+    try testing.expectEqualStrings("/b.txt", svc.worker.unreadable.items[0].path);
 }
