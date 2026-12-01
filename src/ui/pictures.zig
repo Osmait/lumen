@@ -75,12 +75,14 @@ pub fn decodeImage(
     }
     if (data.items.len > limits.bytes) return null;
     const size = decodeSize(data.items, width_px, height_px, fit, limits) orelse return null;
-    // The size was read as one format; the decoder picks its own from the
-    // bytes, and reads its own size: a file made to look like two formats
-    // was decoded whole, past the limit (MYP-608).
-    if (image_size.readHeader(data.items)) |header| {
-        if (!decoderReadsAs(header.format, data.items)) return null;
-    }
+    // The size was read as one format (or sniffed as SVG); the decoder picks
+    // its own from the bytes: a polyglot made to look like two formats (e.g.
+    // TGA+SVG) could otherwise bypass pixel limits (MYP-608, MYP-626).
+    const format: ?image_size.Format = if (image_size.readHeader(data.items)) |header|
+        header.format
+    else
+        null;
+    if (!decoderReadsAs(format, data.items)) return null;
     const stream = c.g_memory_input_stream_new_from_data(
         data.items.ptr,
         @intCast(data.items.len),
@@ -96,9 +98,9 @@ pub fn decodeImage(
 }
 
 /// Whether gdk-pixbuf, which picks a decoder by the content type the bytes
-/// have (`g_content_type_guess`), takes `data` for `format`.
-fn decoderReadsAs(format: image_size.Format, data: []const u8) bool {
-    const content_types: []const [*:0]const u8 = switch (format) {
+/// have (`g_content_type_guess`), takes `data` for `format` (`null` means SVG).
+fn decoderReadsAs(format: ?image_size.Format, data: []const u8) bool {
+    const content_types: []const [*:0]const u8 = if (format) |fmt| switch (fmt) {
         .png => &.{"image/png"},
         .jpeg => &.{"image/jpeg"},
         .gif => &.{"image/gif"},
@@ -107,7 +109,7 @@ fn decoderReadsAs(format: image_size.Format, data: []const u8) bool {
         .tiff => &.{"image/tiff"},
         .qoi => &.{"image/qoi"},
         .heif => &.{ "image/heif", "image/avif" },
-    };
+    } else &.{"image/svg+xml"};
     const guessed = c.g_content_type_guess(null, data.ptr, data.len, null) orelse return false;
     defer c.g_free(guessed);
     for (content_types) |content_type| {
@@ -125,6 +127,7 @@ fn decodeSize(
     fit: Fit,
     limits: Limits,
 ) ?[2]c_int {
+    if (width_px <= 0 or height_px <= 0) return null;
     if (image_size.read(data)) |size| {
         if (size.width_px * size.height_px > limits.pixels) return null;
         // Decoded as stored and turned after: a photo whose EXIF turns it
@@ -160,7 +163,6 @@ fn decodeSize(
     // Drawn at the size asked for, whatever width and height it declares:
     // that size, and the text drawn from, are what it costs.
     if (data.len > limits.svg_bytes) return null;
-    if (width_px <= 0 or height_px <= 0) return null;
     const pixels = @as(u64, @intCast(width_px)) * @as(u64, @intCast(height_px));
     if (pixels > limits.pixels) return null;
     return .{ width_px, height_px };
@@ -514,6 +516,26 @@ test "the decoder must take the bytes for the format their size was read as (MYP
     const tga_looking = "\x00\x00\x0a\x02ftypxxxx" ++ @as([8]u8, @splat(0));
     try std.testing.expect(!decoderReadsAs(.heif, tga_looking));
     try std.testing.expect(decoderReadsAs(.heif, "\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"));
+
+    // A TGA+SVG polyglot must not slip past SVG sniffing into the TGA decoder (MYP-626).
+    const svg = "\xef\xbb\xbf<?xml version=\"1.0\"?>\n<svg width=\"16\" height=\"16\"/>";
+    try std.testing.expect(decoderReadsAs(null, svg));
+    const tga_svg = "\x3c\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x20\x00" ++
+        @as([282]u8, @splat(' ')) ++ "<svg width=\"16\" height=\"16\"/>";
+    try std.testing.expect(isSvg(tga_svg));
+    try std.testing.expect(!decoderReadsAs(null, tga_svg));
+
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    var path_bytes: [4096]u8 = undefined;
+    try test_dir.write("polyglot.svg", tga_svg);
+    const poly_path = try test_dir.path(&path_bytes, "polyglot.svg");
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 4096 * 4096, .svg_bytes = 64 << 10 };
+    try std.testing.expect(decodeImage(std.testing.allocator, poly_path, 64, 64, .contain, limits) == null);
+
+    // Non-positive box sizes are rejected for raster images too, without panicking.
+    try std.testing.expect(decodeSize(png_file, 0, 64, .contain, limits) == null);
+    try std.testing.expect(decodeSize(png_file, -1, 64, .contain, limits) == null);
 }
 
 test {
