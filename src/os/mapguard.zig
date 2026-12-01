@@ -121,6 +121,11 @@ fn install() void {
 
 const bus_adrerr: i32 = 2;
 const bus_objerr: i32 = 3;
+const bus_mceerr_ao: i32 = 5;
+
+fn isAsyncSigbus(code: i32) bool {
+    return code <= 0 or code == bus_mceerr_ao;
+}
 
 /// The SIGBUS handler: raw system calls and atomics only.
 fn handle(signal: linux.SIG, info: *const linux.siginfo_t, context: ?*anyopaque) callconv(.c) void {
@@ -172,18 +177,19 @@ fn forward(signal: linux.SIG, info: *const linux.siginfo_t, context: ?*anyopaque
         if (value != @intFromPtr(linux.SIG.DFL) and value != @intFromPtr(linux.SIG.IGN)) {
             return handler(signal);
         }
-        if (value == @intFromPtr(linux.SIG.IGN) and info.code <= 0) return;
+        if (value == @intFromPtr(linux.SIG.IGN) and isAsyncSigbus(info.code)) return;
     }
     // The default (or ignored, which a synchronous fault cannot be): back to
     // it. Synchronous faults re-execute and kill; asynchronous signals
-    // (kill/tkill, info.code <= 0) must be unblocked and re-raised explicitly.
+    // (kill/tkill, info.code <= 0, or BUS_MCEERR_AO) must be unblocked and
+    // re-raised explicitly.
     const default: linux.Sigaction = .{
         .handler = .{ .handler = linux.SIG.DFL },
         .mask = linux.sigemptyset(),
         .flags = 0,
     };
     _ = linux.sigaction(.BUS, &default, null);
-    if (info.code <= 0) {
+    if (isAsyncSigbus(info.code)) {
         var set = linux.sigemptyset();
         linux.sigaddset(&set, .BUS);
         _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);

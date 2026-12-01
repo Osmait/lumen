@@ -278,11 +278,7 @@ const Setup = struct {
     /// while `error_fd` and `ruleset` remain usable until `execve`.
     fn markExtraFdsCloexec() void {
         const result = linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true });
-        switch (linux.errno(result)) {
-            .SUCCESS => return,
-            .NOSYS, .INVAL => {},
-            else => return,
-        }
+        if (linux.errno(result) == .SUCCESS) return;
         const dir_result = linux.open(
             "/proc/self/fd",
             .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
@@ -312,7 +308,7 @@ const Setup = struct {
         }
         var limit: linux.rlimit = undefined;
         const cap: i32 = if (linux.errno(linux.getrlimit(.NOFILE, &limit)) == .SUCCESS)
-            @intCast(@min(limit.cur, 65536))
+            @intCast(@min(limit.cur, 1_048_576))
         else
             4096;
         var fd: i32 = 3;
