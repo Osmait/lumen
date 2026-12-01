@@ -1970,3 +1970,57 @@ test "worker drops queued submit and list operations cleanly once host.stop is s
 
     try testing.expect(!os.isRegular(marker));
 }
+
+test "built-in omarchy style detects light mode and handles unset HOME" {
+    var test_dir = testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const folder = try os.tmpDirPath(&test_dir, &path_buffer);
+
+    try writeTestFile(folder, "home/.local/state/omarchy/current/theme/colors.toml",
+        \\mode = "light"
+        \\background = "#eff1f5"
+        \\foreground = "#4c4f69"
+        \\accent = "#1e66f5"
+        \\lighter_background = "#e6e9ef"
+        \\
+    );
+    const omarchy_lua = @import("styles").find("omarchy").?.lua;
+    const light_lua = try std.fmt.allocPrint(
+        testing.allocator,
+        "local _getenv = os.getenv\nos.getenv = function(k) if k == 'HOME' then return '{s}/home' end return _getenv(k) end\n{s}",
+        .{ folder, omarchy_lua },
+    );
+    defer testing.allocator.free(light_lua);
+    try writeTestFile(folder, "styles/omarchy/init.lua", light_lua);
+
+    var probe: Probe = .{};
+    defer probe.deinit();
+    const host = try testHost(&probe, folder);
+    defer host.shutdown();
+    _ = host.setStyle("omarchy");
+    host.reload();
+    try probe.wait("registry");
+    const light_reg = probe.registry.?;
+    try testing.expectEqual(@as(usize, 0), light_reg.problems.len);
+    var found_light = false;
+    for (light_reg.themes) |theme| {
+        if (std.mem.eql(u8, theme.id, "omarchy")) {
+            try testing.expect(!theme.dark);
+            found_light = true;
+        }
+    }
+    try testing.expect(found_light);
+
+    const no_home_lua = try std.fmt.allocPrint(
+        testing.allocator,
+        "local _getenv = os.getenv\nos.getenv = function(k) if k == 'HOME' then return nil end return _getenv(k) end\n{s}",
+        .{omarchy_lua},
+    );
+    defer testing.allocator.free(no_home_lua);
+    try writeTestFile(folder, "styles/omarchy/init.lua", no_home_lua);
+    host.reload();
+    try probe.wait("registry");
+    const no_home_reg = probe.registry.?;
+    try testing.expectEqual(@as(usize, 0), no_home_reg.problems.len);
+}

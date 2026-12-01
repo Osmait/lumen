@@ -55,19 +55,22 @@ pub fn commandFailureMessage(
             const ext_id = target[0..dot];
             for (loaded.problems) |problem| {
                 if (!std.mem.eql(u8, problem.extension, ext_id)) continue;
+                var ext_buf: [64]u8 = undefined;
+                const safe_ext = core.utf8.sanitizeCut(&ext_buf, ext_id);
                 var line_buf: [160]u8 = undefined;
                 const end = std.mem.findScalar(u8, problem.message, '\n') orelse problem.message.len;
                 const line = core.utf8.sanitizeCut(&line_buf, problem.message[0..end]);
                 return std.mem.printSentinel(
                     buffer,
                     "lumen: extension \"{s}\" failed to load: {s}\n",
-                    .{ ext_id, line },
+                    .{ safe_ext, line },
                     0,
                 ) catch "lumen: extension failed to load\n";
             }
         }
     }
-    const id_shown = target[0..@min(target.len, 200)];
+    var target_buf: [200]u8 = undefined;
+    const id_shown = core.utf8.sanitizeCut(&target_buf, target);
     return std.mem.printSentinel(
         buffer,
         "lumen: no command \"{s}\"\n",
@@ -194,7 +197,10 @@ pub fn start(ui: *Ui) void {
 /// Loads the Style setting's style, if it is not the one loaded.
 pub fn syncStyle(ui: *Ui) void {
     const host = ui.ext_host orelse return;
-    if (host.setStyle(ui.settings.style)) host.reload();
+    if (host.setStyle(ui.settings.style)) {
+        ui.ext_stamp = Host.stamp(ui.config_dir, ui.settings.style);
+        host.reload();
+    }
 }
 
 /// After the GTK main loop has stopped.
@@ -211,6 +217,7 @@ pub fn checkReload(ui: *Ui) void {
     const stamp = Host.stamp(ui.config_dir, ui.settings.style);
     if (stamp == ui.ext_stamp) return;
     ui.ext_stamp = stamp;
+    _ = host.setStyle(ui.settings.style);
     host.reload();
 }
 
@@ -218,6 +225,7 @@ pub fn checkReload(ui: *Ui) void {
 pub fn reload(ui: *Ui) void {
     const host = ui.ext_host orelse return;
     ui.ext_stamp = Host.stamp(ui.config_dir, ui.settings.style);
+    _ = host.setStyle(ui.settings.style);
     host.reload();
 }
 
@@ -892,8 +900,7 @@ pub fn openTarget(ui: *Ui, target: []const u8, text: ?[*:0]const u8) bool {
             // from a command a keymap opened returned to it (MYP-439).
             ui.rememberView();
             ui.ext_command = command_index;
-            ui.setView(.ext);
-            if (text) |typed| c.gtk_editable_set_text(gtk.editable(ui.search_bar.entry), typed);
+            ui.setViewWithQuery(.ext, if (text) |typed| std.mem.span(typed) else "");
         }
         return true;
     };
@@ -902,8 +909,8 @@ pub fn openTarget(ui: *Ui, target: []const u8, text: ?[*:0]const u8) bool {
     if (!gtk.isVisible(ui.window)) {
         ui.showWith(view, text);
     } else {
-        ui.navigate(view);
-        if (text) |typed| c.gtk_editable_set_text(gtk.editable(ui.search_bar.entry), typed);
+        ui.rememberView();
+        ui.setViewWithQuery(view, if (text) |typed| std.mem.span(typed) else "");
     }
     return true;
 }
@@ -1130,4 +1137,18 @@ test "appendPendingCommand frees copies and avoids caller ref on any OOM" {
             try testing.expectEqual(@as(usize, 2), MockRef.count);
         }
     }.check, .{});
+}
+
+test "commandFailureMessage truncates long multibyte and invalid UTF-8 cleanly" {
+    var long_target: [220]u8 = undefined;
+    @memset(long_target[0..199], 'a');
+    // 4-byte emoji spanning the 200-byte cut boundary + stray invalid UTF-8 byte before it.
+    long_target[10] = 0xf4;
+    @memcpy(long_target[199..203], "\xf0\x9f\x9a\x80");
+    @memset(long_target[203..], 'b');
+
+    var buf: [256]u8 = undefined;
+    const msg = commandFailureMessage(null, &long_target, &buf);
+    try testing.expect(std.unicode.utf8ValidateSlice(msg));
+    try testing.expect(std.mem.startsWith(u8, msg, "lumen: no command \""));
 }

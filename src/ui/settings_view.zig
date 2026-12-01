@@ -526,6 +526,8 @@ fn resetSettings(ui: *Ui) void {
     ui.settings = Settings.init(ui.gpa);
     config.applyOverrides(ui);
     config.saveSettings(ui);
+    ui.style_defaults_pending = false;
+    Ui.ext_view.syncStyle(ui);
     ui.setReselect("set:reset", .{});
     ui.rebuild();
 }

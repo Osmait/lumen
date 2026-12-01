@@ -114,6 +114,7 @@ pub fn sanitizeAlloc(
         return arena.dupeSentinel(u8, raw, 0);
     }
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(arena);
     try out.ensureTotalCapacity(arena, raw.len + 1);
     var at: usize = 0;
     while (at < raw.len) {
