@@ -115,7 +115,9 @@ pub fn charMask(name: []const u8) u64 {
     // ASCII as is (`char_bit` already maps A-Z like a-z): one pass, as fast
     // as before folding, for nearly every name.
     for (name, 0..) |byte, i| {
-        if (!std.ascii.isAscii(byte)) return mask | mask_non_ascii | foldedMask(name[i..]);
+        if (!std.ascii.isAscii(byte)) {
+            return mask | mask_non_ascii | foldedMask(name[i -| 1..]);
+        }
         mask |= @as(u64, 1) << char_bit[byte];
     }
     return mask;
@@ -316,7 +318,7 @@ pub const Store = struct {
         const tail = store.parents()[from..];
         const lo = from + lowerBound(tail, directory);
         const hi = from + upperBound(tail, directory);
-        assert(lo <= hi);
+        if (lo > hi) return .{ .lo = @intCast(lo), .hi = @intCast(lo) };
         assert(hi <= store.layout.entries_count);
         return .{ .lo = @intCast(lo), .hi = @intCast(hi) };
     }
@@ -382,7 +384,9 @@ pub const Store = struct {
     /// the names blob, and every parent is `no_parent` (roots, first) or an
     /// earlier entry, so walking up from any entry ends at a root.
     pub fn parse(bytes: Bytes, backing: format.Backing) error{BadIndex}!Store {
-        return .{ .bytes = bytes, .backing = backing, .layout = try validate(bytes) };
+        const layout = try validate(bytes);
+        if (format.damaged(bytes, backing)) return error.BadIndex;
+        return .{ .bytes = bytes, .backing = backing, .layout = layout };
     }
 };
 
@@ -431,8 +435,14 @@ fn validate(bytes: BytesConst) error{BadIndex}!Layout {
         const parent_before = parents[id - 1];
         if (parent < parent_before) return error.BadIndex;
         if (parent != parent_before) continue;
-        const name_before = names[name_offsets[id - 1]..][0..name_sizes[id - 1]];
-        const name = names[name_offsets[id]..][0..name_sizes[id]];
+        const offset_before = name_offsets[id - 1];
+        const size_before = name_sizes[id - 1];
+        const offset = name_offsets[id];
+        const size = name_sizes[id];
+        if (@as(u64, offset_before) + size_before > layout.names_size) return error.BadIndex;
+        if (@as(u64, offset) + size > layout.names_size) return error.BadIndex;
+        const name_before = names[offset_before..][0..size_before];
+        const name = names[offset..][0..size];
         if (std.mem.order(u8, name_before, name) == .gt) return error.BadIndex;
     }
     return layout;
@@ -837,7 +847,40 @@ test "mask prefilter folds accents and case, both ways" {
     try testing.expect(charMask("3×4") & charMask("x") != charMask("x"));
     try testing.expect(charMask("español") & mask_non_ascii != 0);
     try testing.expect(charMask("espanol") & mask_non_ascii == 0);
+    // NFD combining diacritic attached to a preceding ASCII letter folds identically to NFC.
+    try testing.expectEqual(charMask("café.pdf"), charMask("cafe\u{0301}.pdf"));
+    try testing.expectEqual(charMask("acción"), charMask("accio\u{0301}n"));
     for (0..256) |byte| try testing.expect(char_bit[byte] != 63);
+}
+
+test "Store.parse rejects a mapped index truncated into mapguard zero pages" {
+    const gpa = testing.allocator;
+    var test_dir = testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var dir_buf: paths.Buffer = undefined;
+    const dir = try sys.tmpDirAbs(&test_dir, &dir_buf);
+    var path_buf: paths.Buffer = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/files.idx", .{dir}, 0);
+
+    const page = std.heap.pageSize();
+    var builder: Builder = .empty;
+    defer builder.deinit(gpa);
+    const root_id = try builder.push(gpa, "/root", no_parent, flag_dir, 0);
+    var i: usize = 0;
+    while (Layout.init(builder.len(), builder.names.items.len).size_total < page * 2) : (i += 1) {
+        var name_buf: [32]u8 = undefined;
+        const child_name = try std.mem.print(&name_buf, "file_{d:0>5}.txt", .{i});
+        _ = try builder.push(gpa, child_name, root_id, 0, 1);
+    }
+    var built = try builder.finish(gpa);
+    defer built.deinit(gpa);
+    try built.save(path);
+
+    const bytes = try sys.mapPrivate(path);
+    defer sys.unmap(bytes);
+    // Truncate past the first page so pass 2 of validate() hits mapguard zeros in `names`.
+    try sys.writeFile(path, built.bytes[0..page]);
+    try testing.expectError(error.BadIndex, Store.parse(bytes, .mapped));
 }
 
 // ------------------------------------------------- corrupt indexes, fuzzing
@@ -1015,11 +1058,31 @@ fn fuzzBuilt(_: void, smith: *testing.Smith) anyerror!void {
     defer builder.deinit(gpa);
     const roots = smith.valueRangeAtMost(u8, 1, 3);
     for (0..roots) |_| _ = try builder.push(gpa, "/r", no_parent, flag_dir, 0);
-    var name_letters: [40]u8 = undefined;
-    while (builder.len() < 300 and !smith.eosWeightedSimple(15, 1)) {
-        const entry_name = name_letters[0..smith.slice(&name_letters)];
-        const parent = smith.valueRangeLessThan(u32, 0, builder.len());
-        _ = try builder.push(gpa, entry_name, parent, smith.value(u8), smith.value(u16));
+
+    var parent: u32 = 0;
+    while (parent < builder.len() and builder.len() < 300 and !smith.eosWeightedSimple(15, 1)) : (parent += 1) {
+        const count = smith.valueRangeAtMost(u8, 0, 6);
+        if (count == 0) continue;
+        var child_names: [6][]u8 = undefined;
+        var stored: usize = 0;
+        defer for (child_names[0..stored]) |s| gpa.free(s);
+        var name_letters: [40]u8 = undefined;
+        for (0..count) |_| {
+            const raw = name_letters[0..smith.slice(&name_letters)];
+            child_names[stored] = try gpa.dupe(u8, raw);
+            stored += 1;
+        }
+        std.mem.sort([]u8, child_names[0..stored], {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        const depth = builder.depths.items[parent] +| 1;
+        for (child_names[0..stored], 0..) |entry_name, idx| {
+            if (idx > 0 and std.mem.eql(u8, child_names[idx - 1], entry_name)) continue;
+            if (builder.len() >= 300) break;
+            _ = try builder.push(gpa, entry_name, parent, smith.value(u8), depth);
+        }
     }
     var built = try builder.finish(gpa);
     defer built.deinit(gpa);
@@ -1035,7 +1098,12 @@ fn fuzzBuilt(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: every index the builder writes is accepted" {
-    try testing.fuzz({}, fuzzBuilt, .{});
+    try testing.fuzz({}, fuzzBuilt, .{
+        .corpus = &.{
+            "\x02\x01\x03a\x02b\x04c\x01d\x03e",
+            "\x01\x04alpha\x03beta\x05gamma\x02delta",
+        },
+    });
 }
 
 test "Builder.push keeps all columns aligned on OOM and Builder.path resolves entries" {
