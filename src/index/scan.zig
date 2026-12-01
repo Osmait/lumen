@@ -391,21 +391,31 @@ fn sortBatch(gpa: std.mem.Allocator, batch: *Batch) std.mem.Allocator.Error!void
             return order.batch.names.items[start..order.batch.ends.items[i]];
         }
         fn lessThan(order: @This(), a: u32, b: u32) bool {
-            return std.mem.order(u8, order.name(a), order.name(b)) == .lt;
+            return switch (std.mem.order(u8, order.name(a), order.name(b))) {
+                .lt => true,
+                .gt => false,
+                .eq => a < b,
+            };
         }
     };
     const order: Order = .{ .batch = batch };
-    var in_order = true;
+    var strictly_increasing = true;
     for (1..names_count) |i| {
-        in_order = in_order and !order.lessThan(@intCast(i), @intCast(i - 1));
+        const prev = order.name(@intCast(i - 1));
+        const curr = order.name(@intCast(i));
+        if (std.mem.order(u8, prev, curr) != .lt) {
+            strictly_increasing = false;
+            break;
+        }
     }
-    if (in_order) return;
+    if (strictly_increasing) return;
     const permutation = try gpa.alloc(u32, names_count);
     defer gpa.free(permutation);
     for (permutation, 0..) |*position, i| position.* = @intCast(i);
     std.mem.sort(u32, permutation, order, Order.lessThan);
     var sorted: Batch = .{
         .errors = batch.errors,
+        .access_denied = batch.access_denied,
         .out_of_memory = batch.out_of_memory,
         .over_cap = batch.over_cap,
     };
@@ -413,8 +423,14 @@ fn sortBatch(gpa: std.mem.Allocator, batch: *Batch) std.mem.Allocator.Error!void
     try sorted.names.ensureTotalCapacity(gpa, batch.names.items.len);
     try sorted.ends.ensureTotalCapacity(gpa, names_count);
     try sorted.flags.ensureTotalCapacity(gpa, names_count);
+    var prev_name: ?[]const u8 = null;
     for (permutation) |i| {
-        sorted.names.appendSliceAssumeCapacity(order.name(i));
+        const entry_name = order.name(i);
+        if (prev_name) |prev| {
+            if (std.mem.eql(u8, prev, entry_name)) continue;
+        }
+        prev_name = entry_name;
+        sorted.names.appendSliceAssumeCapacity(entry_name);
         sorted.ends.appendAssumeCapacity(@intCast(sorted.names.items.len));
         sorted.flags.appendAssumeCapacity(batch.flags.items[i]);
     }
@@ -798,30 +814,44 @@ test "scan: one folder over entries_max stops being read at the cap" {
     try testing.expect(store.len() <= 1 + 1 + 10);
 }
 
-test "sortBatch preserves errors, out_of_memory, and over_cap" {
+test "sortBatch preserves errors, access_denied, out_of_memory, and over_cap and deduplicates names" {
     const gpa = std.testing.allocator;
     var batch: Batch = .{
         .errors = 2,
+        .access_denied = true,
         .out_of_memory = true,
         .over_cap = true,
     };
     defer batch.deinit(gpa);
-    // Unsorted entries so sortBatch takes the reordering path.
-    try batch.names.appendSlice(gpa, "zeta");
-    try batch.ends.append(gpa, @intCast(batch.names.items.len));
-    try batch.flags.append(gpa, 0);
-    try batch.names.appendSlice(gpa, "alpha");
-    try batch.ends.append(gpa, @intCast(batch.names.items.len));
-    try batch.flags.append(gpa, store_mod.flag_dir);
+    // Unsorted entries with duplicates so sortBatch reorders and deduplicates.
+    for ([_][]const u8{ "zeta", "alpha", "alpha" }, [_]u8{ 0, store_mod.flag_dir, 0 }) |n, flag| {
+        try batch.names.appendSlice(gpa, n);
+        try batch.ends.append(gpa, @intCast(batch.names.items.len));
+        try batch.flags.append(gpa, flag);
+    }
 
     try sortBatch(gpa, &batch);
 
     try std.testing.expectEqual(@as(u64, 2), batch.errors);
+    try std.testing.expect(batch.access_denied);
     try std.testing.expect(batch.out_of_memory);
     try std.testing.expect(batch.over_cap);
     try std.testing.expectEqual(@as(usize, 2), batch.ends.items.len);
     try std.testing.expectEqualStrings("alpha", batch.names.items[0..batch.ends.items[0]]);
     try std.testing.expectEqualStrings("zeta", batch.names.items[batch.ends.items[0]..batch.ends.items[1]]);
+
+    // Sorted duplicate names must also be deduplicated (cannot bypass via fast path).
+    var ordered_dups: Batch = .{};
+    defer ordered_dups.deinit(gpa);
+    for ([_][]const u8{ "a", "a", "b" }) |n| {
+        try ordered_dups.names.appendSlice(gpa, n);
+        try ordered_dups.ends.append(gpa, @intCast(ordered_dups.names.items.len));
+        try ordered_dups.flags.append(gpa, 0);
+    }
+    try sortBatch(gpa, &ordered_dups);
+    try std.testing.expectEqual(@as(usize, 2), ordered_dups.ends.items.len);
+    try std.testing.expectEqualStrings("a", ordered_dups.names.items[0..ordered_dups.ends.items[0]]);
+    try std.testing.expectEqualStrings("b", ordered_dups.names.items[ordered_dups.ends.items[0]..ordered_dups.ends.items[1]]);
 }
 
 test "scan: fd-relative kindAt and CACHEDIR.TAG check do not follow symlinks" {

@@ -563,12 +563,11 @@ fn add(live: *Live, parent: EntryId, name: []const u8, is_dir: bool, moved_to: b
     // it now must not come back under its old path.
     if (!live.alive(parent)) return false;
     if (live.childOf(parent, name)) |known| {
-        // Already indexed: an IN_MOVED_TO of a file over an existing file
-        // keeps the same path, and IN_CREATE after a rescan avoids duplicates.
-        // An IN_MOVED_TO replacing a directory (mv -T / RENAME_EXCHANGE) or a
-        // directory moving over a file replaces the existing entry and subtree.
-        const known_is_dir = live.isDirEntry(known);
-        if (!moved_to or (!is_dir and !known_is_dir)) return false;
+        // Already indexed: a kind change (file <-> folder), an IN_MOVED_TO
+        // replacing a folder (mv -T / RENAME_EXCHANGE), or a folder moving over
+        // a file replaces the existing entry and subtree.
+        const known_is_folder = live.isFolderEntry(known);
+        if (is_dir == known_is_folder and (!moved_to or !is_dir)) return false;
         live.stats.removed += live.tombstoneTree(known);
     }
     var parent_path_buffer: paths.Buffer = undefined;
@@ -895,6 +894,7 @@ pub fn addScans(live: *Live, scans: *Scans) std.mem.Allocator.Error!void {
         try live.delta.rebuild(live.gpa);
     }
     live.pruneWatches();
+    live.stats.watches = live.watcher.count();
 }
 
 /// What `readScans` could not read in `scans`, to retry (`retry_dirs`),
@@ -2201,4 +2201,54 @@ test "live: renames chained in one batch leave no ghost of the name in between" 
     try testing.expect(try tree.found("hoja", "final/hoja.txt"));
     try testing.expectEqual(@as(usize, 0), try tree.under("temporal", "root/temporal"));
     try testing.expectEqual(@as(usize, 0), try tree.under("hoja", "root/carpeta"));
+}
+
+test "live: replacing a name with the opposite kind in one batch keeps the new entry" {
+    const tree = try Tree.create(&.{ "file_a", "dir_a/sub.txt" });
+    defer tree.destroy();
+
+    // file_a -> b; b -> file_c; mkdir b; touch b/inside.txt
+    tree.move("root/file_a", "root/b");
+    tree.move("root/b", "root/file_c");
+    tree.make("b/inside.txt");
+
+    // dir_a -> d; d -> dir_c; touch d
+    tree.move("root/dir_a", "root/d");
+    tree.move("root/d", "root/dir_c");
+    tree.make("d");
+
+    _ = try tree.sync();
+
+    try testing.expect(try tree.found("inside", "b/inside.txt"));
+    try testing.expect(try tree.found("file_c", "file_c"));
+    try testing.expect(try tree.found("sub", "dir_c/sub.txt"));
+    try testing.expect(try tree.found("d", "d"));
+
+    const parent = EntryId.ofBase(0);
+    const d_id = tree.live.childOf(parent, "d").?;
+    try testing.expect(!tree.live.isFolderEntry(d_id));
+}
+
+test "live: RENAME_EXCHANGE swapping a file with a skipped folder updates folder flag" {
+    const tree = try Tree.create(&.{ "plain_file", "node_modules/pkg.js" });
+    defer tree.destroy();
+
+    var a_buf: paths.Buffer = undefined;
+    var b_buf: paths.Buffer = undefined;
+    const a_z = try std.mem.printSentinel(&a_buf, "{s}/plain_file", .{tree.root}, 0);
+    const b_z = try std.mem.printSentinel(&b_buf, "{s}/node_modules", .{tree.root}, 0);
+    const res = linux.renameat2(linux.AT.FDCWD, a_z, linux.AT.FDCWD, b_z, .{ .EXCHANGE = true });
+    switch (linux.errno(res)) {
+        .SUCCESS => {},
+        .NOSYS, .INVAL, .OPNOTSUPP => return error.SkipZigTest,
+        else => return error.UnexpectedErrno,
+    }
+
+    _ = try tree.sync();
+
+    const root_id = EntryId.ofBase(0);
+    const now_file = tree.live.childOf(root_id, "node_modules").?;
+    const now_dir = tree.live.childOf(root_id, "plain_file").?;
+    try testing.expect(!tree.live.isFolderEntry(now_file));
+    try testing.expect(tree.live.isFolderEntry(now_dir));
 }

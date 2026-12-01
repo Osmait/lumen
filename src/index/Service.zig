@@ -192,26 +192,24 @@ fn deinit(service: *Service) void {
     service.gpa.free(service.cache_path);
 }
 
-fn mountListsEqual(left: []const []const u8, right: []const []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |a, b| {
-        if (!std.mem.eql(u8, a, b)) return false;
-    }
-    return true;
-}
-
-fn hasNewMount(previous: []const []const u8, current: []const []const u8) bool {
-    for (current) |mount| {
+fn mountListContainsAll(haystack: []const []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
         var found = false;
-        for (previous) |prev| {
-            if (std.mem.eql(u8, mount, prev)) {
+        for (haystack) |item| {
+            if (std.mem.eql(u8, needle, item)) {
                 found = true;
                 break;
             }
         }
-        if (!found) return true;
+        if (!found) return false;
     }
-    return false;
+    return true;
+}
+
+fn mountListsEqual(left: []const []const u8, right: []const []const u8) bool {
+    return left.len == right.len and
+        mountListContainsAll(left, right) and
+        mountListContainsAll(right, left);
 }
 
 /// Reads the slow mounts under the root again (mounted or unmounted since)
@@ -230,7 +228,6 @@ fn refreshSlowMounts(service: *Service, sync_live: bool) void {
         sys.freeList(service.gpa, mounts);
         return;
     }
-    const added_mount = hasNewMount(service.slow_mounts, mounts);
     // The root itself left out: no recency under the mounts below it only.
     const live_mounts = Live.slowMountsBelow(service.gpa, &service.roots, mounts) catch {
         sys.freeList(service.gpa, mounts);
@@ -246,7 +243,7 @@ fn refreshSlowMounts(service: *Service, sync_live: bool) void {
         service.config.not_opened = mounts;
         old_live_mounts = service.live.slow_mounts;
         service.live.slow_mounts = live_mounts;
-        if (added_mount) service.live.pending_resync = true;
+        service.live.pending_resync = true;
     }
     sys.freeList(service.gpa, old_service_mounts);
     sys.freeList(service.gpa, old_live_mounts);
@@ -355,7 +352,7 @@ pub fn status(service: *Service) Status {
     defer service.lock.unlockShared(service.io);
     return .{
         .entries = service.live.entriesLive(),
-        .watches = service.live.stats.watches,
+        .watches = service.live.watcher.count(),
         .unwatched = service.live.unwatched(),
         .armed = service.live.fullyArmed(),
         .rescanning = service.live.pending_resync,
@@ -539,13 +536,9 @@ fn rescan(service: *Service) void {
     }
     const start_ns = sys.monotonicNs();
     service.refreshSlowMounts(true);
-    // Nobody can tell what changed while the index is rebuilt.
-    defer _ = service.name_changes.fetchAdd(1, .release);
+    // Record end time even on failure so backoff throttles repeated failing rescans.
     defer {
-        const end_ns = sys.monotonicNs();
-        service.last_rescan_end_ns = end_ns;
-        service.rescan_ns_last.store(end_ns - start_ns, .monotonic);
-        _ = service.rescans.fetchAdd(1, .monotonic);
+        service.last_rescan_end_ns = sys.monotonicNs();
         @import("root.zig").trimHeap();
     }
     // Free existing inotify watches before scanning/arming a replacement so
@@ -578,7 +571,11 @@ fn rescan(service: *Service) void {
     const old = blk: {
         service.lock.lockUncancelable(service.io);
         defer service.lock.unlock(service.io);
-        break :blk service.live.adopt(fresh);
+        const adopted = service.live.adopt(fresh) catch |err| break :blk err;
+        _ = service.name_changes.fetchAdd(1, .release);
+        service.rescan_ns_last.store(sys.monotonicNs() -| start_ns, .monotonic);
+        _ = service.rescans.fetchAdd(1, .monotonic);
+        break :blk adopted;
     };
     // Outside the lock: dropping the old store/mounts is outside query latency.
     if (old) |replaced| {
@@ -1422,4 +1419,13 @@ test "service: probeRetryDirs advances backoff on recovery and nameChanges respe
     const st = service.status();
     try testing.expectEqual(@as(u32, 0), st.unwatched);
     try testing.expect(st.watches >= 4);
+    try testing.expectEqual(service.live.watcher.count(), st.watches);
+}
+
+test "service: mountListsEqual ignores mountinfo reordering and detects unmounts" {
+    const a: []const []const u8 = &.{ "/mnt/one", "/mnt/two" };
+    const reordered: []const []const u8 = &.{ "/mnt/two", "/mnt/one" };
+    const unmounted: []const []const u8 = &.{"/mnt/one"};
+    try testing.expect(mountListsEqual(a, reordered));
+    try testing.expect(!mountListsEqual(a, unmounted));
 }

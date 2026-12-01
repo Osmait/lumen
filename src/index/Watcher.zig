@@ -207,12 +207,17 @@ pub fn prune(
 /// Reads everything pending without waiting. Names live in `arena`.
 pub const DrainError = error{Read} || std.mem.Allocator.Error;
 
+/// Maximum inotify buffer reads per `drain` call (64 * 64 KiB = 4 MiB) so
+/// `Service.applyEvents` yields `service.lock` under sustained disk churn.
+const drain_reads_max: usize = 64;
+
 pub fn drain(
     watcher: *Watcher,
     arena: std.mem.Allocator,
     out: *std.ArrayList(Change),
 ) DrainError!void {
-    while (true) {
+    var reads: usize = 0;
+    while (reads < drain_reads_max) {
         const events_buffer = &watcher.events_buffer;
         const bytes_read = linux.read(watcher.fd, events_buffer, events_buffer.len);
         switch (linux.errno(bytes_read)) {
@@ -221,9 +226,10 @@ pub fn drain(
             .INTR => continue,
             else => return error.Read,
         }
+        reads += 1;
         if (bytes_read == 0) return;
         assert(bytes_read <= watcher.events_buffer.len);
-        try watcher.parse(arena, bytes_read, out);
+        if (try watcher.parse(arena, bytes_read, out)) return;
         // read() returns whole events only, so a full queue rarely fills the
         // buffer to the byte: `bytes_read < events_buffer.len` stopped after
         // one read, and an overflow at the end of the queue was seen
@@ -239,7 +245,7 @@ fn parse(
     arena: std.mem.Allocator,
     bytes_read: usize,
     out: *std.ArrayList(Change),
-) !void {
+) !bool {
     const event_head_size = @sizeOf(linux.inotify_event);
     var offset: usize = 0;
     while (offset + event_head_size <= bytes_read) {
@@ -250,7 +256,7 @@ fn parse(
 
         if (event.mask & (linux.IN.Q_OVERFLOW | linux.IN.UNMOUNT) != 0) {
             try out.append(arena, .overflow);
-            continue;
+            return true;
         }
         // The kernel dropped the watch (directory deleted): forget it, or
         // `count` kept growing with every directory ever removed.
@@ -287,6 +293,7 @@ fn parse(
             } });
         }
     }
+    return false;
 }
 
 // ---------------------------------------------------------------- tests
@@ -505,7 +512,17 @@ test "watcher: IN_UNMOUNT triggers overflow rescan" {
     };
     @memcpy(watcher.events_buffer[0..event_size], std.mem.asBytes(&ev));
     var changes: std.ArrayList(Change) = .empty;
-    try watcher.parse(arena_state.allocator(), event_size, &changes);
+    try testing.expect(try watcher.parse(arena_state.allocator(), event_size, &changes));
+    try testing.expectEqual(@as(usize, 1), changes.items.len);
+    try testing.expect(changes.items[0] == .overflow);
+
+    // Events after IN_Q_OVERFLOW in the same buffer must be ignored immediately.
+    const overflow_ev: linux.inotify_event = .{ .wd = -1, .mask = linux.IN.Q_OVERFLOW, .cookie = 0, .len = 0 };
+    const after_ev: linux.inotify_event = .{ .wd = 99, .mask = linux.IN.DELETE_SELF, .cookie = 0, .len = 0 };
+    @memcpy(watcher.events_buffer[0..event_size], std.mem.asBytes(&overflow_ev));
+    @memcpy(watcher.events_buffer[event_size .. 2 * event_size], std.mem.asBytes(&after_ev));
+    changes.clearRetainingCapacity();
+    try testing.expect(try watcher.parse(arena_state.allocator(), 2 * event_size, &changes));
     try testing.expectEqual(@as(usize, 1), changes.items.len);
     try testing.expect(changes.items[0] == .overflow);
 }
