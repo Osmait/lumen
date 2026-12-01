@@ -287,11 +287,10 @@ pub fn editValue(
         },
         .text, .password => {
             ui.input = target;
-            ui.navigate(.input);
-            // After the view change, which clears the search bar.
-            const value_z = ui.gpa.dupeSentinel(u8, value, 0) catch return;
-            defer ui.gpa.free(value_z);
-            c.gtk_editable_set_text(gtk.editable(ui.search_bar.entry), value_z.ptr);
+            ui.rememberView();
+            const value_z = core.utf8.sanitizeAlloc(ui.gpa, value) catch "";
+            defer if (value_z.len > 0) ui.gpa.free(value_z);
+            ui.setViewWithQuery(.input, value_z);
             c.gtk_editable_set_position(gtk.editable(ui.search_bar.entry), -1);
         },
     }

@@ -535,8 +535,8 @@ pub fn showWith(self: *Ui, view: View, text: ?[*:0]const u8) void {
     // command to show; without one, their parent view opens instead.
     const choose_has_nothing = view == .choose and self.choosing == .none;
     const ext_has_nothing = view == .ext and ext_view.command(self) == null;
-    self.setView(if (choose_has_nothing) .settings else if (ext_has_nothing) .root else view);
-    if (text) |initial| c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), initial);
+    const target_view: View = if (choose_has_nothing) .settings else if (ext_has_nothing) .root else view;
+    self.setViewWithQuery(target_view, if (text) |initial| std.mem.span(initial) else "");
     if (was_hidden) backdrop.showBackdrops(self);
     gtk.setVisible(self.window, true);
     c.gtk_window_present(self.window);
@@ -617,13 +617,25 @@ pub fn rememberView(self: *Ui) void {
 /// Back to the previous view, on the row and query it was left from.
 pub fn goBack(self: *Ui) void {
     const entry = self.navigation.popLive() orelse return self.setView(.root);
-    // The values are those of the form left: another form's start over.
-    const form_changed = entry.view == .form and entry.form_command != self.form_command;
+    // The values belong to the form left: any return to another form starts over.
+    const form_changed = entry.form_command != self.form_command;
     self.ext_command = entry.ext_command;
     self.form_command = entry.form_command;
     if (form_changed) form_view.reset(self);
     self.reselect = entry.key;
     self.setViewWithQuery(entry.view, entry.query.slice());
+}
+
+/// Sets the search entry text, sanitizing invalid UTF-8 bytes so GTK's
+/// `g_utf8_strlen` never reads past the NUL terminator.
+pub fn setEntryText(self: *Ui, text: [:0]const u8) void {
+    if (std.unicode.utf8ValidateSlice(text)) {
+        c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), text.ptr);
+        return;
+    }
+    const clean = core.utf8.sanitizeAlloc(self.gpa, text) catch "";
+    defer if (clean.len > 0) self.gpa.free(clean);
+    c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), clean.ptr);
 }
 
 /// The view's rows again, query and place kept (a setting changed).
@@ -677,12 +689,19 @@ pub fn setViewWithQuery(self: *Ui, view: View, initial_query: [:0]const u8) void
     // emits `changed` twice (deleted, then inserted): the first refresh, on
     // an empty query, took `reselect`, and the second selected the first
     // row (MYP-577).
+    const clean_query: [:0]const u8 = if (std.unicode.utf8ValidateSlice(initial_query))
+        initial_query
+    else
+        core.utf8.sanitizeAlloc(self.gpa, initial_query) catch "";
+    const owns_query = clean_query.ptr != initial_query.ptr and clean_query.len > 0;
+    defer if (owns_query) self.gpa.free(clean_query);
+
     const current = std.mem.span(c.gtk_editable_get_text(gtk.editable(self.search_bar.entry)));
-    if (!std.mem.eql(u8, current, initial_query)) {
+    if (!std.mem.eql(u8, current, clean_query)) {
         assert(!self.ignore_changed);
         self.ignore_changed = true;
         defer self.ignore_changed = false;
-        c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), initial_query.ptr);
+        c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), clean_query.ptr);
     }
     self.refresh();
     // The rows are this base's now: nothing points into replaced app lists.

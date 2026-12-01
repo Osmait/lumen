@@ -144,8 +144,9 @@ pub fn place(layout: Layout, outer: Rect, current: Size, gap_px: i32) Rect {
             .height = area.height,
         },
     };
-    // On any area with room for the gaps, the window stays inside it.
-    const room_for_gaps = third >= 0 and half_width >= 0 and half_height >= 0;
+    // On any area with strictly positive space for the gaps, the window stays inside it.
+    const room_for_gaps = area.width > 0 and area.height > 0 and
+        third > 0 and half_width > 0 and half_height > 0;
     if (room_for_gaps) {
         assert(contains(area, placed));
         return placed;
@@ -243,5 +244,18 @@ test "an area too small for the gaps still gets a positive size" {
     for (std.enums.values(Layout)) |layout| {
         const placed = place(layout, tiny, .{ .width = 0, .height = 0 }, 8);
         try std.testing.expect(placed.width >= 1 and placed.height >= 1);
+    }
+    // Truncating negative dividends (e.g. -2/3 -> 0) must not bypass the >= 1 clamp
+    // or panic in assert(contains(area, placed)).
+    const edge_cases = [_]struct { rect: Rect, gap: i32 }{
+        .{ .rect = .{ .x = 0, .y = 0, .width = 2, .height = 2 }, .gap = 1 },
+        .{ .rect = .{ .x = 0, .y = 0, .width = 30, .height = 23 }, .gap = 8 },
+        .{ .rect = .{ .x = 0, .y = 0, .width = -1, .height = 10 }, .gap = 0 },
+    };
+    for (edge_cases) |case| {
+        for (std.enums.values(Layout)) |layout| {
+            const placed = place(layout, case.rect, .{ .width = 100, .height = 100 }, case.gap);
+            try std.testing.expect(placed.width >= 1 and placed.height >= 1);
+        }
     }
 }

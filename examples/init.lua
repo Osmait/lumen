@@ -27,7 +27,9 @@ return lumen.extension {
       title = "Open Dotfiles",
       icon = "🗂️",
       run = function()
-        lumen.exec { "gio", "open", os.getenv("HOME") .. "/.config" }
+        local home = os.getenv("HOME")
+        if not home or home == "" then error("HOME is not set", 0) end
+        lumen.exec { "gio", "open", home .. "/.config" }
       end,
     },
   },

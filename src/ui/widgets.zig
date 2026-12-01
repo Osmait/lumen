@@ -415,7 +415,7 @@ pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int)
     const top = if (cached_texture) |texture| cellPicture(texture, picture_height_px) else null;
     const decode = key != null and cached == null;
     const shown = top orelse blk: {
-        const icon = iconWidget(look, item.icon, @min(@divTrunc(width_px, 2), grid_icon_px_max));
+        const icon = iconWidget(look, item.icon, gridIconSizePx(width_px));
         gtk.setHalign(icon, c.GTK_ALIGN_CENTER);
         // As tall as the picture on its way, so the cell keeps its size
         // when it comes.
@@ -576,12 +576,22 @@ pub fn calcSide(value: [:0]const u8, tag: [:0]const u8) *c.GtkWidget {
     return gtk.widget(side);
 }
 
+fn gridIconSizePx(width_px: c_int) c_int {
+    return @max(@min(@divTrunc(width_px, 2), grid_icon_px_max), 1);
+}
+
+fn logoPixelSizePx(size_px: c_int, on_light: bool) c_int {
+    assert(size_px > 0);
+    return if (on_light) @max(size_px - 6, 1) else size_px;
+}
+
 pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *c.GtkWidget {
+    assert(size_px > 0);
     switch (icon) {
         .logo => |logo| {
             const texture = logos.texture(logo.name) orelse return iconWidget(look, .none, size_px);
             const image = gtk.imageFromPaintable(texture);
-            c.gtk_image_set_pixel_size(image, if (logo.on_light) size_px - 6 else size_px);
+            c.gtk_image_set_pixel_size(image, logoPixelSizePx(size_px, logo.on_light));
             gtk.addClass(image, if (logo.on_light) "logo-plate" else "logo");
             gtk.setValign(image, c.GTK_ALIGN_CENTER);
             return gtk.widget(image);
@@ -794,4 +804,14 @@ fn shortLabel(text: [:0]const u8, css: ?[*:0]const u8) *c.GtkLabel {
 
 test {
     _ = @import("pictures.zig");
+}
+
+test "gridIconSizePx and logoPixelSizePx stay positive for narrow cells" {
+    try std.testing.expectEqual(@as(c_int, 1), gridIconSizePx(1));
+    try std.testing.expectEqual(@as(c_int, 2), gridIconSizePx(5));
+    try std.testing.expectEqual(grid_icon_px_max, gridIconSizePx(1000));
+    for ([_]c_int{ 1, 2, 5, 6, 7, 32 }) |size_px| {
+        try std.testing.expect(logoPixelSizePx(size_px, true) >= 1);
+        try std.testing.expectEqual(size_px, logoPixelSizePx(size_px, false));
+    }
 }

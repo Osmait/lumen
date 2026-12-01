@@ -53,12 +53,19 @@ end
 
 -- The theme Omarchy is using now, as "Omarchy (current)".
 local function current()
-  local f = io.open(os.getenv("HOME") .. "/.local/state/omarchy/current/theme/colors.toml", "r")
+  local home = os.getenv("HOME")
+  if not home or home == "" then return nil end
+  local f = io.open(home .. "/.local/state/omarchy/current/theme/colors.toml", "r")
   if not f then return nil end
   local c = {}
   for line in f:lines() do
     local key, value = line:match('^%s*([%w_]+)%s*=%s*"(#%x%x%x%x%x%x)"')
-    if key then c[key] = value:lower() end
+    if key then
+      c[key] = value:lower()
+    else
+      local mode = line:match('^%s*mode%s*=%s*"([%a]+)"')
+      if mode then c.mode = mode:lower() end
+    end
   end
   f:close()
   if not (c.background and c.foreground and c.accent) then return nil end

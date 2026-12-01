@@ -3,6 +3,13 @@
 local lumen = require("lumen")
 
 local home = os.getenv("HOME")
+local folder_choices = (home and home ~= "") and {
+  { value = home .. "/Documents", title = "Documents" },
+  { value = home .. "/Desktop", title = "Desktop" },
+  { value = home, title = "Home" },
+} or {
+  { value = "/tmp", title = "Temporary (/tmp)" },
+}
 
 return lumen.extension {
   title = "New File",
@@ -16,11 +23,7 @@ return lumen.extension {
         { name = "name", title = "File Name", type = "text", required = true, description = "notes.md, todo.txt..." },
         {
           name = "folder", title = "Folder", type = "choice",
-          choices = {
-            { value = home .. "/Documents", title = "Documents" },
-            { value = home .. "/Desktop", title = "Desktop" },
-            { value = home, title = "Home" },
-          },
+          choices = folder_choices,
         },
         { name = "content", title = "First Line", type = "text" },
         { name = "open", title = "Open It", type = "toggle", default = true },
