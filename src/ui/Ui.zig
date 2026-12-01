@@ -81,6 +81,8 @@ db: Db,
 apps: Apps,
 /// Coalesces the app monitor's bursts (onAppsChanged).
 apps_reload_timer: c_uint = 0,
+app_monitor: ?*c.GAppInfoMonitor = null,
+app_monitor_handler: c_ulong = 0,
 /// File index, started by main once the window exists.
 files: ?*index.Service = null,
 /// Content (full-text) index, started by main after `files`.
@@ -209,7 +211,7 @@ ext_registry: ?*ExtHost.Registry = null,
 /// The files as last loaded (ExtHost.stamp).
 ext_stamp: u64 = 0,
 /// The command the ext view shows (its index in the registry).
-ext_command: ExtHost.CommandIndex = .from(0),
+ext_command: ExtHost.CommandIndex = .gone,
 /// Lists asked of `ext_command` and their answers. The visible items point
 /// into the latest one, so it is destroyed only after the rows are built
 /// again.
@@ -235,9 +237,9 @@ suppress_next_activate: bool = false,
 prefs_ext: core.FixedStr(extension_id_bytes_max) = .{},
 /// What the input view edits: a preference (index in the registry) or a
 /// field of the open form.
-input: Edited = .{ .pref = .from(0) },
+input: Edited = .{ .pref = .gone },
 /// The open form (index in the registry) and its fields' values (gpa).
-form_command: ExtHost.CommandIndex = .from(0),
+form_command: ExtHost.CommandIndex = .gone,
 form_values: std.ArrayList([:0]u8) = .empty,
 /// A message to show on the selected row after the next extension reload.
 /// The reload rebuilds every row, so a message set before it would be lost.
@@ -282,8 +284,9 @@ const Navigation = struct {
         view: View,
         key: ItemKey,
         query: core.FixedStr(ext_query_bytes_max) = .{},
-        ext_command: ExtHost.CommandIndex = .from(0),
-        form_command: ExtHost.CommandIndex = .from(0),
+        ext_command: ExtHost.CommandIndex = .gone,
+        form_command: ExtHost.CommandIndex = .gone,
+        prefs_ext: core.FixedStr(extension_id_bytes_max) = .{},
     };
 
     fn push(
@@ -293,6 +296,7 @@ const Navigation = struct {
         query_text: []const u8,
         ext_command: ExtHost.CommandIndex,
         form_command: ExtHost.CommandIndex,
+        prefs_ext: []const u8,
     ) void {
         assert(navigation.count <= capacity);
         if (navigation.count == capacity) {
@@ -310,9 +314,11 @@ const Navigation = struct {
             .query = .{},
             .ext_command = ext_command,
             .form_command = form_command,
+            .prefs_ext = .{},
         };
         entry.key.set(selected_key);
         entry.query.set(query_text);
+        entry.prefs_ext.set(prefs_ext);
         navigation.count += 1;
         assert(navigation.count <= capacity);
     }
@@ -324,14 +330,25 @@ const Navigation = struct {
         return navigation.entries[navigation.count];
     }
 
-    /// The newest view that can still show. A command or form an extension
-    /// reload took away (`ext_view.remap` marks it `.gone`) is passed over:
-    /// it opened empty, and needed going back once more (MYP-617).
-    fn popLive(navigation: *Navigation) ?Entry {
+    /// The newest view that can still show. A command, form, preference or
+    /// extension an extension reload took away (`ext_view.remap` marks it
+    /// `.gone` or clears `prefs_ext`) is passed over (MYP-617, MYP-654).
+    fn popLive(navigation: *Navigation, input: Edited, choosing: Choosing) ?Entry {
         while (navigation.pop()) |entry| {
             const gone = switch (entry.view) {
                 .ext => entry.ext_command == .gone,
                 .form => entry.form_command == .gone,
+                .prefs => entry.prefs_ext.len == 0,
+                .input => switch (input) {
+                    .pref => |pref_index| pref_index == .gone,
+                    .field => |field_index| field_index == .gone,
+                },
+                .choose => switch (choosing) {
+                    .none => true,
+                    .pref => |pref_index| pref_index == .gone,
+                    .field => |field_index| field_index == .gone,
+                    .setting, .kind, .file => false,
+                },
                 else => false,
             };
             if (!gone) return entry;
@@ -425,7 +442,8 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, app: *c.GtkApplication, db: Db) 
 pub fn build(self: *Ui) void {
     self.apps.reload();
     const monitor = c.g_app_info_monitor_get();
-    widgets.connect(monitor, "changed", &onAppsChanged, self);
+    self.app_monitor = monitor;
+    self.app_monitor_handler = widgets.connectId(monitor, "changed", &onAppsChanged, self);
 
     config.loadCss(self);
     self.config_dir = self.gpa.printSentinel(
@@ -531,11 +549,7 @@ pub fn showWith(self: *Ui, view: View, text: ?[*:0]const u8) void {
         if (self.contents) |content_service| content_service.poke();
     }
     self.navigation.clear();
-    // The choose view needs a setting to choose for, and the ext view a
-    // command to show; without one, their parent view opens instead.
-    const choose_has_nothing = view == .choose and self.choosing == .none;
-    const ext_has_nothing = view == .ext and ext_view.command(self) == null;
-    const target_view: View = if (choose_has_nothing) .settings else if (ext_has_nothing) .root else view;
+    const target_view = self.resolveShowView(view);
     self.setViewWithQuery(target_view, if (text) |initial| std.mem.span(initial) else "");
     if (was_hidden) backdrop.showBackdrops(self);
     gtk.setVisible(self.window, true);
@@ -605,22 +619,58 @@ pub fn navigate(self: *Ui, view: View) void {
     self.setView(view);
 }
 
-/// Remembers the view shown now (its row, query, command and form) to go
-/// back to. Opening a command or form calls it before setting
-/// `ext_command` or `form_command`: after, going back from a command
-/// opened by another returned to the new one (MYP-439).
+/// Choose, ext, form, prefs, input and dmenu views need state of their own;
+/// without it, their parent view opens instead.
+fn resolveShowView(self: *Ui, view: View) View {
+    return switch (view) {
+        .choose => switch (self.choosing) {
+            .none => .settings,
+            .setting, .kind, .file => .choose,
+            .pref => |pref_index| blk: {
+                const registry = self.ext_registry orelse break :blk .settings;
+                break :blk if (registry.preference(pref_index) != null) .choose else .settings;
+            },
+            .field => |field_index| if (form_view.field(self, field_index) != null)
+                .choose
+            else
+                .settings,
+        },
+        .ext => if (ext_view.command(self) != null) .ext else .root,
+        .form => if (form_view.hasCommand(self)) .form else .root,
+        .prefs => blk: {
+            const registry = self.ext_registry orelse break :blk .settings;
+            const id = self.prefs_ext.slice();
+            break :blk if (id.len > 0 and ext_view.hasExtension(registry, id)) .prefs else .settings;
+        },
+        .input => if (prefs_view.inputPref(self) != null) .input else .root,
+        .dmenu => if (self.picker != null) .dmenu else .root,
+        else => view,
+    };
+}
+
+/// Remembers the view shown now (its row, query, command, form and prefs
+/// extension) to go back to. Opening a command, form or prefs calls it before
+/// setting `ext_command`, `form_command` or `prefs_ext` (MYP-439).
 pub fn rememberView(self: *Ui) void {
     const selected_key = if (self.selectedItem()) |item| item.key else "";
-    self.navigation.push(self.view, selected_key, self.query(), self.ext_command, self.form_command);
+    self.navigation.push(
+        self.view,
+        selected_key,
+        self.query(),
+        self.ext_command,
+        self.form_command,
+        self.prefs_ext.slice(),
+    );
 }
 
 /// Back to the previous view, on the row and query it was left from.
 pub fn goBack(self: *Ui) void {
-    const entry = self.navigation.popLive() orelse return self.setView(.root);
+    const entry = self.navigation.popLive(self.input, self.choosing) orelse return self.setView(.root);
     // The values belong to the form left: any return to another form starts over.
     const form_changed = entry.form_command != self.form_command;
     self.ext_command = entry.ext_command;
     self.form_command = entry.form_command;
+    self.prefs_ext = entry.prefs_ext;
     if (form_changed) form_view.reset(self);
     self.reselect = entry.key;
     self.setViewWithQuery(entry.view, entry.query.slice());
@@ -992,6 +1042,14 @@ pub fn removeSources(self: *Ui) void {
     os.assertMainThread();
     if (self.apps_reload_timer != 0) _ = c.g_source_remove(self.apps_reload_timer);
     self.apps_reload_timer = 0;
+    if (self.app_monitor) |monitor| {
+        if (self.app_monitor_handler != 0) {
+            c.g_signal_handler_disconnect(@ptrCast(monitor), self.app_monitor_handler);
+            self.app_monitor_handler = 0;
+        }
+        c.g_object_unref(monitor);
+        self.app_monitor = null;
+    }
     if (self.pending_idle != 0) _ = c.g_source_remove(self.pending_idle);
     self.pending_idle = 0;
     clip_view.shutdown(self);
@@ -1002,7 +1060,7 @@ pub fn removeSources(self: *Ui) void {
     dmenu.finish(self, null);
     choose_view.setChoosing(self, .none);
     pictures.shutdown();
-    config.shutdown(self.gpa);
+    config.shutdown(self);
     @import("../providers/scripts.zig").shutdown();
     installer.shutdown();
     ext_view.cancelPendingCommands(self);
@@ -1046,6 +1104,7 @@ test {
     _ = @import("search.zig");
     _ = @import("ClipFilter.zig");
     _ = @import("ClipSearch.zig");
+    _ = @import("clip_view.zig");
     _ = @import("config.zig");
     _ = @import("dump.zig");
     _ = @import("ActionPanel.zig");
@@ -1062,12 +1121,14 @@ test "Navigation forgets the oldest view when it is full" {
     for (views, 0..) |view, i| {
         var key_buffer: [8]u8 = undefined;
         var query_buffer: [16]u8 = undefined;
+        var ext_buffer: [16]u8 = undefined;
         navigation.push(
             view,
             try std.fmt.bufPrint(&key_buffer, "row{d}", .{i}),
             try std.fmt.bufPrint(&query_buffer, "q{d}", .{i}),
             .from(i),
             .from(i + 1),
+            try std.fmt.bufPrint(&ext_buffer, "ext{d}", .{i}),
         );
     }
     try std.testing.expectEqual(Navigation.capacity, navigation.count);
@@ -1078,6 +1139,7 @@ test "Navigation forgets the oldest view when it is full" {
         try std.testing.expectEqual(views[expected], entry.view);
         var key_buffer: [8]u8 = undefined;
         var query_buffer: [16]u8 = undefined;
+        var ext_buffer: [16]u8 = undefined;
         try std.testing.expectEqualStrings(
             try std.fmt.bufPrint(&key_buffer, "row{d}", .{expected}),
             entry.key.slice(),
@@ -1088,25 +1150,62 @@ test "Navigation forgets the oldest view when it is full" {
         );
         try std.testing.expectEqual(ExtHost.CommandIndex.from(expected), entry.ext_command);
         try std.testing.expectEqual(ExtHost.CommandIndex.from(expected + 1), entry.form_command);
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&ext_buffer, "ext{d}", .{expected}),
+            entry.prefs_ext.slice(),
+        );
     }
     try std.testing.expectEqual(views.len - Navigation.capacity, expected);
 }
 
-test "going back passes over commands and forms a reload took away (MYP-617)" {
+test "going back passes over stale commands, forms, prefs, inputs and choices" {
     var navigation: Navigation = .{};
-    navigation.push(.root, "", "", .from(0), .from(0));
-    navigation.push(.ext, "row", "kept", .from(3), .from(0));
-    navigation.push(.form, "", "", .from(3), .gone);
-    navigation.push(.ext, "", "", .gone, .from(0));
-    const entry = navigation.popLive().?;
-    try std.testing.expectEqual(View.ext, entry.view);
-    try std.testing.expectEqual(ExtHost.CommandIndex.from(3), entry.ext_command);
-    try std.testing.expectEqualStrings("kept", entry.query.slice());
-    try std.testing.expectEqual(View.root, navigation.popLive().?.view);
-    try std.testing.expect(navigation.popLive() == null);
+    navigation.push(.root, "", "", .gone, .gone, "");
+    navigation.push(.prefs, "p", "kept-pref", .gone, .gone, "notes");
+    navigation.push(.ext, "row", "kept", .from(3), .gone, "");
+    navigation.push(.prefs, "", "", .gone, .gone, "");
+    navigation.push(.input, "", "", .gone, .gone, "");
+    navigation.push(.choose, "", "", .gone, .gone, "");
+    navigation.push(.form, "", "", .from(3), .gone, "");
+    navigation.push(.ext, "", "", .gone, .gone, "");
+    const input: Edited = .{ .pref = .gone };
+    const choosing: Choosing = .none;
+    const ext_entry = navigation.popLive(input, choosing).?;
+    try std.testing.expectEqual(View.ext, ext_entry.view);
+    try std.testing.expectEqual(ExtHost.CommandIndex.from(3), ext_entry.ext_command);
+    try std.testing.expectEqualStrings("kept", ext_entry.query.slice());
+    const prefs_entry = navigation.popLive(input, choosing).?;
+    try std.testing.expectEqual(View.prefs, prefs_entry.view);
+    try std.testing.expectEqualStrings("notes", prefs_entry.prefs_ext.slice());
+    try std.testing.expectEqual(View.root, navigation.popLive(input, choosing).?.view);
+    try std.testing.expect(navigation.popLive(input, choosing) == null);
     // Only gone entries left: nothing to go back to (the caller opens root).
-    navigation.push(.form, "", "", .from(0), .gone);
-    try std.testing.expect(navigation.popLive() == null);
+    navigation.push(.form, "", "", .gone, .gone, "");
+    try std.testing.expect(navigation.popLive(input, choosing) == null);
+}
+
+test "resolveShowView protects uninitialized internal subviews and defaults indices to gone" {
+    var ui = Ui.init(std.testing.allocator, std.testing.io, @ptrFromInt(@alignOf(usize)), undefined);
+    defer {
+        ui.apps.deinit();
+        ui.settings.deinit();
+        ui.data_arena.deinit();
+        ui.query_arena.deinit();
+        ui.frecency_arena.deinit();
+    }
+    try std.testing.expectEqual(ExtHost.CommandIndex.gone, ui.ext_command);
+    try std.testing.expectEqual(ExtHost.CommandIndex.gone, ui.form_command);
+    try std.testing.expectEqual(Edited{ .pref = .gone }, ui.input);
+
+    try std.testing.expectEqual(View.settings, ui.resolveShowView(.choose));
+    try std.testing.expectEqual(View.settings, ui.resolveShowView(.prefs));
+    try std.testing.expectEqual(View.root, ui.resolveShowView(.ext));
+    try std.testing.expectEqual(View.root, ui.resolveShowView(.form));
+    try std.testing.expectEqual(View.root, ui.resolveShowView(.input));
+    try std.testing.expectEqual(View.root, ui.resolveShowView(.dmenu));
+
+    ui.choosing = .{ .setting = .width };
+    try std.testing.expectEqual(View.choose, ui.resolveShowView(.choose));
 }
 
 test "confirmStep requires a second matching press after key release before confirming" {

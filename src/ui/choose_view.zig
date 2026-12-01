@@ -101,16 +101,24 @@ pub fn pick(ui: *Ui, value: [:0]const u8) void {
     switch (ui.choosing) {
         .setting => |choice| {
             _ = ui.settings.setChoice(choice, value);
-            config.saveSettingsPatch(ui, .{ .choice = .{ .key = choice, .value = value } });
+            if (config.saveSettingsPatch(
+                ui,
+                .{ .choice = .{ .key = choice, .value = value } },
+            )) |message| {
+                return ui.showFailure(message);
+            }
             ui.goBack();
         },
         .kind => |kind| {
             if (ui.settings.setOpenWith(@tagName(kind), value)) {
-                config.saveSettingsPatch(ui, .{
+                if (config.saveSettingsPatch(ui, .{
                     .open_with = .{ .key = @tagName(kind), .value = value },
-                });
+                })) |message| {
+                    return ui.showFailure(message);
+                }
             } else |err| {
                 log.warn("default app for {t}: {t}", .{ kind, err });
+                return ui.showFailure("Could not save the settings");
             }
             ui.goBack();
         },
@@ -517,9 +525,15 @@ pub fn openWith(ui: *Ui, id: [:0]const u8, choice: OpenWithChoice) void {
             core.file_kind.extensionKey(&extension_bytes, name);
         if (key.len > 0) {
             if (ui.settings.setOpenWith(key, id)) {
-                config.saveSettingsPatch(ui, .{ .open_with = .{ .key = key, .value = id } });
+                if (config.saveSettingsPatch(
+                    ui,
+                    .{ .open_with = .{ .key = key, .value = id } },
+                )) |message| {
+                    return ui.showFailure(message);
+                }
             } else |err| {
                 log.warn("default app for {s}: {t}", .{ key, err });
+                return ui.showFailure("Could not save the settings");
             }
         }
     }

@@ -23,6 +23,11 @@ fn command(ui: *Ui) ?*const Host.Command {
     return if (form.mode == .form) form else null;
 }
 
+/// Whether `ui.form_command` points to an open form in the active registry.
+pub fn hasCommand(ui: *Ui) bool {
+    return command(ui) != null;
+}
+
 /// Opens form `index` with its fields at their defaults.
 pub fn open(ui: *Ui, index: Host.CommandIndex) void {
     // Remembered before `form_command` changes, or going back would return

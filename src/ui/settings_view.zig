@@ -455,9 +455,13 @@ pub fn performSetting(ui: *Ui, setting: item_mod.Setting, operation: item_mod.Op
         .toggle => |toggle| {
             const next_value = !ui.settings.get(toggle);
             ui.settings.setToggle(toggle, next_value);
-            config.saveSettingsPatch(ui, .{ .toggle = .{ .key = toggle, .value = next_value } });
+            const failure = config.saveSettingsPatch(
+                ui,
+                .{ .toggle = .{ .key = toggle, .value = next_value } },
+            );
             ui.setReselect("set:{t}", .{toggle});
             ui.rebuild();
+            if (failure) |message| ui.showFailure(message);
         },
         .choose => |choice| {
             choose_view.setChoosing(ui, .{ .setting = choice });
@@ -477,24 +481,34 @@ pub fn performSetting(ui: *Ui, setting: item_mod.Setting, operation: item_mod.Op
         },
         .theme => |id| {
             _ = ui.settings.setTextValue(.theme, id);
-            config.saveSettingsPatch(ui, .{ .text = .{ .key = .theme, .value = id } });
+            if (config.saveSettingsPatch(
+                ui,
+                .{ .text = .{ .key = .theme, .value = id } },
+            )) |message| {
+                return ui.showFailure(message);
+            }
             ui.goBack();
         },
         .style => |id| {
             // Its CSS now, its Lua (layout, themes, lumen.set) on the reload.
             _ = ui.settings.setTextValue(.style, id);
-            config.saveSettingsPatch(ui, .{ .text = .{ .key = .style, .value = id } });
-            ui.style_defaults_pending = true;
-            ext_view.syncStyle(ui);
+            const failure = config.saveSettingsPatch(
+                ui,
+                .{ .text = .{ .key = .style, .value = id } },
+            );
+            if (ext_view.syncStyle(ui)) ui.style_defaults_pending = true;
             ui.setReselect("style:{s}", .{id});
             ui.rebuild();
+            if (failure) |message| ui.showFailure(message);
         },
         .open_with => |id| {
             choose_view.openWith(ui, id, if (operation == .always_use) .as_default else .once);
         },
         .open_file => {
             // Write the defaults first: an empty editor helps nobody.
-            if (os.info(ui.settings_path.ptr) == null) config.saveSettings(ui);
+            if (os.info(ui.settings_path.ptr) == null) {
+                if (config.saveSettings(ui)) |message| return ui.showFailure(message);
+            }
             if (!run.openFile(ui.actionContext(), ui.settings_path, .file)) {
                 return ui.showFailure("Could not open it");
             }
@@ -525,11 +539,12 @@ fn resetSettings(ui: *Ui) void {
     ui.settings.deinit();
     ui.settings = Settings.init(ui.gpa);
     config.applyOverrides(ui);
-    config.saveSettings(ui);
+    const failure = config.saveSettings(ui);
     ui.style_defaults_pending = false;
-    Ui.ext_view.syncStyle(ui);
+    _ = Ui.ext_view.syncStyle(ui);
     ui.setReselect("set:reset", .{});
     ui.rebuild();
+    if (failure) |message| ui.showFailure(message);
 }
 
 test "settingName maps theme go-row to theme override key" {

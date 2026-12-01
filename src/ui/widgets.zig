@@ -682,8 +682,17 @@ pub fn connect(
     handler: anytype,
     data: ?*anyopaque,
 ) void {
+    _ = connectId(instance, signal, handler, data);
+}
+
+pub fn connectId(
+    instance: anytype,
+    comptime signal: [:0]const u8,
+    handler: anytype,
+    data: ?*anyopaque,
+) c_ulong {
     comptime assertSignalHandler(signal, @TypeOf(handler));
-    _ = c.g_signal_connect_data(@ptrCast(instance), signal.ptr, @ptrCast(handler), data, null, 0);
+    return c.g_signal_connect_data(@ptrCast(instance), signal.ptr, @ptrCast(handler), data, null, 0);
 }
 
 fn assertSignalHandler(comptime signal: [:0]const u8, comptime Handler: type) void {

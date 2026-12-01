@@ -68,9 +68,12 @@ fn countText(
 
 /// Opens the preferences of extension `id`.
 pub fn open(ui: *Ui, id: []const u8) void {
+    // Remembered before `prefs_ext` changes, or going back from nested prefs
+    // would return to the new extension instead of the old one.
+    ui.rememberView();
     ui.prefs_ext.set(id);
     ui.reselect.clear();
-    ui.navigate(.prefs);
+    ui.setView(.prefs);
 }
 
 /// The extension whose preferences the view lists.
@@ -326,7 +329,7 @@ pub fn inputTitle(ui: *Ui) [*:0]const u8 {
 }
 
 /// What the input view edits: a preference, or a field of the open form.
-fn inputPref(ui: *Ui) ?*const Host.Preference {
+pub fn inputPref(ui: *Ui) ?*const Host.Preference {
     switch (ui.input) {
         .pref => |pref_index| {
             const registry = ui.ext_registry orelse return null;
