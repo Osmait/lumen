@@ -45,6 +45,12 @@ const in_place_bytes_max = 64 * 1024;
 /// What is kept of a query to tell its answer (`State`).
 const query_bytes_max = 1024;
 
+/// Bounds a clipboard query consistently across `Inflight.asking`,
+/// `rows_query`, worker requests, and `onResult`.
+pub fn clipQuery(query_text: []const u8) []const u8 {
+    return query_text[0..core.utf8.floorBoundary(query_text, query_bytes_max)];
+}
+
 pub const State = struct {
     /// The entries listed (`Ui.base` points into them): the view's
     /// reference to them.
@@ -133,14 +139,15 @@ pub fn shutdown(ui: *Ui) void {
 /// the rows on screen stay until they come: a keystroke does not wait for
 /// the worker.
 pub fn answerPending(ui: *Ui, query_text: []const u8, start_ns: u64) bool {
-    if (ui.view != .clipboard or query_text.len == 0) return false;
+    const clipped = clipQuery(query_text);
+    if (ui.view != .clipboard or clipped.len == 0) return false;
     const state = &ui.clip;
     // The entries were loaded again: the rows on screen go now.
     if (!state.rows_current) return false;
     const corpus = state.corpus orelse return false;
     const search = worker(ui, corpus) orelse return false;
-    if (answered(state, corpus, query_text)) return false;
-    return ask(ui, search, corpus, ui.query_arena.allocator(), query_text, start_ns);
+    if (answered(state, corpus, clipped)) return false;
+    return ask(ui, search, corpus, ui.query_arena.allocator(), clipped, start_ns);
 }
 
 /// Nothing typed: every entry is listed, and a query in flight is not
@@ -159,17 +166,19 @@ pub fn nothingTyped(ui: *Ui) void {
 /// loaded since (those still listed), or no rows.
 pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns: u64) void {
     assert(ui.view == .clipboard and query_text.len > 0);
+    const clipped = clipQuery(query_text);
     const state = &ui.clip;
     state.rows_current = true;
-    state.rows_query.set(query_text);
+    state.rows_query.set(clipped);
     state.place = null;
+    if (clipped.len == 0) return;
     const corpus = state.corpus orelse return;
     const search_start_ns = stats.now();
     defer ui.search_ns += stats.now() - search_start_ns;
     const search = worker(ui, corpus) orelse {
         const hits = ClipFilter.run(corpus, arena, .{
-            .query_text = query_text,
-            .beyond = clipsMatchingPastScored(ui, arena, query_text),
+            .query_text = clipped,
+            .beyond = clipsMatchingPastScored(ui, arena, clipped),
             .results_max = results_max,
         }) catch |err| switch (err) {
             error.OutOfMemory => {
@@ -181,13 +190,13 @@ pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns:
         };
         return addHits(ui, corpus, hits);
     };
-    if (answered(state, corpus, query_text)) {
+    if (answered(state, corpus, clipped)) {
         stopAsking(state);
         return addHits(ui, corpus, state.query.latest.?.hits);
     }
-    _ = ask(ui, search, corpus, arena, query_text, start_ns);
+    _ = ask(ui, search, corpus, arena, clipped, start_ns);
     if (state.query.latest) |latest| {
-        if (std.mem.eql(u8, latest.query, query_text)) return addHits(ui, corpus, latest.hits);
+        if (std.mem.eql(u8, latest.query, clipped)) return addHits(ui, corpus, latest.hits);
     }
     state.place = ui.reselect_row;
 }
@@ -209,7 +218,7 @@ pub fn onResult(result: *ClipSearch.Result, context: ?*anyopaque) void {
     // No row points into an answer: the one replaced goes now.
     if (state.query.take(result)) |replaced| replaced.destroy(ui.gpa);
     const corpus = state.corpus orelse return;
-    const query_text = std.mem.trim(u8, ui.query(), " ");
+    const query_text = clipQuery(std.mem.trim(u8, ui.query(), " "));
     const answers_rows = ui.view == .clipboard and result.serial == corpus.serial and
         std.mem.eql(u8, result.query, query_text);
     if (!answers_rows) return;
@@ -319,4 +328,15 @@ fn clipsMatchingPastScored(ui: *Ui, arena: std.mem.Allocator, query_text: []cons
         }
     }.lessThan);
     return ids;
+}
+
+test "clipQuery bounds long queries at UTF-8 character boundaries" {
+    var long: [query_bytes_max + 8]u8 = undefined;
+    @memset(long[0 .. query_bytes_max - 1], 'a');
+    // 3-byte Euro sign straddling query_bytes_max.
+    @memcpy(long[query_bytes_max - 1 .. query_bytes_max + 2], "\xe2\x82\xac");
+    @memset(long[query_bytes_max + 2 ..], 'z');
+    const clipped = clipQuery(&long);
+    try std.testing.expectEqual(query_bytes_max - 1, clipped.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clipped));
 }

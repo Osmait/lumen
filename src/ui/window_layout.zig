@@ -371,9 +371,6 @@ pub fn applyStructure(ui: *Ui) void {
     c.gtk_widget_set_visible(gtk.widget(ui.search_bar.prompt), @intFromBool(
         layout.prompt.len > 0 and layout.searchbar.has(.prompt),
     ));
-    c.gtk_widget_set_visible(ui.search_bar.icon, @intFromBool(
-        layout.show.search_icon and layout.searchbar.has(.icon),
-    ));
     const column_box: *c.GtkBox = ui.column;
     c.gtk_box_set_spacing(column_box, if (layout.panels == .single) 0 else pieces_gap_px);
     gtk.setClass(ui.column, "single", layout.panels == .single);
@@ -416,6 +413,7 @@ pub fn applyStructure(ui: *Ui) void {
     c.gtk_box_reorder_child_after(island, gtk.widget(ui.detail.box), detail_after);
     gtk.setClass(ui.results, "detail-left", layout.detail == .left);
     gtk.setClass(ui.results, "detail-bottom", layout.detail == .bottom);
+    ui.updateViewChrome();
     applyLayout(ui);
 }
 
@@ -462,6 +460,17 @@ fn sizeList(ui: *Ui, has_detail: bool) void {
     );
 }
 
+pub fn backVisible(layout: layout_mod.Layout, view: View) bool {
+    // dmenu has nothing to go back to: a script waits for its answer.
+    return view != .root and view != .dmenu and
+        layout.show.back and layout.searchbar.has(.back);
+}
+
+pub fn searchIconVisible(layout: layout_mod.Layout, view: View) bool {
+    // The magnifier gives way to the back arrow inside a view.
+    return layout.show.search_icon and layout.searchbar.has(.icon) and !backVisible(layout, view);
+}
+
 /// The window's parts for `view`: the detail pane and what it shows, the
 /// grid, the back arrow and the magnifier, the list's size.
 pub fn layoutFor(ui: *Ui, view: View) void {
@@ -474,15 +483,9 @@ pub fn layoutFor(ui: *Ui, view: View) void {
         c.gtk_flow_box_set_min_children_per_line(ui.grid, @intCast(ui.grid_columns));
         c.gtk_flow_box_set_max_children_per_line(ui.grid, @intCast(ui.grid_columns));
     }
-    const bar = ui.layout.searchbar;
-    // dmenu has nothing to go back to: a script waits for its answer.
-    const back_shows = view != .root and view != .dmenu and
-        ui.layout.show.back and bar.has(.back);
+    const back_shows = backVisible(ui.layout, view);
     gtk.setVisible(ui.search_bar.back, back_shows);
-    // The magnifier gives way to the back arrow inside a view.
-    c.gtk_widget_set_visible(ui.search_bar.icon, @intFromBool(
-        ui.layout.show.search_icon and bar.has(.icon) and !back_shows,
-    ));
+    c.gtk_widget_set_visible(ui.search_bar.icon, @intFromBool(searchIconVisible(ui.layout, view)));
     gtk.setVisible(ui.detail.box, has_detail);
     // A preview needs room: the results take the full height then.
     gtk.setVexpand(ui.results, has_detail);
@@ -672,4 +675,18 @@ fn cssValue(stylesheet: []const u8, selector: []const u8, property: []const u8) 
         }
     }
     return null;
+}
+
+test "searchIconVisible suppresses magnifier when back arrow shows in non-root views" {
+    var layout: layout_mod.Layout = .{};
+    layout.show.search_icon = true;
+    try std.testing.expect(searchIconVisible(layout, .root));
+    try std.testing.expect(!backVisible(layout, .root));
+    try std.testing.expect(backVisible(layout, .themes));
+    try std.testing.expect(!searchIconVisible(layout, .themes));
+
+    var no_back = layout;
+    no_back.show.back = false;
+    try std.testing.expect(!backVisible(no_back, .themes));
+    try std.testing.expect(searchIconVisible(no_back, .themes));
 }

@@ -195,12 +195,13 @@ pub fn start(ui: *Ui) void {
 }
 
 /// Loads the Style setting's style, if it is not the one loaded.
-pub fn syncStyle(ui: *Ui) void {
-    const host = ui.ext_host orelse return;
-    if (host.setStyle(ui.settings.style)) {
-        ui.ext_stamp = Host.stamp(ui.config_dir, ui.settings.style);
-        host.reload();
-    }
+/// Returns true when a reload was queued.
+pub fn syncStyle(ui: *Ui) bool {
+    const host = ui.ext_host orelse return false;
+    if (!host.setStyle(ui.settings.style)) return false;
+    ui.ext_stamp = Host.stamp(ui.config_dir, ui.settings.style);
+    host.reload();
+    return true;
 }
 
 /// After the GTK main loop has stopped.
@@ -229,10 +230,16 @@ pub fn reload(ui: *Ui) void {
     host.reload();
 }
 
-/// The command the ext view shows, while the registry still has it.
+/// True when `command_entry` can open in `.ext` (list or search mode).
+pub fn isExtCommand(command_entry: *const Host.Command) bool {
+    return command_entry.mode == .list or command_entry.mode == .search;
+}
+
+/// The command the ext view shows, while the registry still has it in `.list`/`.search` mode.
 pub fn command(ui: *Ui) ?*const Host.Command {
     const registry = ui.ext_registry orelse return null;
-    return registry.command(ui.ext_command);
+    const open_command = registry.command(ui.ext_command) orelse return null;
+    return if (isExtCommand(open_command)) open_command else null;
 }
 
 // ------------------------------------------------------------- results
@@ -257,7 +264,10 @@ fn registryCallback(registry: *Host.Registry, context: ?*anyopaque) void {
     // freeing it. A theme from init.lua may be the one in use, and lumen.set
     // may have changed (or stopped changing) settings.
     config.reloadSettings(ui);
-    if (ui.style_defaults_pending) applyStyleDefaults(ui, registry);
+    const style_save_failure = if (ui.style_defaults_pending)
+        applyStyleDefaults(ui, registry)
+    else
+        null;
     // Every row is built again, those still queued (`Ui.pending`) too: their
     // icons may be the old registry's (lumen.icons). The contents view keeps
     // its rows while an answer is on its way (`search.answerPending`); once
@@ -279,13 +289,15 @@ fn registryCallback(registry: *Host.Registry, context: ?*anyopaque) void {
     if (ui.after_reload_pending) {
         ui.after_reload_pending = false;
         ui.showFailure(ui.after_reload.slice());
+    } else if (style_save_failure) |message| {
+        ui.showFailure(message);
     }
     resolvePendingCommands(ui);
 }
 
 /// A style just chosen: its lumen.set become the settings' new values,
 /// except what init.lua fixes.
-fn applyStyleDefaults(ui: *Ui, registry: *const Host.Registry) void {
+fn applyStyleDefaults(ui: *Ui, registry: *const Host.Registry) ?[:0]const u8 {
     assert(ui.style_defaults_pending);
     ui.style_defaults_pending = false;
     const SettingsMod = @import("../settings.zig").Settings;
@@ -302,13 +314,11 @@ fn applyStyleDefaults(ui: *Ui, registry: *const Host.Registry) void {
             }) catch {};
         }
     }
-    if (changed) {
-        if (patched.items.len > 0) {
-            config.saveSettingsPatch(ui, .{ .keys = patched.items });
-        } else {
-            config.saveSettings(ui);
-        }
-    }
+    if (!changed) return null;
+    return if (patched.items.len > 0)
+        config.saveSettingsPatch(ui, .{ .keys = patched.items })
+    else
+        config.saveSettings(ui);
 }
 
 fn rootCallback(answer: *Host.RootResult, context: ?*anyopaque) void {
@@ -414,17 +424,20 @@ fn listCallback(answer: *Host.ListResult, context: ?*anyopaque) void {
         answer.destroy(ui.gpa);
         return;
     }
-    const open_command = command(ui);
+    const listed_command = if (ui.ext_registry) |registry|
+        registry.command(answer.command)
+    else
+        null;
     if (answer.error_message) |message| {
-        log.warn("{s}: {s}", .{ if (open_command) |listed| listed.id else "?", message });
+        log.warn("{s}: {s}", .{ if (listed_command) |listed| listed.id else "?", message });
     }
     // Rows without an icon take their command's. The icon points into the
     // registry, which outlives the result: a reload destroys results first.
-    if (open_command) |listed| for (answer.items) |*item| {
+    if (listed_command) |listed| for (answer.items) |*item| {
         if (item.icon == .none) item.icon = listed.icon;
     };
     const replaced = ui.ext_list.take(answer);
-    if (ui.view == .ext) {
+    if (ui.view == .ext and answer.command == ui.ext_command) {
         ui.keepSelection();
         ui.rebuild();
     }
@@ -485,15 +498,12 @@ fn find(registry: *const Host.Registry, id: []const u8) ?Host.CommandIndex {
 /// save into another extension's preferences, or submit another form).
 /// True when the open view lost what it shows. Call with `new` in place.
 fn remap(ui: *Ui, old: *const Host.Registry, new: *const Host.Registry) bool {
-    ui.ext_command = sameCommand(old, new, ui.ext_command) orelse .gone;
-    const candidate_form = sameCommand(old, new, ui.form_command);
-    const form = if (candidate_form) |form_index|
-        if (new.command(form_index).?.mode == .form) form_index else null
-    else
-        null;
+    ui.ext_command = sameExtCommand(old, new, ui.ext_command) orelse .gone;
+    const old_form = ui.form_command;
+    const form = sameFormCommand(old, new, old_form);
     // A form whose fields changed starts over: values are kept by position.
     const same_form = if (form) |form_index|
-        sameFields(old.command(ui.form_command).?.fields, new.command(form_index).?.fields)
+        sameFields(old.command(old_form).?.fields, new.command(form_index).?.fields)
     else
         false;
     ui.form_command = form orelse .gone;
@@ -516,10 +526,10 @@ fn remap(ui: *Ui, old: *const Host.Registry, new: *const Host.Registry) bool {
         else => {},
     }
     for (ui.navigation.entries[0..ui.navigation.count]) |*entry| {
-        if (entry.view == .ext) {
-            entry.ext_command = sameCommand(old, new, entry.ext_command) orelse .gone;
-        } else if (entry.view == .form) {
-            entry.form_command = sameCommand(old, new, entry.form_command) orelse .gone;
+        entry.ext_command = sameExtCommand(old, new, entry.ext_command) orelse .gone;
+        entry.form_command = sameFormCommand(old, new, entry.form_command) orelse .gone;
+        if (entry.prefs_ext.len > 0 and !hasExtension(new, entry.prefs_ext.slice())) {
+            entry.prefs_ext.clear();
         }
     }
     return switch (ui.view) {
@@ -542,7 +552,7 @@ fn remap(ui: *Ui, old: *const Host.Registry, new: *const Host.Registry) bool {
 
 /// Whether extension `id` is in `registry`, loaded or failed to load (its
 /// preferences page shows either way).
-fn hasExtension(registry: *const Host.Registry, id: []const u8) bool {
+pub fn hasExtension(registry: *const Host.Registry, id: []const u8) bool {
     for (registry.extensions) |extension| {
         if (std.mem.eql(u8, extension.id, id)) return true;
     }
@@ -560,6 +570,26 @@ fn sameCommand(
 ) ?Host.CommandIndex {
     const old_command = old.command(index) orelse return null;
     return find(new, old_command.id);
+}
+
+fn sameExtCommand(
+    old: *const Host.Registry,
+    new: *const Host.Registry,
+    index: Host.CommandIndex,
+) ?Host.CommandIndex {
+    const next_index = sameCommand(old, new, index) orelse return null;
+    const next_command = new.command(next_index) orelse return null;
+    return if (isExtCommand(next_command)) next_index else null;
+}
+
+fn sameFormCommand(
+    old: *const Host.Registry,
+    new: *const Host.Registry,
+    index: Host.CommandIndex,
+) ?Host.CommandIndex {
+    const next_index = sameCommand(old, new, index) orelse return null;
+    const next_command = new.command(next_index) orelse return null;
+    return if (next_command.mode == .form) next_index else null;
 }
 
 /// Preference `index` of `old` in `new`: the same extension, name and kind.
@@ -1052,7 +1082,34 @@ test "indexes into the registry follow their ids across a reload" {
         .arena = undefined,
     };
     try testing.expectEqual(@as(?Command, .from(0)), sameCommand(&reg_old, &reg_new, .from(0)));
-    try testing.expect(reg_new.command(.from(0)).?.mode != .form);
+    try testing.expectEqual(@as(?Command, null), sameFormCommand(&reg_old, &reg_new, .from(0)));
+    try testing.expectEqual(@as(?Command, .from(0)), sameExtCommand(&reg_old, &reg_new, .from(0)));
+    var run_cmd = testCommand("ext.run", &.{});
+    run_cmd.mode = .run;
+    const run_cmds = [_]Host.Command{run_cmd};
+    const reg_run: Host.Registry = .{
+        .generation = @fromBackingInt(@as(u32, 5)),
+        .commands = &run_cmds,
+        .arena = undefined,
+    };
+    const list_cmds = [_]Host.Command{testCommand("ext.run", &.{})};
+    const reg_list: Host.Registry = .{
+        .generation = @fromBackingInt(@as(u32, 6)),
+        .commands = &list_cmds,
+        .arena = undefined,
+    };
+    // Changing a listed command to run-only invalidates `.ext` references.
+    try testing.expectEqual(@as(?Command, null), sameExtCommand(&reg_list, &reg_run, .from(0)));
+    // Changing `.list` to `.search` stays valid for `.ext`.
+    var search_cmd = testCommand("ext.run", &.{});
+    search_cmd.mode = .search;
+    const search_cmds = [_]Host.Command{search_cmd};
+    const reg_search: Host.Registry = .{
+        .generation = @fromBackingInt(@as(u32, 7)),
+        .commands = &search_cmds,
+        .arena = undefined,
+    };
+    try testing.expectEqual(@as(?Command, .from(0)), sameExtCommand(&reg_list, &reg_search, .from(0)));
 }
 
 test "cleared ext_act_generation rejects late Lua action responses" {

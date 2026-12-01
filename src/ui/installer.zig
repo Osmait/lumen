@@ -556,6 +556,12 @@ fn headSha(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, out: *[64]u8)
 const rev_parse_timeout_ns = 2 * std.time.ns_per_s;
 
 /// `git rev-parse HEAD` in `folder`, into `out`.
+fn isValidGitSha(sha: []const u8) bool {
+    if (sha.len != 40 and sha.len != 64) return false;
+    for (sha) |character| if (!std.ascii.isHex(character)) return false;
+    return true;
+}
+
 fn revParseHead(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, out: *[64]u8) ?[]const u8 {
     const argv = [_][]const u8{ "git", "-C", folder, "rev-parse", "--verify", "--quiet", "HEAD" };
     var result = os.child.run(gpa, io, &argv, .{
@@ -566,8 +572,7 @@ fn revParseHead(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, out: *[6
     defer result.deinit(gpa);
     if (result.code != 0) return null;
     const sha = std.mem.trim(u8, result.stdout, "\r\n ");
-    if (sha.len < 40 or sha.len > out.len) return null;
-    for (sha) |character| if (!std.ascii.isHex(character)) return null;
+    if (!isValidGitSha(sha)) return null;
     @memcpy(out[0..sha.len], sha);
     return out[0..sha.len];
 }
@@ -613,7 +618,7 @@ fn gitHeadSha(folder: []const u8, out: *[64]u8) ?[]const u8 {
             const ref_path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ base, ref }, 0) catch continue;
             var sha_buf: [128]u8 = undefined;
             const direct = std.mem.trim(u8, os.readHead(ref_path, &sha_buf), "\r\n \t");
-            if (direct.len >= 40 and direct.len <= out.len) {
+            if (isValidGitSha(direct)) {
                 @memcpy(out[0..direct.len], direct);
                 return out[0..direct.len];
             }
@@ -628,7 +633,7 @@ fn gitHeadSha(folder: []const u8, out: *[64]u8) ?[]const u8 {
                     const clean = std.mem.trim(u8, line, "\r \t");
                     if (clean.len == 0 or clean[0] == '#' or clean[0] == '^') continue;
                     const sp = std.mem.findScalar(u8, clean, ' ') orelse continue;
-                    if (std.mem.eql(u8, clean[sp + 1 ..], ref) and sp >= 40 and sp <= out.len) {
+                    if (std.mem.eql(u8, clean[sp + 1 ..], ref) and isValidGitSha(clean[0..sp])) {
                         @memcpy(out[0..sp], clean[0..sp]);
                         return out[0..sp];
                     }
@@ -637,10 +642,12 @@ fn gitHeadSha(folder: []const u8, out: *[64]u8) ?[]const u8 {
         }
         return null;
     }
-    if (head.len < 40 or head.len > out.len) return null;
+    if (!isValidGitSha(head)) return null;
     @memcpy(out[0..head.len], head);
     return out[0..head.len];
 }
+
+const lock_file_bytes_max = 1 << 20;
 
 fn lockPath(config_dir: []const u8, buf: *[path_bytes_max]u8) ?[:0]const u8 {
     return std.mem.printSentinel(buf, "{s}/extensions/lumen.lock", .{config_dir}, 0) catch null;
@@ -658,8 +665,21 @@ fn updateLockFile(
     defer existing.deinit(gpa);
     if (os.openRegular(path)) |fd| {
         defer os.close(fd);
-        os.readUpTo(gpa, fd, &existing, 1 << 20) catch {};
-    } else |_| {}
+        os.readUpTo(gpa, fd, &existing, lock_file_bytes_max + 1) catch |err| {
+            log.warn("reading {s}: {t}", .{ path, err });
+            return;
+        };
+        if (existing.items.len > lock_file_bytes_max) {
+            log.warn("{s}: exceeds {d} bytes; not updated", .{ path, lock_file_bytes_max });
+            return;
+        }
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => {
+            log.warn("opening {s}: {t}", .{ path, err });
+            return;
+        },
+    }
 
     const Entry = struct { name: []const u8, sha: []const u8 };
     var entries: std.ArrayList(Entry) = .empty;
@@ -674,13 +694,13 @@ fn updateLockFile(
         const v = std.mem.trim(u8, clean[sp + 1 ..], " \t");
         if (std.mem.eql(u8, k, ext_name)) {
             replaced = true;
-            if (sha) |new_sha| entries.append(gpa, .{ .name = ext_name, .sha = new_sha }) catch {};
+            if (sha) |new_sha| entries.append(gpa, .{ .name = ext_name, .sha = new_sha }) catch return;
         } else {
-            entries.append(gpa, .{ .name = k, .sha = v }) catch {};
+            entries.append(gpa, .{ .name = k, .sha = v }) catch return;
         }
     }
     if (!replaced) {
-        if (sha) |new_sha| entries.append(gpa, .{ .name = ext_name, .sha = new_sha }) catch {};
+        if (sha) |new_sha| entries.append(gpa, .{ .name = ext_name, .sha = new_sha }) catch return;
     }
     std.mem.sort(Entry, entries.items, {}, struct {
         fn lessThan(_: void, a: Entry, b: Entry) bool {
@@ -1705,4 +1725,41 @@ test "an init.lua must be a file of the clone itself, and a dangling link is an 
     try std.testing.expect(!isPlainFile(dangling));
     try std.testing.expect(os.info(dangling) == null);
     try std.testing.expect(os.existsAtNoFollow(std.os.linux.AT.FDCWD, dangling));
+}
+
+test "isValidGitSha validates hex length and digits, and updateLockFile aborts on oversized lock" {
+    try std.testing.expect(isValidGitSha("0123456789abcdef0123456789abcdef01234567"));
+    try std.testing.expect(isValidGitSha(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ));
+    // Non-hex 40 chars and invalid lengths (45 chars) must be rejected.
+    try std.testing.expect(!isValidGitSha("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    try std.testing.expect(!isValidGitSha("0123456789abcdef0123456789abcdef0123456789abc"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [path_bytes_max]u8 = undefined;
+    const root = try os.tmpDirAbs(&tmp, &root_buf);
+    var ext_dir_buf: [path_bytes_max]u8 = undefined;
+    const ext_dir = try std.mem.printSentinel(&ext_dir_buf, "{s}/extensions", .{root}, 0);
+    try os.mkdirP(ext_dir);
+    var lock_buf: [path_bytes_max]u8 = undefined;
+    const lock = lockPath(root, &lock_buf).?;
+
+    // Normal update creates/updates entries cleanly.
+    const sha_a = "0123456789abcdef0123456789abcdef01234567";
+    updateLockFile(std.testing.allocator, root, "ext-a", sha_a);
+    var out_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("ext-a " ++ sha_a ++ "\n", os.readHead(lock, &out_buf));
+
+    // Lockfiles over lock_file_bytes_max must not be overwritten/truncated.
+    const big = try std.testing.allocator.alloc(u8, lock_file_bytes_max + 32);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    try os.writeFile(lock, big);
+    updateLockFile(std.testing.allocator, root, "ext-a", null);
+    try std.testing.expectEqual(
+        @as(u64, lock_file_bytes_max + 32),
+        os.info(lock).?.size,
+    );
 }

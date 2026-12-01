@@ -44,7 +44,8 @@ pub fn Inflight(comptime Result: type, comptime asked_bytes_max: usize) type {
 
         /// True while a request for `query` is on its way.
         pub fn asking(self: *const Self, query: []const u8) bool {
-            return self.pending and self.asked.eql(query);
+            const cut = core.utf8.floorBoundary(query, asked_bytes_max);
+            return self.pending and self.asked.eql(query[0..cut]);
         }
 
         /// Whether `answer` answers the last request sent.
@@ -88,6 +89,7 @@ pub fn Inflight(comptime Result: type, comptime asked_bytes_max: usize) type {
         pub fn forget(self: *Self) ?*Result {
             const latest = self.latest;
             self.latest = null;
+            self.shown = null;
             self.pending = false;
             self.generation = std.mem.zeroes(Generation);
             return latest;
@@ -122,7 +124,18 @@ test "inflight: stale answers are not current, taking hands back the old one" {
     try std.testing.expectEqual(&second, inflight.take(&third).?);
     try std.testing.expect(!inflight.showingLatest());
     try std.testing.expectEqual(&third, inflight.forget().?);
+    try std.testing.expectEqual(@as(?*Answer, null), inflight.shown);
     try std.testing.expect(!inflight.current(&third));
+}
+
+test "inflight: asking matches queries longer than asked_bytes_max" {
+    const Answer = struct { generation: u32 };
+    var inflight: Inflight(Answer, 8) = .{};
+    // "abcdef" (6 bytes) + "€" (3 bytes) = 9 bytes; clipped at floorBoundary(8) -> "abcdef".
+    inflight.sent(1, "abcdef\xe2\x82\xac");
+    try std.testing.expect(inflight.asking("abcdef\xe2\x82\xac"));
+    try std.testing.expect(inflight.asking("abcdef\xe2\x82\xacxyz"));
+    try std.testing.expect(!inflight.asking("abcdeg\xe2\x82\xac"));
 }
 
 test "inflight: keepLatest drops an overtaken in-flight query when returning to latest" {

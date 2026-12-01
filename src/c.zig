@@ -343,6 +343,7 @@ pub extern fn g_signal_connect_data(
     destroy: ?GClosureNotify,
     flags: c_int,
 ) c_ulong;
+pub extern fn g_signal_handler_disconnect(instance: *anyopaque, handler_id: c_ulong) void;
 
 // ------------------------------------------------------------------- gio
 
@@ -838,6 +839,10 @@ pub extern fn gtk_style_context_add_provider_for_display(
     display: *GdkDisplay,
     provider: *GtkStyleProvider,
     priority: c_uint,
+) void;
+pub extern fn gtk_style_context_remove_provider_for_display(
+    display: *GdkDisplay,
+    provider: *GtkStyleProvider,
 ) void;
 
 pub extern fn gtk_event_controller_key_new() *GtkEventController;

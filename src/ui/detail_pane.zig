@@ -119,6 +119,7 @@ pub fn prepareFor(detail: *DetailPane, view: Ui.View) void {
         if (wrap) c.PANGO_ELLIPSIZE_NONE else c.PANGO_ELLIPSIZE_END,
     );
     gtk.setVisible(detail.picture, false);
+    forgetImage(detail);
     // Only an extension row shows markdown: `showExtDetail` sets it again.
     gtk.setClass(detail.text, markdown_class, false);
 }
@@ -130,6 +131,7 @@ pub fn showContentDetail(ui: *Ui, item: *const Item) void {
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     gtk.setVisible(ui.detail.picture, false);
+    forgetImage(&ui.detail);
 
     const service = ui.contents orelse return;
     // The document as the search found it: no stat on the UI thread. On a
@@ -355,6 +357,7 @@ pub fn showDetail(ui: *Ui, item: ?*const Item) void {
             return showFileDetail(ui, shown);
         };
         gtk.setVisible(ui.detail.picture, false);
+        forgetImage(&ui.detail);
         c.gtk_label_set_text(ui.detail.text, "");
         setMeta(&ui.detail, @splat(""));
         return;

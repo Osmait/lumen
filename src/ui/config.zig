@@ -26,7 +26,7 @@ const log = std.log.scoped(.ui);
 
 /// Lumen's CSS and what it was built from.
 pub const Appearance = struct {
-    css: *c.GtkCssProvider = undefined,
+    css: ?*c.GtkCssProvider = null,
     css_hash: u64 = 0,
     /// The user's style.css as last read (it is applied after Lumen's).
     user_css_stamp: settings_mod.Stamp = .none,
@@ -37,6 +37,7 @@ pub const Appearance = struct {
     highlight_background: [8]u8 = "#ff6363\x00".*,
     /// org.gnome.desktop.interface, for the "Automatic" theme.
     interface_settings: ?*c.GSettings = null,
+    interface_settings_handler: c_ulong = 0,
 };
 
 /// The settings lumen.layout can fix with its own pixels and place.
@@ -65,11 +66,12 @@ const color_scheme_key = "color-scheme";
 
 pub fn loadCss(ui: *Ui) void {
     renderFontsUnhinted();
-    ui.appearance.css = c.gtk_css_provider_new();
+    const css = c.gtk_css_provider_new();
+    ui.appearance.css = css;
     const display = c.gdk_display_get_default() orelse return;
     c.gtk_style_context_add_provider_for_display(
         display,
-        @ptrCast(ui.appearance.css),
+        @ptrCast(css),
         c.GTK_STYLE_PROVIDER_PRIORITY_USER,
     );
 }
@@ -86,18 +88,20 @@ pub fn reloadSettings(ui: *Ui) void {
     window_layout.applyLayout(ui);
     applyIconTheme(ui);
     // The style may have changed in the file, or from init.lua.
-    ext_view.syncStyle(ui);
+    _ = ext_view.syncStyle(ui);
     if (ui.on_settings_changed) |callback| callback();
 }
 
 /// Writes the settings; what init.lua fixes keeps its value in the file.
-pub fn saveSettings(ui: *Ui) void {
-    saveSettingsPatch(ui, .all);
+/// Returns a user-facing failure message if saving did not succeed.
+pub fn saveSettings(ui: *Ui) ?[:0]const u8 {
+    return saveSettingsPatch(ui, .all);
 }
 
 /// Applies a single targeted change onto the latest `settings.conf` on disk so
 /// external edits made while Settings is open are preserved.
-pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) void {
+/// Returns a user-facing failure message if saving did not succeed.
+pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) ?[:0]const u8 {
     var kept: [kept_keys_max][]const u8 = undefined;
     var kept_count: usize = 0;
     if (ui.ext_registry) |registry| {
@@ -115,6 +119,7 @@ pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) void {
             kept_count += 1;
         }
     }
+    var failure: ?[:0]const u8 = null;
     ui.settings.savePatch(
         ui.gpa,
         ui.settings_path,
@@ -122,10 +127,10 @@ pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) void {
         patch,
     ) catch |err| {
         log.warn("saving settings: {t}", .{err});
-        ui.showFailure(switch (err) {
+        failure = switch (err) {
             error.TooLarge => "Settings not saved: settings.conf would pass 64 KB",
             else => "Could not save the settings",
-        });
+        };
     };
     applyOverrides(ui);
     ui.settings_stamp = settings_mod.Stamp.of(ui.settings_path.ptr);
@@ -133,6 +138,7 @@ pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) void {
     window_layout.applyLayout(ui);
     applyIconTheme(ui);
     if (ui.on_settings_changed) |callback| callback();
+    return failure;
 }
 
 /// `lumen.set` in init.lua, over the file's values.
@@ -200,6 +206,7 @@ fn currentTheme(ui: *Ui) *const themes.Theme {
 /// through Change Theme).
 pub fn applyAppearance(ui: *Ui, preview: ?*const themes.Theme) void {
     os.assertMainThread();
+    const css = ui.appearance.css orelse return;
     const theme = preview orelse currentTheme(ui);
     var out: std.Io.Writer.Allocating = .init(ui.gpa);
     defer out.deinit();
@@ -214,7 +221,7 @@ pub fn applyAppearance(ui: *Ui, preview: ?*const themes.Theme) void {
     const hash = std.hash.Wyhash.hash(0, text);
     if (hash == ui.appearance.css_hash) return;
     ui.appearance.css_hash = hash;
-    c.gtk_css_provider_load_from_string(ui.appearance.css, @ptrCast(text.ptr));
+    c.gtk_css_provider_load_from_string(css, @ptrCast(text.ptr));
 }
 
 /// The style's CSS, between Lumen's and the user's: styles/<name>/style.css,
@@ -292,11 +299,30 @@ const CssFile = struct {
 var style_css_file: CssFile = .{};
 var user_css_file: CssFile = .{};
 
-pub fn shutdown(gpa: std.mem.Allocator) void {
+pub fn shutdown(ui: *Ui) void {
     os.assertMainThread();
-    style_css_file.text.deinit(gpa);
+    if (ui.appearance.interface_settings) |interface_settings| {
+        if (ui.appearance.interface_settings_handler != 0) {
+            c.g_signal_handler_disconnect(
+                @ptrCast(interface_settings),
+                ui.appearance.interface_settings_handler,
+            );
+            ui.appearance.interface_settings_handler = 0;
+        }
+        c.g_object_unref(interface_settings);
+        ui.appearance.interface_settings = null;
+    }
+    if (ui.appearance.css) |css| {
+        if (c.gdk_display_get_default()) |display| {
+            c.gtk_style_context_remove_provider_for_display(display, @ptrCast(css));
+        }
+        c.g_object_unref(css);
+        ui.appearance.css = null;
+        ui.appearance.css_hash = 0;
+    }
+    style_css_file.text.deinit(ui.gpa);
     style_css_file = .{};
-    user_css_file.text.deinit(gpa);
+    user_css_file.text.deinit(ui.gpa);
     user_css_file = .{};
 }
 
@@ -371,7 +397,12 @@ pub fn watchColorScheme(ui: *Ui) void {
     const interface_settings = c.g_settings_new(interface_schema);
     ui.appearance.interface_settings = interface_settings;
     const signal = "changed::" ++ color_scheme_key;
-    widgets.connect(interface_settings, signal, &onColorScheme, ui);
+    ui.appearance.interface_settings_handler = widgets.connectId(
+        interface_settings,
+        signal,
+        &onColorScheme,
+        ui,
+    );
 }
 
 fn onColorScheme(_: *c.GSettings, _: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
