@@ -377,7 +377,22 @@ const Connection = struct {
             if (bytes_read == 0) return .done;
             self.bytes.items.len += bytes_read;
         }
-        return .done;
+        // Buffer full: probe for EOF rather than truncating oversized requests.
+        while (true) {
+            var extra: [1]u8 = undefined;
+            const bytes_read = linux.read(self.fd, &extra, extra.len);
+            if (failed(bytes_read)) |errno| switch (errno) {
+                .AGAIN => return .more,
+                .INTR => continue,
+                else => {
+                    log.warn("dropped a request: {t}", .{errno});
+                    return .failed;
+                },
+            };
+            if (bytes_read == 0) return .done;
+            log.warn("dropped a request over {d} bytes", .{ipc.request_bytes_max});
+            return .failed;
+        }
     }
 
     /// Runs the request and starts sending the answer.
@@ -698,4 +713,64 @@ test "shutdown ends the connections still open" {
     var got: [8]u8 = undefined;
     const bytes_read = try os.unix.readSome(silent, &got, os.monotonicNs() + std.time.ns_per_s);
     try testing.expectEqual(@as(usize, 0), bytes_read);
+}
+
+const TestReadOutcome = enum { more, done, failed };
+
+fn readWithTestConnection(send_len: usize) !TestReadOutcome {
+    var pair: [2]linux.fd_t = undefined;
+    const flags: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    if (failed(linux.socketpair(linux.AF.UNIX, flags, 0, &pair)) != null) return error.SocketFailed;
+    defer _ = linux.close(pair[0]);
+    const get_fl = linux.fcntl(pair[0], linux.F.GETFL, 0);
+    if (failed(get_fl) != null) return error.FcntlFailed;
+    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+    if (failed(linux.fcntl(pair[0], linux.F.SETFL, get_fl | nonblock)) != null) {
+        return error.FcntlFailed;
+    }
+
+    const Sender = struct {
+        fd: linux.fd_t,
+        len: usize,
+        sent_ok: bool = false,
+        fn run(s: *@This()) void {
+            defer _ = linux.close(s.fd);
+            var chunk: [4096]u8 = @splat('a');
+            var sent: usize = 0;
+            while (sent < s.len) {
+                const n = @min(chunk.len, s.len - sent);
+                if (!os.unix.sendAll(s.fd, chunk[0..n])) return;
+                sent += n;
+            }
+            s.sent_ok = true;
+        }
+    };
+    var sender: Sender = .{ .fd = pair[1], .len = send_len };
+    const thread = try std.Thread.spawn(.{}, Sender.run, .{&sender});
+
+    const prev_gpa = server.gpa;
+    server.gpa = testing.allocator;
+    defer server.gpa = prev_gpa;
+
+    var conn: Connection = .{ .fd = pair[0] };
+    defer conn.bytes.deinit(testing.allocator);
+    const deadline_ns = os.monotonicNs() + 5 * std.time.ns_per_s;
+    const outcome: TestReadOutcome = while (os.monotonicNs() < deadline_ns) {
+        switch (conn.read()) {
+            .more => os.sleepUs(500),
+            .done => break .done,
+            .failed => break .failed,
+        }
+    } else {
+        thread.join();
+        return error.Timeout;
+    };
+    thread.join();
+    if (outcome == .done) try testing.expect(sender.sent_ok);
+    return outcome;
+}
+
+test "Connection.read accepts exact request_bytes_max with EOF and rejects +1 byte" {
+    try testing.expectEqual(.done, try readWithTestConnection(ipc.request_bytes_max));
+    try testing.expectEqual(.failed, try readWithTestConnection(ipc.request_bytes_max + 1));
 }

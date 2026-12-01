@@ -98,9 +98,18 @@ fn makeValidUtf8(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}
     return valid.items;
 }
 
+fn hasHyprlandEnv() bool {
+    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return false;
+    return signature_z[0] != 0;
+}
+
 fn query(arena: std.mem.Allocator, comptime T: type, what: [:0]const u8) ?T {
-    const json = request(arena, what) orelse
-        (proc.outputTimeout(arena, &.{ "hyprctl", "-j", what }, 300) orelse return null);
+    if (!hasHyprlandEnv()) return null;
+    const json = switch (request(arena, what)) {
+        .reply => |body| body,
+        .refused => return null,
+        .unavailable => proc.outputTimeout(arena, &.{ "hyprctl", "-j", what }, 300) orelse return null,
+    };
     return parse(T, arena, json) orelse {
         log.warn("hyprctl {s}: unexpected JSON", .{what});
         return null;
@@ -109,10 +118,10 @@ fn query(arena: std.mem.Allocator, comptime T: type, what: [:0]const u8) ?T {
 
 /// What `hyprctl -j <what>` prints, straight from Hyprland's socket: every
 /// show asks for the focused monitor, and starting hyprctl for it took ~4 ms
-/// against 0.04. Null when the socket cannot be reached.
-fn request(arena: std.mem.Allocator, what: []const u8) ?[]const u8 {
+/// against 0.04.
+fn request(arena: std.mem.Allocator, what: []const u8) TalkResult {
     var message_buffer: [64]u8 = undefined;
-    const message = std.mem.print(&message_buffer, "j/{s}", .{what}) catch return null;
+    const message = std.mem.print(&message_buffer, "j/{s}", .{what}) catch return .unavailable;
     return talk(arena, message);
 }
 
@@ -205,25 +214,30 @@ const Socket = enum {
     }
 };
 
-/// Connects to one of Hyprland's sockets; null without Hyprland or if peer UID differs.
-fn connect(socket: Socket, options: os.unix.ConnectOptions) ?linux.fd_t {
-    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return null;
-    const runtime_dir_z = c.g_getenv(ipc.env.runtime_dir) orelse return null;
+const ConnectResult = union(enum) { fd: linux.fd_t, unavailable, refused };
+const TalkResult = union(enum) { reply: []const u8, unavailable, refused };
+
+/// Connects to one of Hyprland's sockets; `.unavailable` without Hyprland,
+/// `.refused` if peer UID differs.
+fn connect(socket: Socket, options: os.unix.ConnectOptions) ConnectResult {
+    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return .unavailable;
+    const runtime_dir_z = c.g_getenv(ipc.env.runtime_dir) orelse return .unavailable;
     const instance_signature = std.mem.span(signature_z);
+    if (instance_signature.len == 0) return .unavailable;
     const runtime_dir = std.mem.span(runtime_dir_z);
     var path_buffer: [@sizeOf(@FieldType(linux.sockaddr.un, "path"))]u8 = undefined;
     const path = std.mem.print(
         &path_buffer,
         "{s}/hypr/{s}/{s}",
         .{ runtime_dir, instance_signature, socket.fileName() },
-    ) catch return null;
-    const fd = os.unix.connect(path, options) orelse return null;
+    ) catch return .unavailable;
+    const fd = os.unix.connect(path, options) orelse return .unavailable;
     if (os.unix.peerUid(fd) != linux.getuid()) {
         log.warn("refused Hyprland socket {s} owned by another user", .{path});
         _ = linux.close(fd);
-        return null;
+        return .refused;
     }
-    return fd;
+    return .{ .fd = fd };
 }
 
 /// A compositor that does not answer must not freeze the window.
@@ -238,25 +252,29 @@ comptime {
 }
 
 /// Sends `message` to the request socket and reads the whole answer.
-fn talk(arena: std.mem.Allocator, message: []const u8) ?[]const u8 {
-    const fd = connect(.requests, .{}) orelse return null;
+fn talk(arena: std.mem.Allocator, message: []const u8) TalkResult {
+    const fd = switch (connect(.requests, .{})) {
+        .fd => |socket_fd| socket_fd,
+        .unavailable => return .unavailable,
+        .refused => return .refused,
+    };
     defer _ = linux.close(fd);
-    if (!os.unix.sendAll(fd, message)) return null;
+    if (!os.unix.sendAll(fd, message)) return .unavailable;
     const deadline_ns = os.monotonicNs() + answer_timeout_ns;
     var answer: std.ArrayList(u8) = .empty;
     while (true) {
         if (answer.items.len >= answer_bytes_max) {
             log.warn("{s}: answer over {d} bytes, dropped", .{ message, answer_bytes_max });
-            return null;
+            return .unavailable;
         }
         const room = answer_bytes_max - answer.items.len;
-        answer.ensureUnusedCapacity(arena, @min(answer_chunk_bytes, room)) catch return null;
+        answer.ensureUnusedCapacity(arena, @min(answer_chunk_bytes, room)) catch return .unavailable;
         const spare = answer.unusedCapacitySlice()[0..@min(answer.unusedCapacitySlice().len, room)];
-        const chunk_len = os.unix.readSome(fd, spare, deadline_ns) catch return null;
+        const chunk_len = os.unix.readSome(fd, spare, deadline_ns) catch return .unavailable;
         if (chunk_len == 0) break;
         answer.items.len += chunk_len;
     }
-    return if (answer.items.len > 0) answer.items else null;
+    return if (answer.items.len > 0) .{ .reply = answer.items } else .unavailable;
 }
 
 const dispatch_reply_timeout_ms = 500;
@@ -418,11 +436,17 @@ fn dispatchOverFd(fd: linux.fd_t, message: []const u8, mode: ReplyMode) bool {
     return true;
 }
 
+const DispatchOutcome = enum { sent, unavailable, refused };
+
 /// Sends dispatches over Hyprland's request socket, waiting for the reply
-/// without blocking GTK (in `.async` mode). False only when nothing was sent.
-fn dispatchOver(message: []const u8, mode: ReplyMode) bool {
-    const fd = connect(.requests, .{}) orelse return false;
-    return dispatchOverFd(fd, message, mode);
+/// without blocking GTK (in `.async` mode).
+fn dispatchOver(message: []const u8, mode: ReplyMode) DispatchOutcome {
+    const fd = switch (connect(.requests, .{})) {
+        .fd => |socket_fd| socket_fd,
+        .unavailable => return .unavailable,
+        .refused => return .refused,
+    };
+    return if (dispatchOverFd(fd, message, mode)) .sent else .unavailable;
 }
 
 // ---------------------------------------------------------------- dispatches
@@ -612,10 +636,14 @@ var syntax_cache: SyntaxCache = .{};
 fn currentSyntax(gpa: std.mem.Allocator) Syntax {
     const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return .hyprlang;
     const signature = std.mem.span(signature_z);
+    if (signature.len == 0) return .hyprlang;
     if (syntax_cache.get(signature)) |syntax| return syntax;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const reply = talk(arena_state.allocator(), lua_probe) orelse return .hyprlang;
+    const reply = switch (talk(arena_state.allocator(), lua_probe)) {
+        .reply => |body| body,
+        .unavailable, .refused => return .hyprlang,
+    };
     const syntax = syntaxFromProbe(reply);
     log.debug("dispatch syntax: {t}", .{syntax});
     syntax_cache.put(signature, syntax);
@@ -646,6 +674,7 @@ pub fn batch(gpa: std.mem.Allocator, commands: []const Dispatch) void {
 }
 
 fn spawnBatch(gpa: std.mem.Allocator, commands: []const []const u8) void {
+    if (!hasHyprlandEnv()) return;
     const batch_z = batchString(gpa, commands) catch return;
     defer gpa.free(batch_z);
     _ = proc.spawn(&.{ "hyprctl", "--batch", batch_z });
@@ -785,7 +814,11 @@ fn sendQueuedMode(mode: ReplyMode) void {
     if (dispatch_queue.len == 0) return;
     const queued = dispatch_queue.buffer[0..dispatch_queue.len];
     dispatch_queue.len = 0;
-    if (dispatchOver(queued, mode)) return;
+    switch (dispatchOver(queued, mode)) {
+        .sent, .refused => return,
+        .unavailable => {},
+    }
+    if (!hasHyprlandEnv()) return;
     assert(std.mem.startsWith(u8, queued, batch_prefix));
     // The queue without its prefix, and the terminating zero.
     var batch_buffer: [dispatch_queue_bytes_max]u8 = undefined;
@@ -845,16 +878,18 @@ const FocusWaiter = struct {
         waiter.watch_source = 0;
         waiter.timer_source = 0;
         waiter.events_fd = -1;
+        waiter.callbacks_count = 0;
+        waiter.events_len = 0;
     }
 
     /// Stops waiting and calls everyone who asked, once each.
     fn fire(waiter: *FocusWaiter) void {
-        waiter.stop();
-        assert(!waiter.waiting());
-        // A callback may ask again: it gets a fresh list.
+        // Snapshot callbacks before `stop` resets `callbacks_count`; a callback
+        // may register another wait on a clean slate.
         const callbacks = waiter.callbacks;
         const callbacks_count = waiter.callbacks_count;
-        waiter.callbacks_count = 0;
+        waiter.stop();
+        assert(!waiter.waiting());
         for (callbacks[0..callbacks_count]) |entry| entry.callback(entry.context);
     }
 };
@@ -898,9 +933,12 @@ pub fn afterFocusChange(
     // Already waiting: one event serves all.
     if (waiter.waiting()) return;
     waiter.events_len = 0;
-    if (connect(.events, .{ .nonblock = true })) |fd| {
-        waiter.events_fd = fd;
-        waiter.watch_source = c.g_unix_fd_add(fd, c.G_IO_IN, &afterFocusChangeEventsCallback, null);
+    switch (connect(.events, .{ .nonblock = true })) {
+        .fd => |fd| {
+            waiter.events_fd = fd;
+            waiter.watch_source = c.g_unix_fd_add(fd, c.G_IO_IN, &afterFocusChangeEventsCallback, null);
+        },
+        .unavailable, .refused => {},
     }
     waiter.timer_source = c.g_timeout_add(fallback_ms, &afterFocusChangeTimeoutCallback, null);
 }
@@ -1494,4 +1532,30 @@ test "dispatchOverFd keeps socket open until peer replies in sync and async mode
         try testing.expect(peer.got_msg);
         try testing.expect(peer.reply_ok);
     }
+}
+
+test "FocusWaiter.stop clears pending callbacks and events buffer" {
+    const Counter = struct {
+        var calls: usize = 0;
+        fn hit(_: usize) void {
+            calls += 1;
+        }
+    };
+    Counter.calls = 0;
+    var waiter: FocusWaiter = .{};
+    waiter.callbacks[0] = .{ .callback = &Counter.hit, .context = 1 };
+    waiter.callbacks_count = 1;
+    waiter.events_len = 17;
+    waiter.stop();
+    try testing.expectEqual(@as(usize, 0), waiter.callbacks_count);
+    try testing.expectEqual(@as(usize, 0), waiter.events_len);
+    waiter.fire();
+    try testing.expectEqual(@as(usize, 0), Counter.calls);
+
+    // Active callbacks still fire once when fire() is called before stop().
+    waiter.callbacks[0] = .{ .callback = &Counter.hit, .context = 2 };
+    waiter.callbacks_count = 1;
+    waiter.fire();
+    try testing.expectEqual(@as(usize, 1), Counter.calls);
+    try testing.expectEqual(@as(usize, 0), waiter.callbacks_count);
 }

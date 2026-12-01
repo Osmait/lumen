@@ -54,6 +54,21 @@ pub const Spec = struct {
 /// the tests use).
 pub const views = "root, clipboard, windows, files, contents,\nsettings, themes, default_apps";
 
+/// Whether `view_name` is accepted by `--view` (`Ui.View` except `.ext`,
+/// which opens through `--command`). Verified against `Ui.View` at comptime
+/// in `main.zig`.
+pub fn validView(view_name: []const u8) bool {
+    const allowed = [_][]const u8{
+        "root",     "clipboard", "windows",      "files",  "contents",
+        "settings", "themes",    "default_apps", "choose", "dmenu",
+        "prefs",    "input",     "form",
+    };
+    for (allowed) |view| {
+        if (std.mem.eql(u8, view_name, view)) return true;
+    }
+    return false;
+}
+
 pub const specs: std.enums.EnumArray(Flag, Spec) = .init(.{
     .toggle = .{
         .group = .window,
@@ -294,4 +309,9 @@ test "needsDaemon looks at every flag, not just the first" {
     try std.testing.expect(needsDaemon(@as(Args, &.{ "--update", "--show" })));
     const pointers = [_][*:0]const u8{ "--show", "--reload" };
     try std.testing.expect(needsDaemon(@as([]const [*:0]const u8, &pointers)));
+
+    try std.testing.expect(validView("choose"));
+    try std.testing.expect(validView("files"));
+    try std.testing.expect(!validView("ext"));
+    try std.testing.expect(!validView("typo"));
 }

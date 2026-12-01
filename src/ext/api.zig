@@ -501,23 +501,28 @@ fn lumenLog(L: *lua.State) lua.Error!c_int {
     var line: std.Io.Writer = .fixed(&line_buffer);
     const arguments_count = lua.c.lua_gettop(L);
     var argument: c_int = 1;
-    while (argument <= arguments_count) : (argument += 1) {
+    var truncated = false;
+    while (argument <= arguments_count and !truncated) : (argument += 1) {
+        if (argument > 1 and !writeCut(&line, "\t")) {
+            truncated = true;
+            break;
+        }
         var length: usize = 0;
         const text = lua.c.luaL_tolstring(L, argument, &length);
-        if (argument > 1) writeCut(&line, "\t");
-        writeCut(&line, text[0..length]);
+        if (!writeCut(&line, text[0..length])) truncated = true;
         lua.pop(L, 1);
     }
     log.info("[{s}] {s}", .{ extensionOf(L).id, line.buffered() });
     return 0;
 }
 
-/// Writes as much of `bytes` as `line` has room for: a log line too long
-/// is cut, as `log_line_bytes_max` says, not dropped.
-fn writeCut(line: *std.Io.Writer, bytes: []const u8) void {
-    const fitting = bytes[0..@min(bytes.len, line.unusedCapacityLen())];
+/// Writes as much of `bytes` as `line` has room for, stopping cleanly on a
+/// UTF-8 character boundary. Returns false when `bytes` was truncated.
+fn writeCut(line: *std.Io.Writer, bytes: []const u8) bool {
+    const fitting = lua.cut(bytes, line.unusedCapacityLen());
     // A fixed writer with room for every byte cannot fail.
     line.writeAll(fitting) catch unreachable;
+    return fitting.len == bytes.len;
 }
 
 /// `lumen.theme{ id, name, dark, bg, fg, accent [, surface, ink] }`: a
@@ -607,6 +612,9 @@ fn keymap(L: *lua.State) lua.Error!c_int {
     const load = try loadOfConfig(L, "lumen.keymap", .init_lua);
     if (load.keymaps.items.len >= keymaps_max) {
         return lua.fail(L, "lumen.keymap: at most {d} keymaps", .{keymaps_max});
+    }
+    if (keys.len > api_text_bytes_max) {
+        return lua.fail(L, "lumen.keymap: keys is too long", .{});
     }
     if (target.len > api_text_bytes_max) {
         return lua.fail(L, "lumen.keymap: target is too long", .{});
@@ -1164,4 +1172,41 @@ test "lumen.storage.all returns whatever set took" {
         \\while t.next do depth = depth + 1 t = t.next end
         \\assert(depth == 32, depth)
     );
+}
+
+test "writeCut preserves UTF-8 character boundaries and keymap bounds keys length" {
+    var buf: [4]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    // "ab" (2 bytes) + "€" (3 bytes) cannot fit in 4 bytes: cut leaves "ab" and signals truncation.
+    try std.testing.expect(!writeCut(&w, "ab\xe2\x82\xac"));
+    try std.testing.expectEqualStrings("ab", w.buffered());
+    try std.testing.expect(std.unicode.utf8ValidateSlice(w.buffered()));
+
+    var tiny_buf: [2]u8 = undefined;
+    var tiny: std.Io.Writer = .fixed(&tiny_buf);
+    try std.testing.expect(writeCut(&tiny, "ok"));
+    try std.testing.expect(!writeCut(&tiny, "\t"));
+
+    // lumen.keymap rejects keys exceeding api_text_bytes_max.
+    const big_key: [api_text_bytes_max + 8]u8 = @splat('a');
+    var script_buf: [big_key.len + 64]u8 = undefined;
+    const script = try std.mem.printSentinel(
+        &script_buf,
+        "lumen.keymap(\"{s}\", \"files\")",
+        .{big_key},
+        0,
+    );
+    var test_dir = std.testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const data = try testDataDir(&test_dir, &path_buffer);
+
+    var probe: TestExtension = undefined;
+    try probe.init(data);
+    defer probe.deinit();
+    var load_state: Load = .{ .arena = probe.arena_state.allocator() };
+    probe.extension.id = Host.config_extension_id;
+    probe.extension.load = &load_state;
+    const err_msg = probe.run(script, std.time.ns_per_s) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, err_msg, "keys is too long") != null);
 }

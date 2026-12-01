@@ -66,6 +66,7 @@ fn hashLua(hasher: *std.hash.Wyhash, folder: [:0]const u8) void {
 /// style's own): its files first, then its subfolders, so the `.lua` files
 /// beside a big subfolder are never the ones `stamp_entries_max` leaves out.
 fn hashLuaDir(folder: [:0]const u8, depth: usize, entries_seen: *usize) u64 {
+    if (entries_seen.* >= stamp_entries_max) return 0;
     // The extension's own folder may be a link (to where it is written);
     // links below it are not followed.
     const opened = if (depth == 0) os.openDir(folder.ptr) else os.openDirNoFollow(folder.ptr);
@@ -98,13 +99,15 @@ fn hashLuaDir(folder: [:0]const u8, depth: usize, entries_seen: *usize) u64 {
         hashFile(&file_hasher, path);
         sum +%= file_hasher.final();
     }
-    if (!has_subfolders or depth + 1 >= stamp_depth_max) return sum;
+    if (!has_subfolders or depth + 1 >= stamp_depth_max or entries_seen.* >= stamp_entries_max) {
+        return sum;
+    }
     // Again from the start, for the subfolders among the entries read.
     const linux = std.os.linux;
     if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return sum;
     iter = .{ .fd = fd };
     var index: usize = 0;
-    while (index < entries_here) : (index += 1) {
+    while (index < entries_here and entries_seen.* < stamp_entries_max) : (index += 1) {
         const entry = (iter.next() catch null) orelse break;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         var path_buffer: [4096]u8 = undefined;
@@ -222,4 +225,27 @@ test "stamp follows an extension folder that is a link" {
     try std.testing.expect(before != after_init);
     try test_dir.write("code/demo/lib/helper.lua", "return 22\n");
     try std.testing.expect(stamp(test_dir.absolute, "") != after_init);
+}
+
+test "hashLuaDir stops descending subfolders once entries_seen hits stamp_entries_max" {
+    var test_dir = try os.TestDir.init();
+    defer test_dir.deinit();
+    try test_dir.write("root/sub/nested.lua", "return 1\n");
+    var name_buf: [64]u8 = undefined;
+    for (0..stamp_entries_max) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "root/f_{d}.txt", .{i});
+        try test_dir.write(name, "x");
+    }
+    var root_buf: [4096]u8 = undefined;
+    const root_path = try test_dir.path(&root_buf, "root");
+    var seen_first: usize = 0;
+    const sum_first = hashLuaDir(root_path, 0, &seen_first);
+    try std.testing.expectEqual(@as(usize, stamp_entries_max), seen_first);
+
+    // Modifying root/sub/nested.lua must neither change sum nor increment seen_first.
+    try test_dir.write("root/sub/nested.lua", "return 99999\n");
+    var seen_second: usize = 0;
+    const sum_second = hashLuaDir(root_path, 0, &seen_second);
+    try std.testing.expectEqual(@as(usize, stamp_entries_max), seen_second);
+    try std.testing.expectEqual(sum_first, sum_second);
 }

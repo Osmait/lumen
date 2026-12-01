@@ -124,7 +124,7 @@ pub fn iconForClass(self: *const Apps, class: []const u8) ?*c.GIcon {
 /// `app_info` as the GDesktopAppInfo it is, or null when it is another
 /// kind: g_app_info_get_all gives those on Linux, but GAppInfo is only an
 /// interface, so the type is checked before the cast, not assumed.
-fn asDesktop(app_info: *c.GAppInfo) ?*c.GDesktopAppInfo {
+pub fn asDesktop(app_info: *c.GAppInfo) ?*c.GDesktopAppInfo {
     const desktop_type = c.g_desktop_app_info_get_type();
     if (c.g_type_check_instance_is_a(app_info, desktop_type) == 0) return null;
     return @ptrCast(app_info);

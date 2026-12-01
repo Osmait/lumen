@@ -38,12 +38,19 @@ fn belowHome(path: []const u8, home: []const u8) ?[]const u8 {
 /// "invoicehs.pdf"; without, text shows in the order it is stored. Only
 /// for display: actions keep the raw path.
 pub fn displayText(arena: std.mem.Allocator, raw: []const u8) [:0]const u8 {
+    return displayTextAlloc(arena, raw) catch "";
+}
+
+pub fn displayTextAlloc(
+    arena: std.mem.Allocator,
+    raw: []const u8,
+) std.mem.Allocator.Error![:0]const u8 {
     // Most text is printable ASCII, which stays as it is.
     for (raw) |byte| {
         if (byte < ascii_space or byte >= ascii_delete) break;
-    } else return arena.dupeSentinel(u8, raw, 0) catch "";
+    } else return arena.dupeSentinel(u8, raw, 0);
     var out: std.ArrayList(u8) = .empty;
-    out.ensureTotalCapacity(arena, raw.len + 1) catch return "";
+    try out.ensureTotalCapacity(arena, raw.len + 1);
     var at: usize = 0;
     while (at < raw.len) {
         const sequence_bytes = std.unicode.utf8ByteSequenceLength(raw[at]) catch 0;
@@ -51,19 +58,19 @@ pub fn displayText(arena: std.mem.Allocator, raw: []const u8) [:0]const u8 {
         const valid = sequence_bytes > 0 and sequence_end <= raw.len and
             std.unicode.utf8ValidateSlice(raw[at..sequence_end]);
         if (!valid) {
-            out.appendSlice(arena, "\u{FFFD}") catch return "";
+            try out.appendSlice(arena, "\u{FFFD}");
             at += 1;
             continue;
         }
         const code_point = std.unicode.utf8Decode(raw[at..sequence_end]) catch 0;
         if (shownAsSpace(code_point)) {
-            out.append(arena, ' ') catch return "";
+            try out.append(arena, ' ');
         } else if (!isBidiControl(code_point)) {
-            out.appendSlice(arena, raw[at..sequence_end]) catch return "";
+            try out.appendSlice(arena, raw[at..sequence_end]);
         }
         at = sequence_end;
     }
-    return out.toOwnedSliceSentinel(arena, 0) catch "";
+    return out.toOwnedSliceSentinel(arena, 0);
 }
 
 /// ASCII's control characters: below the space, and DEL.

@@ -55,7 +55,11 @@ pub fn main(init: std.process.Init.Minimal) void {
         }
         if (passable(arguments)) {
             if (encodeArguments(arguments)) |request_head| {
-                if (ask(runtime_dir, app_id, request_head)) |status| linux.exit_group(status);
+                switch (ask(runtime_dir, app_id, request_head)) {
+                    .exited => |status| linux.exit_group(status),
+                    .foreign_socket => runFull(argv, envp),
+                    .no_daemon => {},
+                }
                 // No daemon: one is started apart from this terminal, and
                 // asked once it listens. Commands that only ask a running
                 // daemon do not start one (lumen-gtk says it is not running),
@@ -129,10 +133,19 @@ fn askStarted(
 ) ?u8 {
     const deadline_ns = os.monotonicNs() + daemon_start_timeout_ns;
     while (os.monotonicNs() < deadline_ns) {
-        if (ask(runtime_dir, app_id, request_bytes)) |status| return status;
+        switch (ask(runtime_dir, app_id, request_bytes)) {
+            .exited => |status| return status,
+            .foreign_socket => return null,
+            .no_daemon => {},
+        }
         // It exited: another daemon won the race (asked once more), or it
         // failed (lumen-gtk runs here and says why).
-        if (exitedChild(daemon_pid)) return ask(runtime_dir, app_id, request_bytes);
+        if (exitedChild(daemon_pid)) {
+            return switch (ask(runtime_dir, app_id, request_bytes)) {
+                .exited => |status| status,
+                .foreign_socket, .no_daemon => null,
+            };
+        }
         os.sleepUs(daemon_start_poll_us);
     }
     return null;
@@ -163,7 +176,10 @@ fn storeCopy(
     // A copy too large to keep is dropped here, as lumen-gtk would.
     if (copy_bytes == copy_buffer.len) linux.exit_group(0);
     const request_bytes = head.len + copy_bytes;
-    if (ask(runtime_dir, app_id, request[0..request_bytes])) |status| linux.exit_group(status);
+    switch (ask(runtime_dir, app_id, request[0..request_bytes])) {
+        .exited => |status| linux.exit_group(status),
+        .no_daemon, .foreign_socket => {},
+    }
     stdinFrom(copy_buffer[0..copy_bytes]);
     runFull(argv, envp);
 }
@@ -212,10 +228,25 @@ fn passable(arguments: []const [*:0]const u8) bool {
         if (spec.value == .required) {
             if (argument_index + 1 == arguments.len) return false;
             argument_index += 1;
+            if (flag == .view and !cli.validView(std.mem.span(arguments[argument_index]))) {
+                return false;
+            }
         }
     }
     return true;
 }
+
+const Exchange = union(enum) {
+    answered: ipc.Answer,
+    no_daemon,
+    foreign_socket,
+};
+
+const Ask = union(enum) {
+    exited: u8,
+    no_daemon,
+    foreign_socket,
+};
 
 /// Its own version, then the running daemon's: after an update the daemon
 /// started before it still runs the old one until it is restarted.
@@ -225,13 +256,20 @@ fn printVersion(environ: std.process.Environ) noreturn {
     const runtime_dir = getEnv(environ, ipc.env.runtime_dir) orelse linux.exit_group(0);
     const app_id = getEnv(environ, ipc.env.app_id) orelse ipc.app_id_default;
     const request_head = encodeArguments(&.{"--version"}) orelse linux.exit_group(0);
-    const answer = exchange(runtime_dir, app_id, request_head) orelse linux.exit_group(0);
+    const answer = switch (exchange(runtime_dir, app_id, request_head)) {
+        .answered => |ans| ans,
+        .no_daemon, .foreign_socket => linux.exit_group(0),
+    };
     const theirs = std.mem.trim(u8, answer.stdout, " \n");
     const restart = "restart it: lumen --quit; lumen --daemon\n";
-    if (answer.status != 0) {
-        // A daemon from before 0.1.0 does not know the option.
+    if (answer.status == 2) {
+        // A daemon from before 0.1.0 does not know the option and returns usage status 2.
         _ = writeAll(2, "lumen: the running daemon is older; " ++ restart);
         linux.exit_group(0);
+    }
+    if (answer.status != 0) {
+        _ = writeAll(2, answer.stderr);
+        linux.exit_group(answer.status);
     }
     _ = writeAll(1, "daemon ");
     _ = writeAll(1, theirs);
@@ -242,63 +280,71 @@ fn printVersion(environ: std.process.Environ) noreturn {
     linux.exit_group(0);
 }
 
-/// The daemon's exit status, or null when there is no daemon to ask.
+/// The daemon's exit status, or why there was no daemon of ours to ask.
 /// What it printed goes to this process's stdout and stderr; a write that
 /// fails there has nobody to tell.
-fn ask(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const u8) ?u8 {
-    const answer = exchange(runtime_dir, app_id, request_bytes) orelse return null;
-    _ = writeAll(1, answer.stdout);
-    _ = writeAll(2, answer.stderr);
-    return answer.status;
+fn ask(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const u8) Ask {
+    return switch (exchange(runtime_dir, app_id, request_bytes)) {
+        .answered => |answer| {
+            _ = writeAll(1, answer.stdout);
+            _ = writeAll(2, answer.stderr);
+            return .{ .exited = answer.status };
+        },
+        .no_daemon => .no_daemon,
+        .foreign_socket => .foreign_socket,
+    };
 }
 
 /// Sends a request (src/ipc.zig) to the daemon and returns its answer, in
-/// `answer_buffer`; null when there is no daemon of ours to ask.
-fn exchange(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const u8) ?ipc.Answer {
+/// `answer_buffer`. Distinguishes an untrusted socket from absent daemon so
+/// the caller does not fork/poll 500 times on another user's socket.
+fn exchange(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const u8) Exchange {
     var path_buffer: [256]u8 = undefined;
-    const path = ipc.socketPath(&path_buffer, runtime_dir, app_id) orelse return null;
+    const path = ipc.socketPath(&path_buffer, runtime_dir, app_id) orelse return .no_daemon;
     const fd = switch (unix.open(path, .{})) {
         .fd => |fd| fd,
-        .none => return null,
+        .none => return .no_daemon,
         // Alive but hung: neither waited for nor replaced by lumen-gtk.
-        .busy => return failedAnswer(not_answering),
+        .busy => return .{ .answered = failedAnswer(not_answering) },
     };
     // Our own daemon only: in a runtime folder others can write to, someone
     // else's socket would get the arguments and the copy.
     if (unix.peerUid(fd) != linux.getuid()) {
         _ = linux.close(fd);
         _ = writeAll(2, "lumen: the daemon's socket belongs to another user; not using it\n");
-        return null;
+        return .foreign_socket;
     }
     // From here on there is no going back to lumen-gtk: the daemon may act
     // on what it gets. A daemon that stops reading fails the send in time.
     setSendTimeout(fd, answer_timeout_s);
     if (!unix.sendAll(fd, request_bytes)) {
         _ = linux.close(fd);
-        return failedAnswer("lumen: the daemon closed the connection\n");
+        return .{ .answered = failedAnswer("lumen: the daemon closed the connection\n") };
     }
     // The daemon reads the request until this end; without it, both would
     // wait for each other forever.
     if (failed(linux.shutdown(fd, linux.SHUT.WR)) != null) {
         _ = linux.close(fd);
-        return failedAnswer("lumen: cannot finish the request to the daemon\n");
+        return .{ .answered = failedAnswer("lumen: cannot finish the request to the daemon\n") };
     }
     // The daemon answers on its main loop, at once for every command the
     // socket takes; one that has not after this long is hung.
     const deadline_ns = os.monotonicNs() + answer_timeout_s * std.time.ns_per_s;
     const answer_bytes = unix.readAll(fd, &answer_buffer, deadline_ns) catch |err| {
         _ = linux.close(fd);
-        return switch (err) {
+        return .{ .answered = switch (err) {
             error.Timeout => failedAnswer(not_answering),
             error.Syscall => failedAnswer("lumen: no answer from the daemon\n"),
-        };
+        } };
     };
     _ = linux.close(fd);
     if (answer_bytes < ipc.answer_header_bytes) {
-        return failedAnswer("lumen: no answer from the daemon\n");
+        return .{ .answered = failedAnswer("lumen: no answer from the daemon\n") };
     }
-    return ipc.parseAnswer(answer_buffer[0..answer_bytes]) orelse
-        failedAnswer("lumen: a truncated answer from the daemon\n");
+    return .{
+        .answered = ipc.parseAnswer(answer_buffer[0..answer_bytes]) orelse
+            failedAnswer("lumen: a truncated answer from the daemon\n"),
+    };
 }
 
 /// How long a request may take to send, and its answer to come.
@@ -374,6 +420,9 @@ test "what goes over the socket" {
     try std.testing.expect(!passable(&.{"--daemon"}));
     try std.testing.expect(!passable(&.{ "--dmenu", "--prompt", "x" }));
     try std.testing.expect(!passable(&.{"--view"}));
+    try std.testing.expect(passable(&.{ "--view", "choose" }));
+    try std.testing.expect(!passable(&.{ "--view", "typo" }));
+    try std.testing.expect(!passable(&.{ "--view", "ext" }));
     try std.testing.expect(!passable(&.{ "--install", "https://example.com/x.git" }));
     try std.testing.expectEqual(cli.Flag.clip_store, cli.parse("--clip-store").?);
 }

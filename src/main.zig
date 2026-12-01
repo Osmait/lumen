@@ -146,6 +146,14 @@ pub fn main(init: std.process.Init) !void {
         printToStderr(init.io, cli.usage);
         std.process.exit(@intCast(status_usage));
     };
+    if (request == .now) switch (request.now) {
+        .version => return printToStdout(init.io, version_line),
+        .clip_store => {
+            printToStderr(init.io, cli.usage);
+            std.process.exit(@intCast(status_usage));
+        },
+        else => {},
+    };
     // The daemon sends the choice encoded: a remote command line's output
     // must be UTF-8, a line of stdin need not be.
     if (request == .window and request.window.dmenu) Ui.dmenu.installCallerOutput();
@@ -459,9 +467,16 @@ const Request = union(enum) {
     };
 };
 
+comptime {
+    for (std.enums.values(Ui.View)) |view| {
+        std.debug.assert(cli.validView(@tagName(view)) == (view != .ext));
+    }
+}
+
 /// `arguments` (without the program's name) as a Request; null when they are
 /// not a valid command line. Pure: it neither reads nor changes the UI.
 fn parseRequest(arguments: []const [:0]const u8) ?Request {
+    if (arguments.len > ipc.arguments_max) return null;
     var window: Request.Window = .{};
     var argument_index: usize = 0;
     while (argument_index < arguments.len) : (argument_index += 1) {
@@ -504,7 +519,7 @@ fn parseRequest(arguments: []const [:0]const u8) ?Request {
             .update => {
                 window.extension_job = .update;
                 // The name is optional: without it, every git extension.
-                if (value.len > 0) window.extension_name = value;
+                window.extension_name = if (value.len > 0) value else null;
             },
             .as => window.install_as = value,
             .dmenu => window.dmenu = true,
@@ -1096,4 +1111,18 @@ test "storeClipInto fails on SQLite write lock and succeeds on intentional skips
 
     // Once unlocked, writing succeeds.
     try std.testing.expect(storeClipInto(&writer, true, 100, 10, "hello clip"));
+}
+
+test "parseRequest enforces arguments_max, handles --show --version/--clip-store, and clears update name" {
+    var too_many: [ipc.arguments_max + 1][:0]const u8 = @splat("--show");
+    try std.testing.expect(parseRequest(&too_many) == null);
+
+    const ver = parseRequest(&.{ "--show", "--version" }).?;
+    try std.testing.expectEqual(Request{ .now = .version }, ver);
+
+    const clip = parseRequest(&.{ "--show", "--clip-store" }).?;
+    try std.testing.expectEqual(Request{ .now = .clip_store }, clip);
+
+    const upd = parseRequest(&.{ "--install", "https://example.com/ext.git", "--update" }).?;
+    try std.testing.expectEqual(@as(?[]const u8, null), upd.window.extension_name);
 }

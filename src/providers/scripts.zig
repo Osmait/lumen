@@ -52,8 +52,10 @@ pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator) []Item {
     if (!cached) {
         const cache_arena = &cache.arena.?;
         _ = cache_arena.reset(.retain_capacity);
-        cache.items = scan(cache_arena.allocator(), path);
-        cache.stamp = folder_stamp;
+        const scanned = scan(cache_arena.allocator(), path);
+        cache.items = scanned.items;
+        // Partial scans (OOM) must not poison cache.stamp indefinitely.
+        cache.stamp = if (scanned.complete) folder_stamp else null;
     }
     const items = arena.alloc(Item, cache.items.len) catch return &.{};
     for (cache.items, items, 0..) |cached_item, *item, copied| {
@@ -135,9 +137,14 @@ fn modeOf(path: [*:0]const u8) u16 {
     return stx.mode;
 }
 
+const ScanResult = struct { items: []Item, complete: bool };
+
 /// Scans the scripts directory at `path`. Everything lives in `arena`.
-fn scan(arena: std.mem.Allocator, path: [:0]const u8) []Item {
-    const dir_handle = c.g_dir_open(path.ptr, 0, null) orelse return &.{};
+fn scan(arena: std.mem.Allocator, path: [:0]const u8) ScanResult {
+    const dir_handle = c.g_dir_open(path.ptr, 0, null) orelse return .{
+        .items = &.{},
+        .complete = true,
+    };
     defer c.g_dir_close(dir_handle);
 
     var items: std.ArrayList(Item) = .empty;
@@ -158,7 +165,11 @@ fn scan(arena: std.mem.Allocator, path: [:0]const u8) []Item {
             continue;
         };
     }
-    return items.toOwnedSlice(arena) catch items.items;
+    const owned = items.toOwnedSlice(arena) catch blk: {
+        dropped += 1;
+        break :blk items.items;
+    };
+    return .{ .items = owned, .complete = dropped == 0 };
 }
 
 /// The row for the script `name` in the folder at `path`, or null when the
@@ -190,11 +201,13 @@ fn itemOf(
         log.info("{s}: left out, it needs arguments (@raycast.argumentN)", .{name});
         return null;
     }
+    const title = try labels.displayTextAlloc(arena, metadata.title);
+    if (title.len == 0) return null;
     const subtitle = if (metadata.package_name.len > 0) metadata.package_name else "Script Command";
     return .{
         .key = try arena.print("script:{s}", .{name}),
-        .title = labels.displayText(arena, metadata.title),
-        .subtitle = labels.displayText(arena, subtitle),
+        .title = title,
+        .subtitle = try labels.displayTextAlloc(arena, subtitle),
         .accessory = "Script",
         .keywords = try arena.dupe(u8, metadata.description),
         .confirm = metadata.needs_confirmation,
@@ -329,7 +342,9 @@ test "scan skips non-executable files and sanitizes title and subtitle" {
     const scripts_dir = try test_dir.path(&dir_buffer, "scripts");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const items = scan(arena_state.allocator(), scripts_dir);
+    const scanned = scan(arena_state.allocator(), scripts_dir);
+    try std.testing.expect(scanned.complete);
+    const items = scanned.items;
     try std.testing.expectEqual(@as(usize, 1), items.len);
     try std.testing.expectEqualStrings("Hello World", items[0].title);
     try std.testing.expectEqualStrings("Dev Tools", items[0].subtitle);
@@ -367,7 +382,9 @@ test "scripts that need arguments are left out; the folder they run in" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const items = scan(arena, scripts_dir);
+    const scanned = scan(arena, scripts_dir);
+    try std.testing.expect(scanned.complete);
+    const items = scanned.items;
     try std.testing.expectEqual(@as(usize, 1), items.len);
     try std.testing.expectEqualStrings("Sync", items[0].title);
     try std.testing.expectEqualStrings("/srv/app", items[0].action.script.cwd);
@@ -392,4 +409,38 @@ test "emoji icons, joined ones included, and names that are not" {
     try std.testing.expect(!looksLikeEmoji("utilities-terminal"));
     try std.testing.expect(!looksLikeEmoji(""));
     try std.testing.expect(!looksLikeEmoji("\xff\xfe"));
+}
+
+test "itemOf skips bidi-only empty titles and scan marks incomplete on OOM" {
+    var test_dir = try os.TestDir.init();
+    defer test_dir.deinit();
+    try test_dir.mkdir("scripts");
+    try test_dir.write("scripts/bidi.sh", "#!/bin/sh\n# @raycast.title \xe2\x80\xae\n");
+    try test_dir.write("scripts/ok.sh", "#!/bin/sh\n# @raycast.title HelloWorld\n");
+    var p1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var p2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bidi_path = try test_dir.path(&p1, "scripts/bidi.sh");
+    const ok_path = try test_dir.path(&p2, "scripts/ok.sh");
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, bidi_path, 0o755)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, ok_path, 0o755)));
+
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const scripts_dir = try test_dir.path(&dir_buf, "scripts");
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqual(@as(?Item, null), try itemOf(arena, scripts_dir, "bidi.sh"));
+
+    var oom_item_buf: [128]u8 = undefined;
+    var oom_item_fba: std.heap.FixedBufferAllocator = .init(&oom_item_buf);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        itemOf(oom_item_fba.allocator(), scripts_dir, "ok.sh"),
+    );
+
+    var fixed_buf: [256]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&fixed_buf);
+    const partial = scan(fba.allocator(), scripts_dir);
+    try std.testing.expect(!partial.complete);
 }
