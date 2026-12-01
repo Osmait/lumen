@@ -124,17 +124,23 @@ else
     die "sha256sum is needed to check the download"
 fi
 
+valid_version() {
+    case "$1" in
+        '' | *..* | *[!0-9A-Za-z._-]*) return 1 ;;
+        [0-9]*.[0-9]*.[0-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 if [ -n "${LUMEN_VERSION:-}" ]; then
     version=${LUMEN_VERSION#v}
+    valid_version "$version" || die "invalid LUMEN_VERSION: $LUMEN_VERSION"
 else
     # The latest release's page is a redirect to its tag.
     latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo_url/latest") ||
         die "cannot reach $repo_url"
     version=${latest##*/v}
-    case $version in
-        [0-9]*.[0-9]*.[0-9]*) ;;
-        *) die "cannot tell the latest version from $latest" ;;
-    esac
+    valid_version "$version" || die "cannot tell the latest version from $latest"
 fi
 
 name=lumen-$version-$arch-linux
@@ -148,15 +154,24 @@ cleanup() {
         "$dir/.lumen-gtk.bak.$$"
 }
 trap cleanup EXIT
+trap 'cleanup; trap - EXIT INT; kill -INT $$' INT
+trap 'cleanup; trap - EXIT TERM; kill -TERM $$' TERM
+trap 'cleanup; trap - EXIT HUP; kill -HUP $$' HUP
 
 say "Downloading Lumen $version..."
 curl -fsSL -o "$tmp/$name.tar.gz" "$repo_url/download/v$version/$name.tar.gz" ||
     die "no release $version for $arch"
 curl -fsSL -o "$tmp/SHA256SUMS" "$repo_url/download/v$version/SHA256SUMS" ||
     die "release $version has no SHA256SUMS"
-want=$(grep " $name.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
+want=$(awk -v file="$name.tar.gz" '
+    NF == 2 && ($2 == file || $2 == "*" file) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+        print tolower($1)
+        exit
+    }
+' "$tmp/SHA256SUMS")
 [ -n "$want" ] || die "SHA256SUMS does not list $name.tar.gz"
-[ "$(sha256 "$tmp/$name.tar.gz")" = "$want" ] || die "the download is damaged (checksum mismatch)"
+[ "$(sha256 "$tmp/$name.tar.gz" | tr '[:upper:]' '[:lower:]')" = "$want" ] ||
+    die "the download is damaged (checksum mismatch)"
 tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 
 for prog in lumen lumen-gtk; do

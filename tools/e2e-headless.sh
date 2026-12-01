@@ -47,7 +47,7 @@ cp "$(command -v sway)" "$R/sway" || { echo "e2e-headless: cannot copy sway" >&2
 # Nothing of the caller's session reaches sway or the command: no display,
 # no compositor socket, no session bus (dbus-run-session starts one).
 session_env=(env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK -u HYPRLAND_INSTANCE_SIGNATURE
-    -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$R")
+    -u DBUS_SESSION_BUS_ADDRESS -u LC_ALL -u LC_CTYPE XDG_RUNTIME_DIR="$R")
 "${session_env[@]}" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
     "$R/sway" --config "$R/sway.conf" >"$R/sway.log" 2>&1 &
 SWAY=$!
@@ -71,8 +71,12 @@ echo "e2e-headless: sway on $socket ($R)"
 # GTK on the software renderer: no GPU behind the headless output. A UTF-8
 # locale, as on a desktop (a container has none): in the C locale GLib
 # prints a dmenu line that is not UTF-8 as "[Invalid UTF-8]".
+locale=C.UTF-8
+case "${LANG:-}" in
+    *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) locale=$LANG ;;
+esac
 "${session_env[@]}" WAYLAND_DISPLAY="$socket" GDK_BACKEND=wayland GSK_RENDERER=cairo \
-    LANG="${LANG:-C.UTF-8}" dbus-run-session -- "$@"
+    LANG="$locale" dbus-run-session -- "$@"
 status=$?
 if ((status != 0)); then
     echo "e2e-headless: '$*' failed ($status); sway's log:" >&2

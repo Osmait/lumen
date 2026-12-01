@@ -4,7 +4,9 @@ local lumen = require("lumen")
 
 local function expand(path)
   local home = os.getenv("HOME") or ""
-  return (path:gsub("^~", function() return home end))
+  if path == "~" then return home end
+  if path:sub(1, 2) == "~/" then return home .. path:sub(2) end
+  return path
 end
 
 return lumen.extension {
@@ -25,7 +27,7 @@ return lumen.extension {
       columns = 3,
       items = function()
         local folder = expand(lumen.preferences.folder)
-        local out = lumen.exec { "find", folder, "-maxdepth", "2", "-type", "f",
+        local out = lumen.exec { "find", "-L", folder, "-maxdepth", "2", "-type", "f",
           "(", "-iname", "*.jpg", "-o", "-iname", "*.jpeg", "-o", "-iname", "*.png", "-o", "-iname", "*.webp", ")" }
         local rows = {}
         for path in (out or ""):gmatch("[^\n]+") do
