@@ -31,6 +31,8 @@ const slots_max = 256;
 const Slot = struct {
     /// Taken by a registration (set before `start`, cleared after it).
     taken: std.atomic.Value(bool) = .init(false),
+    /// Seqlock counter: odd while `register`/`unregister` updates `start`/`len`.
+    seq: std.atomic.Value(u64) = .init(0),
     /// The mapping's first byte; 0: free. Set last, cleared first: the
     /// handler only looks at slots whose `start` is set.
     start: std.atomic.Value(usize) = .init(0),
@@ -57,9 +59,11 @@ pub fn register(bytes: []const u8) void {
     install();
     for (&slots) |*slot| {
         if (slot.taken.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
+        _ = slot.seq.fetchAdd(1, .seq_cst);
         slot.damaged.store(false, .monotonic);
-        slot.len.store(bytes.len, .monotonic);
+        slot.len.store(bytes.len, .release);
         slot.start.store(@intFromPtr(bytes.ptr), .release);
+        _ = slot.seq.fetchAdd(1, .seq_cst);
         return;
     }
 }
@@ -67,8 +71,10 @@ pub fn register(bytes: []const u8) void {
 /// Unregisters `bytes` (registered or not), before it is unmapped.
 pub fn unregister(bytes: []const u8) void {
     const slot = find(@intFromPtr(bytes.ptr)) orelse return;
+    _ = slot.seq.fetchAdd(1, .seq_cst);
     slot.start.store(0, .release);
-    slot.len.store(0, .monotonic);
+    slot.len.store(0, .release);
+    _ = slot.seq.fetchAdd(1, .seq_cst);
     slot.taken.store(false, .release);
 }
 
@@ -113,35 +119,46 @@ fn install() void {
     while (state.load(.acquire) != .installed) std.atomic.spinLoopHint();
 }
 
+const bus_adrerr: i32 = 2;
+const bus_objerr: i32 = 3;
+
 /// The SIGBUS handler: raw system calls and atomics only.
 fn handle(signal: linux.SIG, info: *const linux.siginfo_t, context: ?*anyopaque) callconv(.c) void {
-    const address = @intFromPtr(info.fields.sigfault.addr);
-    if (covering(address)) |slot| {
-        const page = address & ~(page_bytes - 1);
-        const result = linux.mmap(
-            @ptrFromInt(page),
-            page_bytes,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },
-            -1,
-            0,
-        );
-        if (linux.errno(result) == .SUCCESS) {
-            slot.damaged.store(true, .release);
-            _ = replaced_pages.fetchAdd(1, .monotonic);
-            // The access runs again, on the zeros.
-            return;
+    if (info.code == bus_adrerr or info.code == bus_objerr) {
+        const address = @intFromPtr(info.fields.sigfault.addr);
+        if (covering(address)) |slot| {
+            const page = address & ~(page_bytes - 1);
+            const result = linux.mmap(
+                @ptrFromInt(page),
+                page_bytes,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },
+                -1,
+                0,
+            );
+            if (linux.errno(result) == .SUCCESS) {
+                slot.damaged.store(true, .release);
+                _ = replaced_pages.fetchAdd(1, .monotonic);
+                // The access runs again, on the zeros.
+                return;
+            }
         }
     }
     forward(signal, info, context);
 }
 
 /// The registered mapping `address` is in, if any.
+/// Wait-free: skips any slot concurrently being updated rather than spinning.
 fn covering(address: usize) ?*Slot {
     for (&slots) |*slot| {
-        const start = slot.start.load(.acquire);
+        const before = slot.seq.load(.seq_cst);
+        if (before & 1 != 0) continue;
+        const start = slot.start.load(.seq_cst);
+        const len = slot.len.load(.seq_cst);
+        const after = slot.seq.load(.seq_cst);
+        if (before != after) continue;
         if (start == 0 or address < start) continue;
-        if (address - start < slot.len.load(.monotonic)) return slot;
+        if (address - start < len) return slot;
     }
     return null;
 }
@@ -155,15 +172,23 @@ fn forward(signal: linux.SIG, info: *const linux.siginfo_t, context: ?*anyopaque
         if (value != @intFromPtr(linux.SIG.DFL) and value != @intFromPtr(linux.SIG.IGN)) {
             return handler(signal);
         }
+        if (value == @intFromPtr(linux.SIG.IGN) and info.code <= 0) return;
     }
-    // The default (or ignored, which a fault cannot be): back to it, and
-    // the access faults again and kills.
+    // The default (or ignored, which a synchronous fault cannot be): back to
+    // it. Synchronous faults re-execute and kill; asynchronous signals
+    // (kill/tkill, info.code <= 0) must be unblocked and re-raised explicitly.
     const default: linux.Sigaction = .{
         .handler = .{ .handler = linux.SIG.DFL },
         .mask = linux.sigemptyset(),
         .flags = 0,
     };
     _ = linux.sigaction(.BUS, &default, null);
+    if (info.code <= 0) {
+        var set = linux.sigemptyset();
+        linux.sigaddset(&set, .BUS);
+        _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
+        _ = linux.tgkill(linux.getpid(), linux.gettid(), .BUS);
+    }
 }
 
 const testing = std.testing;
@@ -243,4 +268,46 @@ test "a registration is undone by unmap, and slots are reused" {
         os.unmap(bytes);
         try testing.expect(find(@intFromPtr(bytes.ptr)) == null);
     }
+}
+
+test "an asynchronous SIGBUS forwarded to SIG_DFL kills the process" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    try test_dir.write("small", "abc");
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try test_dir.path(&path_buffer, "small");
+    const guarded = try os.mapPrivate(path);
+    os.unmap(guarded);
+
+    const fork_result = linux.fork();
+    try testing.expectEqual(.SUCCESS, linux.errno(fork_result));
+    if (fork_result == 0) {
+        previous = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+        _ = linux.tgkill(linux.getpid(), linux.gettid(), .BUS);
+        linux.exit_group(0);
+    }
+    const pid: linux.pid_t = @intCast(fork_result);
+    var status: i32 = 0;
+    while (linux.errno(linux.wait4(pid, &status, 0, null)) == .INTR) {}
+    const status_bits: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSIGNALED(status_bits));
+    try testing.expectEqual(linux.SIG.BUS, linux.W.TERMSIG(status_bits));
+}
+
+test "covering skips slots mid-update (odd seqlock)" {
+    var dummy: [64]u8 = @splat(0);
+    const addr = @intFromPtr(&dummy);
+    slots[0].taken.store(true, .monotonic);
+    slots[0].start.store(addr, .monotonic);
+    slots[0].len.store(dummy.len, .monotonic);
+    slots[0].seq.store(1, .seq_cst);
+    defer {
+        slots[0].start.store(0, .monotonic);
+        slots[0].len.store(0, .monotonic);
+        slots[0].seq.store(0, .seq_cst);
+        slots[0].taken.store(false, .monotonic);
+    }
+    try testing.expectEqual(@as(?*Slot, null), covering(addr));
+    slots[0].seq.store(2, .seq_cst);
+    try testing.expect(covering(addr) == &slots[0]);
 }

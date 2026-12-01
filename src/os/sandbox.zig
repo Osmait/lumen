@@ -238,6 +238,7 @@ const Setup = struct {
     fn runChild(setup: *const Setup) noreturn {
         const redirected = setup.redirect();
         if (redirected != .SUCCESS) setup.fail(redirected);
+        markExtraFdsCloexec();
         // Its own session and process group: no controlling terminal, and
         // a run cut short kills the whole group (`kill(-pid)`).
         _ = linux.setsid();
@@ -270,6 +271,54 @@ const Setup = struct {
             if (errno != .SUCCESS) return errno;
         }
         return .SUCCESS;
+    }
+
+    /// Marks every descriptor >= 3 `FD_CLOEXEC` (raw syscalls only, no
+    /// allocator) so inherited non-CLOEXEC FDs cannot leak across `execve`,
+    /// while `error_fd` and `ruleset` remain usable until `execve`.
+    fn markExtraFdsCloexec() void {
+        const result = linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true });
+        switch (linux.errno(result)) {
+            .SUCCESS => return,
+            .NOSYS, .INVAL => {},
+            else => return,
+        }
+        const dir_result = linux.open(
+            "/proc/self/fd",
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+        if (linux.errno(dir_result) == .SUCCESS) {
+            const dir_fd: i32 = @intCast(dir_result);
+            defer _ = linux.close(dir_fd);
+            var entries: [4096]u8 align(8) = undefined;
+            while (true) {
+                const read_result = linux.getdents64(dir_fd, &entries, entries.len);
+                if (linux.errno(read_result) != .SUCCESS or read_result == 0) break;
+                var offset: usize = 0;
+                while (offset < read_result) {
+                    const dirent: *align(1) linux.dirent64 = @ptrCast(&entries[offset]);
+                    if (dirent.reclen == 0) break;
+                    const name_offset = offset + @offsetOf(linux.dirent64, "name");
+                    offset += dirent.reclen;
+                    const name_z: [*:0]const u8 = @ptrCast(&entries[name_offset]);
+                    const fd = std.fmt.parseInt(i32, std.mem.span(name_z), 10) catch continue;
+                    if (fd >= 3 and fd != dir_fd) {
+                        _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
+                    }
+                }
+            }
+            return;
+        }
+        var limit: linux.rlimit = undefined;
+        const cap: i32 = if (linux.errno(linux.getrlimit(.NOFILE, &limit)) == .SUCCESS)
+            @intCast(@min(limit.cur, 65536))
+        else
+            4096;
+        var fd: i32 = 3;
+        while (fd < cap) : (fd += 1) {
+            _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
+        }
     }
 
     /// Execs the program, searching `search_path` when its name has no
@@ -713,4 +762,27 @@ test "the seccomp filter jumps land on its last instruction" {
         try testing.expectEqual(deny, at + 1 + instruction.jt);
     }
     try testing.expect(denied_numbers.len >= 20);
+}
+
+test "a confined program does not inherit extra descriptors without O_CLOEXEC" {
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
+    defer {
+        os.close(fds[0]);
+        os.close(fds[1]);
+    }
+    var script_buffer: [128]u8 = undefined;
+    const script = try std.mem.print(
+        &script_buffer,
+        "if [ -e /proc/self/fd/{d} ] || [ -e /proc/self/fd/{d} ]; then echo leaked; else echo clean; fi",
+        .{ fds[0], fds[1] },
+    );
+    var result = try child.run(testing.allocator, testing.io, &.{ "sh", "-c", script }, .{
+        .deadline_ns = deadline(5000),
+        .environ = .empty,
+        .sandbox = true,
+    });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expectEqualStrings("clean\n", result.stdout);
 }

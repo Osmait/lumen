@@ -121,16 +121,16 @@ pub fn openLibs(L: *State) void {
     c.lua_pushcclosure(L, wrap(armThreadHook), 0);
     c.lua_pushcclosure(L, wrap(checkDeadline), 0);
     c.lua_pushcclosure(L, wrap(guardShortStringFn), 0);
-    c.lua_pushcclosure(L, wrap(resumed), 0);
+    c.lua_pushcclosure(L, wrap(runCoroutine), 0);
     c.lua_callk(L, 6, 0, 0, null);
     luart_cloexec_io_input(L);
 }
 
 /// Run by `openLibs` once the libraries are open, with `refuseOpen`,
 /// `isTimedOut`, `armThreadHook`, `checkDeadline`, `guardShortStringFn` and
-/// `resumed` as its arguments: what it replaces and why is said there.
+/// `runCoroutine` as its arguments: what it replaces and why is said there.
 const sandbox_prelude =
-    \\local refuse, timed_out, arm_hook, check_deadline, guard_short_str, resumed = ...
+    \\local refuse, timed_out, arm_hook, check_deadline, guard_short_str, run_co = ...
     \\debug = nil; package.loaded.debug = nil
     \\os.exit, os.execute, os.setlocale = nil, nil, nil
     \\io.popen = nil
@@ -227,10 +227,21 @@ const sandbox_prelude =
     \\  if mode ~= nil and mode ~= "t" then
     \\    return nil, "load: binary chunks are not allowed"
     \\  end
-    \\  if select("#", ...) > 0 then
-    \\    return raw_load(chunk, chunkname, "t", ...)
+    \\  local source = chunk
+    \\  if type(chunk) == "function" then
+    \\    source = function()
+    \\      check_deadline()
+    \\      return chunk()
+    \\    end
     \\  end
-    \\  return raw_load(chunk, chunkname, "t")
+    \\  local fn, err
+    \\  if select("#", ...) > 0 then
+    \\    fn, err = raw_load(source, chunkname, "t", ...)
+    \\  else
+    \\    fn, err = raw_load(source, chunkname, "t")
+    \\  end
+    \\  if timed_out() then error("timed out", 0) end
+    \\  return fn, err
     \\end
     \\local raw_loadfile = loadfile
     \\function loadfile(path, mode, ...)
@@ -316,10 +327,6 @@ const sandbox_prelude =
     \\  local raw_create, raw_resume, raw_close = coroutine.create, coroutine.resume, coroutine.close
     \\  local raw_status = coroutine.status
     \\  local timed_out_coroutines = setmt({}, { __mode = "k" })
-    \\  local function finish_resume(co, ok, ...)
-    \\    resumed(timed_out_coroutines, co, ok)
-    \\    return ok, ...
-    \\  end
     \\  function coroutine.create(f)
     \\    local co = raw_create(f)
     \\    arm_hook(co)
@@ -329,16 +336,11 @@ const sandbox_prelude =
     \\    local co = raw_create(f)
     \\    arm_hook(co)
     \\    local function unwrap(was_suspended, ok, ...)
-    \\      resumed(timed_out_coroutines, co, ok)
     \\      if not ok then
     \\        -- As Lua's own wrap: closed only when it died of an error, not
     \\        -- when it was dead or running already (the message says so).
     \\        if raw_close and was_suspended and raw_status(co) == "dead" then
-    \\          local closed, cerr = raw_close(co)
-    \\          if timed_out() then
-    \\            timed_out_coroutines[co] = true
-    \\            error("timed out", 0)
-    \\          end
+    \\          local closed, cerr = run_co(timed_out_coroutines, co, raw_close, co)
     \\          if not closed then error(cerr, 2) end
     \\        end
     \\        error((...), 2)
@@ -348,14 +350,13 @@ const sandbox_prelude =
     \\    return function(...)
     \\      if timed_out() then error("timed out", 0) end
     \\      local was_suspended = raw_status(co) == "suspended"
-    \\      arm_hook(co, true)
-    \\      return unwrap(was_suspended, raw_resume(co, ...))
+    \\      return unwrap(was_suspended, run_co(timed_out_coroutines, co, raw_resume, co, ...))
     \\    end
     \\  end
-    \\  function coroutine.resume(co, ...)
+    \\  function coroutine.resume(...)
     \\    if timed_out() then error("timed out", 0) end
-    \\    arm_hook(co, true)
-    \\    return finish_resume(co, raw_resume(co, ...))
+    \\    local co = (...)
+    \\    return run_co(timed_out_coroutines, co, raw_resume, ...)
     \\  end
     \\  if raw_close then
     \\    function coroutine.close(...)
@@ -364,7 +365,7 @@ const sandbox_prelude =
     \\      if co ~= nil and timed_out_coroutines[co] then
     \\        return false, "timed out"
     \\      end
-    \\      return rethrow_if_timed_out(raw_close(...))
+    \\      return run_co(timed_out_coroutines, co, raw_close, ...)
     \\    end
     \\  end
     \\end
@@ -434,7 +435,39 @@ const sandbox_prelude =
     \\  end
     \\  return raw_sort(list, function(a, b) return comp(a, b) end)
     \\end
-    \\table.concat = guarded(table.concat)
+    \\local raw_concat = table.concat
+    \\local concat_chunk = 4096
+    \\function table.concat(list, sep, i, j)
+    \\  check_deadline()
+    \\  local list_type = type(list)
+    \\  if list_type ~= "table" and list_type ~= "userdata" then
+    \\    return raw_concat(list, sep, i, j)
+    \\  end
+    \\  if sep ~= nil and type(sep) ~= "string" and type(sep) ~= "number" then
+    \\    return raw_concat(list, sep, i, j)
+    \\  end
+    \\  local ii = (i == nil) and 1 or tointeger(i)
+    \\  local ji = (j == nil) and #list or tointeger(j)
+    \\  if not (ii and ji) or ii > ji then
+    \\    return raw_concat(list, sep, i, j)
+    \\  end
+    \\  local s = sep or ""
+    \\  if ii > maxinteger - (concat_chunk - 1) or ii + (concat_chunk - 1) >= ji then
+    \\    return raw_concat(list, s, ii, ji)
+    \\  end
+    \\  local parts, count = {}, 0
+    \\  local pos = ii
+    \\  while true do
+    \\    check_deadline()
+    \\    local last = (pos <= maxinteger - (concat_chunk - 1) and pos + (concat_chunk - 1) < ji)
+    \\      and (pos + (concat_chunk - 1)) or ji
+    \\    count = count + 1
+    \\    parts[count] = raw_concat(list, s, pos, last)
+    \\    if last == ji then break end
+    \\    pos = last + 1
+    \\  end
+    \\  return raw_concat(parts, s)
+    \\end
     \\table.unpack = guarded(table.unpack)
     \\string.dump = guarded(string.dump)
     \\string.format = guarded(string.format)
@@ -520,44 +553,65 @@ fn guardShortStringFn(L: *State) Error!c_int {
     return 1;
 }
 
-/// `arm_hook(co)` arms a coroutine's hook. `arm_hook(co, true)`, right
-/// before it runs, also makes it the Lua thread the deadline timer arms
-/// (`watchdog.running`), until `resumed` gives that back to the caller.
+fn armCoroutineHook(co: *State, budget: *const Budget) void {
+    const count: c_int = if (budget.timed_out) 1 else hook_instruction_count;
+    if (c.lua_gethook(co) != &hook or
+        c.lua_gethookmask(co) != c.LUA_MASKCOUNT or
+        c.lua_gethookcount(co) != count)
+    {
+        c.lua_sethook(co, &hook, c.LUA_MASKCOUNT, count);
+    }
+}
+
+/// `arm_hook(co)` arms a coroutine's hook when created.
 fn armThreadHook(L: *State) Error!c_int {
     const budget = budgetOf(L);
     if (budget.expired()) budget.timed_out = true;
-    if (c.lua_tothread(L, 1)) |co| {
-        const count: c_int = if (budget.timed_out) 1 else hook_instruction_count;
-        if (c.lua_gethook(co) != &hook or
-            c.lua_gethookmask(co) != c.LUA_MASKCOUNT or
-            c.lua_gethookcount(co) != count)
-        {
-            c.lua_sethook(co, &hook, c.LUA_MASKCOUNT, count);
-        }
-        if (c.lua_toboolean(L, 2) != 0) watchdog.running = co;
-    }
+    if (c.lua_tothread(L, 1)) |co| armCoroutineHook(co, budget);
     return 0;
 }
 
-/// `resumed(timed_out_coroutines, co, ok)`, first thing once a resume
-/// returns: the caller is again the Lua thread the deadline timer arms
-/// (never a coroutine that may be collected meanwhile). Past the deadline
-/// it raises "timed out", marking `co` first when it failed (it timed out:
-/// `coroutine.close` must not run its `__close`, which runs with no hook).
-/// In one C call, so the hook cannot raise between the two.
-fn resumed(L: *State) Error!c_int {
-    watchdog.running = L;
+/// `run_co(timed_out_coroutines, co, raw_fn, ...)`: runs `raw_resume` or
+/// `raw_close` inside a protected C call so `watchdog.running` is always
+/// restored to the caller even on non-timeout errors (stack overflow, OOM),
+/// `__close` metamethods on `co` run under the watchdog, and timeouts mark
+/// `timed_out_coroutines[co]` atomically before raising.
+fn runCoroutine(L: *State) Error!c_int {
+    const top = c.lua_gettop(L);
+    assert(top >= 3);
     const budget = budgetOf(L);
-    if (budget.expired()) budget.timed_out = true;
-    if (!budget.timed_out) return 0;
-    if (c.lua_toboolean(L, 3) == 0 and c.lua_type(L, 1) == c.LUA_TTABLE and !isNoneOrNil(L, 2)) {
-        c.lua_pushvalue(L, 2);
-        c.lua_pushboolean(L, 1);
-        c.lua_rawset(L, 1);
+    if (budget.expired()) {
+        budget.timed_out = true;
+        armTimeoutHook(L);
+        pushString(L, "timed out");
+        return error.Raise;
     }
-    armTimeoutHook(L);
-    pushString(L, "timed out");
-    return error.Raise;
+    const target = c.lua_tothread(L, 2);
+    if (target) |co| armCoroutineHook(co, budget);
+
+    const prev = watchdog.getRunning();
+    if (prev != null and target != null) watchdog.setRunning(target);
+    const nargs = top - 3;
+    const status = c.lua_pcallk(L, nargs, c.LUA_MULTRET, 0, 0, null);
+    watchdog.setRunning(prev);
+
+    if (budget.expired()) budget.timed_out = true;
+    if (budget.timed_out) {
+        const failed = status != c.LUA_OK or
+            c.lua_gettop(L) < 3 or
+            c.lua_toboolean(L, 3) == 0;
+        armTimeoutHook(L);
+        c.lua_settop(L, 2);
+        if (failed and c.lua_type(L, 1) == c.LUA_TTABLE and !isNoneOrNil(L, 2)) {
+            c.lua_pushvalue(L, 2);
+            c.lua_pushboolean(L, 1);
+            c.lua_rawset(L, 1);
+        }
+        pushString(L, "timed out");
+        return error.Raise;
+    }
+    if (status != c.LUA_OK) return error.Raise;
+    return c.lua_gettop(L) - 2;
 }
 
 /// For the sandbox's io.open and the others that open a file by name: a
@@ -896,7 +950,7 @@ const watchdog = struct {
     /// wrappers mark a timed-out coroutine as they get it back, before they
     /// raise (`coroutine.close` must not run its `__close` then). Null
     /// outside `protect`.
-    threadlocal var running: ?*State = null;
+    threadlocal var running: std.atomic.Value(?*State) = .init(null);
 
     const Installed = enum(u8) { not_yet, installing, yes, no };
     var installed: std.atomic.Value(Installed) = .init(.not_yet);
@@ -907,20 +961,30 @@ const watchdog = struct {
         timer: ?i32,
     };
 
+    fn getRunning() ?*State {
+        return running.load(.acquire);
+    }
+
+    fn setRunning(L: ?*State) void {
+        running.store(L, .release);
+    }
+
     fn start(L: *State, deadline_ns: u64) Watch {
-        const watch: Watch = .{
-            .running = running,
+        const prev = running.load(.acquire);
+        // Set `running` before arming the timer so an already-expired
+        // one-shot signal cannot fire while `running` is still null or stale.
+        running.store(L, .release);
+        return .{
+            .running = prev,
             .timer = if (deadline_ns == std.math.maxInt(u64)) null else timerAt(deadline_ns),
         };
-        running = L;
-        return watch;
     }
 
     fn stop(watch: Watch) void {
         // The timer goes first: a signal it sends meanwhile still finds
         // the state it was for.
         if (watch.timer) |timer| _ = linux.syscall1(.timer_delete, timerArgument(timer));
-        running = watch.running;
+        running.store(watch.running, .release);
     }
 
     fn timerArgument(timer: i32) usize {
@@ -986,7 +1050,7 @@ const watchdog = struct {
     /// Async-signal-safe: reads this thread's own variables and calls
     /// `lua_sethook`, which Lua allows here.
     fn handle(_: linux.SIG) callconv(.c) void {
-        if (running) |L| c.lua_sethook(L, &hook, c.LUA_MASKCOUNT, 1);
+        if (running.load(.acquire)) |L| c.lua_sethook(L, &hook, c.LUA_MASKCOUNT, 1);
     }
 };
 
@@ -2291,4 +2355,128 @@ test "loading a huge file stops at the deadline: loadfile and loadFile" {
     try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
     budget.deadline_ns = std.math.maxInt(u64);
     try testing.expectEqual(@as(u32, 0), budget.open_files);
+}
+
+test "coroutine resume error restores watchdog.running and coroutine.close obeys watchdog" {
+    var budget: Budget = .{ .bytes_max = 16 << 20 };
+    const L = try testState(&budget);
+    defer c.lua_close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Force an error during coroutine.resume under a tight memory cap, collect the
+    // coroutine, and confirm the watchdog still targets the caller state `L`.
+    const setup_code =
+        \\co_err_test = coroutine.create(function()
+        \\  local t = {}
+        \\  for i = 1, 50000 do t[i] = i end
+        \\  return table.unpack(t)
+        \\end)
+    ;
+    try testing.expect(runCode(L, arena, setup_code) == null);
+    budget.bytes_max = budget.used_bytes + 4096;
+    try testing.expect(runCode(
+        L,
+        arena,
+        "pcall(coroutine.resume, co_err_test) co_err_test = nil collectgarbage()",
+    ) == null);
+    budget.bytes_max = 16 << 20;
+    try testing.expectEqual(@as(?*State, null), watchdog.getRunning());
+
+    budget.deadline_ns = os.monotonicNs() + 40 * std.time.ns_per_ms;
+    var start_ns = os.monotonicNs();
+    const loop_msg = runCode(
+        L,
+        arena,
+        "local a = ('a'):rep(1 << 20) local b = ('a'):rep(1 << 20) while true do local _ = (a == b) end",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, loop_msg, "timed out") != null);
+    try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
+
+    // coroutine.close() running an expensive __close metamethod must be interrupted
+    // by the watchdog on the coroutine thread and marked timed out.
+    var close_budget: Budget = .{ .bytes_max = 16 << 20 };
+    const L2 = try testState(&close_budget);
+    defer c.lua_close(L2);
+    const prep_close =
+        \\co_close_test = coroutine.create(function()
+        \\  local a = ('x'):rep(1 << 20)
+        \\  local b = ('x'):rep(1 << 20)
+        \\  local g <close> = setmetatable({}, { __close = function()
+        \\    while true do local _ = (a == b) end
+        \\  end })
+        \\  coroutine.yield()
+        \\end)
+        \\assert(coroutine.resume(co_close_test))
+    ;
+    try testing.expect(runCode(L2, arena, prep_close) == null);
+
+    close_budget.deadline_ns = os.monotonicNs() + 40 * std.time.ns_per_ms;
+    start_ns = os.monotonicNs();
+    const close_msg = runCode(L2, arena, "coroutine.close(co_close_test)") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, close_msg, "timed out") != null);
+    try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
+
+    close_budget.deadline_ns = os.monotonicNs() + 100 * std.time.ns_per_ms;
+    try testing.expect(runCode(
+        L2,
+        arena,
+        "local ok, why = coroutine.close(co_close_test) assert(not ok and why == 'timed out')",
+    ) == null);
+}
+
+test "pure-C loops in table.concat and load(reader) stop at deadline" {
+    var budget: Budget = .{ .bytes_max = 16 << 20 };
+    const L = try testState(&budget);
+    defer c.lua_close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var test_dir = testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var path_buffer: [512]u8 = undefined;
+    const dir_path = try os.tmpDirPath(&test_dir, &path_buffer);
+    const sparse_path = try std.fmt.allocPrintSentinel(arena, "{s}/sparse.lua", .{dir_path}, 0);
+    const make = try std.fmt.allocPrintSentinel(arena,
+        \\local f = assert(io.open('{s}', 'w'))
+        \\f:write('--[[') f:seek('set', 1 << 30) f:write(']] return 1') f:close()
+    , .{sparse_path}, 0);
+    try testing.expect(runCode(L, arena, make) == null);
+
+    // 1. table.concat over a huge range fed by f:lines(0) stops at the deadline.
+    budget.deadline_ns = os.monotonicNs() + 40 * std.time.ns_per_ms;
+    var start_ns = os.monotonicNs();
+    const concat_msg = runCode(
+        L,
+        arena,
+        \\local f = assert(io.open('/dev/zero', 'r'))
+        \\local t = setmetatable({}, { __index = f:lines(0) })
+        \\pcall(table.concat, t, '', 1, 1 << 30)
+        ,
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, concat_msg, "timed out") != null);
+    try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
+
+    // 2. load(f:lines(4096)) over a sparse 1 GiB file stops at the deadline even under pcall.
+    var budget2: Budget = .{
+        .bytes_max = 16 << 20,
+        .deadline_ns = os.monotonicNs() + 40 * std.time.ns_per_ms,
+    };
+    const L2 = try testState(&budget2);
+    defer c.lua_close(L2);
+    const load_call = try std.fmt.allocPrintSentinel(
+        arena,
+        \\local f = assert(io.open('{s}', 'r'))
+        \\pcall(load, f:lines(4096))
+    ,
+        .{sparse_path},
+        0,
+    );
+    start_ns = os.monotonicNs();
+    const load_msg = runCode(L2, arena, load_call) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, load_msg, "timed out") != null);
+    try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
 }
