@@ -43,7 +43,7 @@ while read -r lib; do
 done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$gtk_dyn")
 
 gtk_syms=$(objdump -T "$dir/lumen-gtk")
-newest=$((grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$gtk_syms" || true) | sed 's/GLIBC_//' |
+newest=$( { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$gtk_syms" || true; } | sed 's/GLIBC_//' |
     sort -V -u | tail -1)
 if [[ -z "$newest" ]]; then
     bad "could not determine minimum glibc version for lumen-gtk"

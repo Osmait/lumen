@@ -73,7 +73,11 @@ echo "e2e-headless: sway on $socket ($R)"
 # prints a dmenu line that is not UTF-8 as "[Invalid UTF-8]".
 locale=C.UTF-8
 case "${LANG:-}" in
-    *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) locale=$LANG ;;
+    *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*)
+        if [[ "$(LC_ALL="$LANG" locale charmap 2>/dev/null || true)" == UTF-8 ]]; then
+            locale=$LANG
+        fi
+        ;;
 esac
 "${session_env[@]}" WAYLAND_DISPLAY="$socket" GDK_BACKEND=wayland GSK_RENDERER=cairo \
     LANG="$locale" dbus-run-session -- "$@"
