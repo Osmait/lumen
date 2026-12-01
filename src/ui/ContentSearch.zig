@@ -115,9 +115,13 @@ pub fn start(
 /// Stops and joins the worker, and cancels any results still queued on
 /// the GTK main loop. Main thread only.
 pub fn shutdown(content_search: *ContentSearch) void {
-    content_search.stop.store(true, .release);
-    content_search.newer.store(true, .release);
-    _ = content_search.generation.fetchAdd(1, .release);
+    {
+        content_search.lock.lockUncancelable(content_search.io);
+        defer content_search.lock.unlock(content_search.io);
+        content_search.stop.store(true, .release);
+        content_search.newer.store(true, .release);
+        _ = content_search.generation.fetchAdd(1, .release);
+    }
     content_search.io.futexWake(u32, &content_search.generation.raw, 1);
     content_search.thread.join();
     content_search.deliveries.drain();

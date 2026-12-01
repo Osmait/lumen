@@ -273,6 +273,7 @@ pub fn parse(whole: Bytes, backing: format.Backing) error{BadIndex}!ContentIndex
         .bytes_live = bytes_live,
     };
     @memcpy(out.segments_inline[0..out.segments_copied], segments[0..out.segments_copied]);
+    if (format.damaged(whole, backing)) return error.BadIndex;
     return out;
 }
 
@@ -331,10 +332,13 @@ pub fn segmentAt(index: *const ContentIndex, segment_index: usize) error{BadInde
     const entry = index.segmentEntry(segment_index);
     const file = index.file;
     const keys_offset = try region(file.len, entry.keys_offset, entry.keys_count, 4, 4);
+    if (keys_offset < header_size) return error.BadIndex;
     const keys_count: usize = @intCast(entry.keys_count);
     const offsets_count = std.math.add(u64, entry.keys_count, 1) catch return error.BadIndex;
     const offsets_offset = try region(file.len, entry.offsets_offset, offsets_count, 4, 4);
+    if (offsets_offset < header_size) return error.BadIndex;
     const postings_offset = try region(file.len, entry.postings_offset, entry.postings_size, 1, 1);
+    if (postings_offset < header_size) return error.BadIndex;
     return .{
         .entry = entry,
         .keys = sliceAtConst(u32, file, keys_offset, keys_count),
@@ -734,4 +738,31 @@ test "post-parse mutations to mmap buffer are rejected safely" {
     defer got.deinit(gpa);
     try mutated.candidates(gpa, &.{"arena"}, &got);
     mutated.bytes = &.{};
+}
+
+test "segmentAt rejects segment offsets inside the file header" {
+    const gpa = testing.allocator;
+    var index = try smallIndex(gpa);
+    defer index.deinit(gpa);
+
+    var mutated = index;
+    mutated.segments_copied = 0;
+    const dir_offset: usize = @intCast(Header.decode(mutated.bytes[0..header_size]).directory_offset);
+    var bad = try gpa.alignedAlloc(u8, .@"8", index.bytes.len);
+    defer gpa.free(bad);
+    @memcpy(bad, index.bytes);
+    mutated.bytes = bad;
+    mutated.file = bad[0..index.file.len];
+    mutated.segments = sliceAt(SegmentEntry, bad, dir_offset, mutated.segments_count);
+
+    // Zeroed offsets (e.g. from mapguard zero-fill beyond segments_inline_max) must fail.
+    const bad_offsets = [_]usize{ 0, 12, 24 };
+    for (bad_offsets) |field_offset| {
+        @memcpy(bad, index.bytes);
+        @memset(bad[dir_offset + field_offset ..][0..8], 0);
+        // Zero corresponding count/size so region() itself does not reject first.
+        if (field_offset == 0) @memset(bad[dir_offset + 8 ..][0..4], 0);
+        if (field_offset == 24) @memset(bad[dir_offset + 32 ..][0..8], 0);
+        try testing.expectError(error.BadIndex, mutated.segmentAt(0));
+    }
 }
