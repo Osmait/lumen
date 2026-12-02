@@ -11,7 +11,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const os = @import("os");
 const image_size = @import("image_size.zig");
 
@@ -56,7 +57,7 @@ pub fn decodeImage(
     height_px: c_int,
     fit: Fit,
     limits: Limits,
-) ?*c.GdkPixbuf {
+) ?*gtk.gdk.Pixbuf {
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(gpa);
     {
@@ -83,18 +84,14 @@ pub fn decodeImage(
     else
         null;
     if (!decoderReadsAs(format, data.items)) return null;
-    const stream = c.g_memory_input_stream_new_from_data(
-        data.items.ptr,
-        @intCast(data.items.len),
-        null,
-    );
-    defer c.g_object_unref(stream);
-    const stored = c.gdk_pixbuf_new_from_stream_at_scale(stream, size[0], size[1], 1, null, null) orelse
+    const stream = glib.InputStream.memoryInputStreamFromData(data.items);
+    defer stream.unref();
+    const stored = gtk.gdk.Pixbuf.fromStreamAtScale(stream, size[0], size[1], true) orelse
         return null;
-    defer c.g_object_unref(stored);
+    defer stored.unref();
     // The pixels as stored; a photo taken upright says how to turn them in
     // its EXIF (MYP-553).
-    return c.gdk_pixbuf_apply_embedded_orientation(stored);
+    return stored.applyEmbeddedOrientation();
 }
 
 /// Whether gdk-pixbuf, which picks a decoder by the content type the bytes
@@ -110,10 +107,10 @@ fn decoderReadsAs(format: ?image_size.Format, data: []const u8) bool {
         .qoi => &.{"image/qoi"},
         .heif => &.{ "image/heif", "image/avif" },
     } else &.{"image/svg+xml"};
-    const guessed = c.g_content_type_guess(null, data.ptr, data.len, null) orelse return false;
-    defer c.g_free(guessed);
+    const guessed = glib.gio.guessContentTypeBytes(data) orelse return false;
+    defer guessed.deinit();
     for (content_types) |content_type| {
-        if (c.g_content_type_is_a(guessed, content_type) != 0) return true;
+        if (glib.gio.contentTypeIsA(guessed.slice().ptr, content_type)) return true;
     }
     return false;
 }
@@ -215,7 +212,7 @@ pub var icon_lane: Lane = .{};
 /// Called on the main thread once per request with the picture (borrowed:
 /// take a reference to keep it) or null. `current`: its lane has not moved
 /// on since it was asked; when it has, a null may only mean it was dropped.
-pub const Done = *const fn (context: ?*anyopaque, pixbuf: ?*c.GdkPixbuf, current: bool) void;
+pub const Done = *const fn (context: ?*anyopaque, pixbuf: ?*gtk.gdk.Pixbuf, current: bool) void;
 
 const Request = struct {
     gpa: std.mem.Allocator,
@@ -353,26 +350,24 @@ fn startNext() void {
         }
         decoding = true;
         _ = in_flight.fetchAdd(1, .acq_rel);
-        const task = c.g_task_new(null, null, &onDecoded, request);
-        c.g_task_set_task_data(task, request, null);
-        c.g_task_run_in_thread(task, &decodeRequest);
-        c.g_object_unref(task);
+        glib.Task.runPointer(
+            Request,
+            gtk.gdk.Pixbuf,
+            request,
+            decodeRequest,
+            glib.object.unrefPtr,
+            onDecoded,
+        );
     }
 }
 
-fn decodeRequest(
-    task: *c.GTask,
-    _: ?*c.GObject,
-    data: ?*anyopaque,
-    _: ?*c.GCancellable,
-) callconv(.c) void {
+fn decodeRequest(request: *Request) ?*gtk.gdk.Pixbuf {
     defer _ = in_flight.fetchSub(1, .acq_rel);
-    const request: *Request = @ptrCast(@alignCast(data.?));
     // Its lane moved on while it waited for a thread, or the daemon is closing.
     if (shutting_down.load(.acquire) or request.generation != request.lane.current()) {
-        return c.g_task_return_pointer(task, null, null);
+        return null;
     }
-    const pixbuf = decodeImage(
+    return decodeImage(
         std.heap.c_allocator,
         request.path.ptr,
         request.width_px,
@@ -380,19 +375,12 @@ fn decodeRequest(
         request.fit,
         picture_limits,
     );
-    c.g_task_return_pointer(task, pixbuf, &unrefObject);
 }
 
-fn unrefObject(pointer: ?*anyopaque) callconv(.c) void {
-    if (pointer) |object| c.g_object_unref(object);
-}
-
-fn onDecoded(_: ?*c.GObject, result: *c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+fn onDecoded(request: *Request, pixbuf: ?*gtk.gdk.Pixbuf) void {
     os.assertMainThread();
-    const request: *Request = @ptrCast(@alignCast(data.?));
     decoding = false;
-    const pixbuf: ?*c.GdkPixbuf = @ptrCast(c.g_task_propagate_pointer(@ptrCast(result), null));
-    defer unrefObject(pixbuf);
+    defer if (pixbuf) |loaded| loaded.unref();
     if (shutting_down.load(.acquire)) {
         finishRequest(request, null, false);
         return;
@@ -421,7 +409,7 @@ pub fn shutdown() void {
     waiting_gpa = null;
 }
 
-fn finishRequest(request: *Request, pixbuf: ?*c.GdkPixbuf, current: bool) void {
+fn finishRequest(request: *Request, pixbuf: ?*gtk.gdk.Pixbuf, current: bool) void {
     const gpa = request.gpa;
     defer {
         gpa.free(request.path);
@@ -547,7 +535,7 @@ test "pictures shutdown forgets lanes, drains queued requests, and rejects new r
     const Counter = struct {
         called: usize = 0,
         last_current: bool = true,
-        fn cb(context: ?*anyopaque, _: ?*c.GdkPixbuf, is_current: bool) void {
+        fn cb(context: ?*anyopaque, _: ?*gtk.gdk.Pixbuf, is_current: bool) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.called += 1;
             self.last_current = is_current;

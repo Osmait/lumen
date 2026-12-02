@@ -5,7 +5,7 @@
 //!          (std only, no libc: the client uses it too)
 //!   index  file index: scan, mmap store, cascaded search, inotify
 //!          -> core, os
-//!   c      hand-written GLib/GIO/GTK4/gtk4-layer-shell bindings
+//!   c      hand-written GLib/GIO/GTK4/gtk4-layer-shell bindings (private to glib, gtk)
 //!   glib   idiomatic Zig wrappers over GLib/GIO/GDK-keys -> c
 //!   gtk    idiomatic Zig wrappers over GTK4/GDK/Pango/layer-shell -> c, glib
 //!   sqlite SQLite through translate-c
@@ -13,7 +13,7 @@
 //!   luart  Lua for extensions: the C API with longjmp-safe rules, JSON
 //!          -> lua, os
 //!   main   the daemon: providers, actions, extensions and the window
-//!          -> core, os, index, c, sqlite, luart (the lumen-gtk executable)
+//!          -> core, os, index, glib, gtk, sqlite, luart (the lumen-gtk executable)
 //!   client `lumen`, what the shortcut runs: passes its arguments to the
 //!          daemon over a socket, or runs lumen-gtk (no GTK, no libc)
 
@@ -56,7 +56,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .base = base,
-        .c = c_module,
         .glib = glib,
         .gtk = gtk,
         .sqlite = libraries.sqlite,
@@ -312,7 +311,6 @@ fn daemonModule(b: *std.Build, options: struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     base: BaseModules,
-    c: *std.Build.Module,
     glib: *std.Build.Module,
     gtk: *std.Build.Module,
     sqlite: *std.Build.Module,
@@ -328,7 +326,6 @@ fn daemonModule(b: *std.Build, options: struct {
     daemon.addImport("core", options.base.core);
     daemon.addImport("os", options.base.os);
     daemon.addImport("index", options.base.index);
-    daemon.addImport("c", options.c);
     daemon.addImport("glib", options.glib);
     daemon.addImport("gtk", options.gtk);
     daemon.addImport("sqlite", options.sqlite);

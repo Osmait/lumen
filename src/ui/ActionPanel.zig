@@ -9,34 +9,33 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const gtk = @import("gtk");
 const item_mod = @import("../item.zig");
 const widgets = @import("widgets.zig");
 const Ui = @import("Ui.zig");
 
 const ActionPanel = @This();
 
-box: *c.GtkBox = undefined,
-list: *c.GtkListBox = undefined,
+box: *gtk.Box = undefined,
+list: *gtk.ListBox = undefined,
 /// The actions listed, empty while closed.
 entries: []const item_mod.Entry = &.{},
 selected: usize = 0,
 
 /// Makes the panel's widgets, hidden, over the top right corner of the
 /// results. A click on a row runs it on `ui`'s selection.
-pub fn build(panel: *ActionPanel, ui: *Ui, overlay: *c.GtkOverlay) void {
+pub fn build(panel: *ActionPanel, ui: *Ui, overlay: *gtk.Overlay) void {
     panel.box = widgets.vbox(0);
     gtk.addClass(panel.box, "actions");
-    gtk.setHalign(panel.box, c.GTK_ALIGN_END);
-    gtk.setValign(panel.box, c.GTK_ALIGN_START);
+    gtk.setHalign(panel.box, .end);
+    gtk.setValign(panel.box, .start);
     gtk.append(panel.box, widgets.label("Actions", "actions-title"));
     panel.list = gtk.listBox();
     gtk.setFocusable(panel.list, false);
     widgets.connect(panel.list, "row-activated", &onRowActivated, ui);
     gtk.append(panel.box, panel.list);
     gtk.setVisible(panel.box, false);
-    c.gtk_overlay_add_overlay(overlay, gtk.widget(panel.box));
+    overlay.addOverlay(gtk.widget(panel.box));
 }
 
 pub fn isOpen(panel: *const ActionPanel) bool {
@@ -49,7 +48,7 @@ pub fn show(panel: *ActionPanel, entries: []const item_mod.Entry) void {
     // keys that move in it count on that.
     assert(entries.len > 0);
     panel.entries = entries;
-    c.gtk_list_box_remove_all(panel.list);
+    panel.list.removeAll();
     for (entries) |entry| {
         const row = gtk.listBoxRow();
         const box = widgets.hbox(8);
@@ -58,11 +57,11 @@ pub fn show(panel: *ActionPanel, entries: []const item_mod.Entry) void {
         gtk.append(box, label_widget);
         if (entry.keys.len > 0) {
             const keys_label = widgets.label(entry.keys, widgets.css_class.keys);
-            gtk.setValign(keys_label, c.GTK_ALIGN_CENTER);
+            gtk.setValign(keys_label, .center);
             gtk.append(box, keys_label);
         }
-        c.gtk_list_box_row_set_child(row, gtk.widget(box));
-        c.gtk_list_box_append(panel.list, gtk.widget(row));
+        row.setChild(gtk.widget(box));
+        panel.list.append(gtk.widget(row));
     }
     assert(panel.isOpen());
     panel.select(0);
@@ -74,26 +73,24 @@ pub fn show(panel: *ActionPanel, entries: []const item_mod.Entry) void {
 /// surface keeps its full height while the pieces are only as tall as their
 /// rows: with few results the panel hung in the clear part under them. The
 /// clear height under the last piece showing is added to its bottom margin.
-pub fn standOn(panel: *ActionPanel, column: *c.GtkBox) void {
+pub fn standOn(panel: *ActionPanel, column: *gtk.Box) void {
     const box = gtk.widget(panel.box);
-    c.gtk_widget_set_margin_bottom(box, 0);
-    if (c.gtk_widget_get_valign(box) != c.GTK_ALIGN_END) return;
+    box.setMarginBottom(0);
+    if (box.valign() != .end) return;
     const pieces = gtk.widget(column);
-    const surface = c.gtk_widget_get_parent(pieces) orelse return;
-    var last = c.gtk_widget_get_last_child(pieces);
+    const surface = pieces.parent() orelse return;
+    var last = pieces.lastChild();
     while (last) |piece| {
-        if (c.gtk_widget_get_visible(piece) != 0) break;
-        last = c.gtk_widget_get_prev_sibling(piece);
+        if (piece.isVisible()) break;
+        last = piece.prevSibling();
     }
     const piece = last orelse return;
-    var column_bounds: c.graphene_rect_t = undefined;
-    var piece_bounds: c.graphene_rect_t = undefined;
-    if (c.gtk_widget_compute_bounds(pieces, surface, &column_bounds) == 0) return;
-    if (c.gtk_widget_compute_bounds(piece, surface, &piece_bounds) == 0) return;
+    const column_bounds = pieces.computeBounds(surface) orelse return;
+    const piece_bounds = piece.computeBounds(surface) orelse return;
     const column_bottom = column_bounds.origin.y + column_bounds.size.height;
     const piece_bottom = piece_bounds.origin.y + piece_bounds.size.height;
     const clear_px: c_int = @intFromFloat(@max(column_bottom - piece_bottom, 0));
-    c.gtk_widget_set_margin_bottom(box, clear_px);
+    box.setMarginBottom(clear_px);
 }
 
 pub fn close(panel: *ActionPanel) void {
@@ -105,13 +102,13 @@ pub fn close(panel: *ActionPanel) void {
 pub fn select(panel: *ActionPanel, entry_index: usize) void {
     assert(entry_index < panel.entries.len);
     panel.selected = entry_index;
-    const row = c.gtk_list_box_get_row_at_index(panel.list, @intCast(entry_index));
-    c.gtk_list_box_select_row(panel.list, row);
+    const row = panel.list.rowAtIndex(@intCast(entry_index));
+    panel.list.selectRow(row);
 }
 
-fn onRowActivated(_: *c.GtkListBox, row: *c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) void {
+fn onRowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
-    const raw_index = c.gtk_list_box_row_get_index(row);
+    const raw_index = row.index();
     if (raw_index < 0) return;
     const entry_index: usize = @intCast(raw_index);
     if (entry_index < ui.panel.entries.len) ui.performEntry(ui.panel.entries[entry_index]);

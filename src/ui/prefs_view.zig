@@ -4,8 +4,7 @@
 //! as `lumen.preferences`; saving reloads the extensions.
 
 const std = @import("std");
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const gtk = @import("gtk");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -294,7 +293,7 @@ pub fn editValue(
             const value_z = core.utf8.sanitizeAlloc(ui.gpa, value) catch "";
             defer if (value_z.len > 0) ui.gpa.free(value_z);
             ui.setViewWithQuery(.input, value_z);
-            c.gtk_editable_set_position(gtk.editable(ui.search_bar.entry), -1);
+            gtk.editable(ui.search_bar.entry).setPosition(-1);
         },
     }
 }

@@ -14,9 +14,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const core = @import("core");
-const gtk = @import("gtk.zig");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
 const detail_pane = @import("detail_pane.zig");
@@ -34,8 +34,8 @@ pub const Row = struct {
     widget: RowWidget,
     item: ?usize,
     section: [:0]const u8 = "",
-    hint: ?*c.GtkLabel = null,
-    accessory: ?*c.GtkWidget = null,
+    hint: ?*gtk.Label = null,
+    accessory: ?*gtk.Widget = null,
 };
 
 /// The GObject data an item's list row carries: its index in `rows` plus
@@ -44,10 +44,10 @@ const row_index_data_key = "lumen-row";
 
 /// A row of the list, or a cell of the grid (`grid_mode`).
 const RowWidget = union(enum) {
-    list_row: *c.GtkListBoxRow,
-    grid_cell: *c.GtkFlowBoxChild,
+    list_row: *gtk.ListBoxRow,
+    grid_cell: *gtk.FlowBoxChild,
 
-    fn widget(row_widget: RowWidget) *c.GtkWidget {
+    fn widget(row_widget: RowWidget) *gtk.Widget {
         return switch (row_widget) {
             inline else => |typed| gtk.widget(typed),
         };
@@ -105,12 +105,11 @@ pub fn resetRows(ui: *Ui) void {
     ui.items = .empty;
     ui.rows = .empty;
     ui.pending = .empty;
-    if (ui.pending_idle != 0) _ = c.g_source_remove(ui.pending_idle);
-    ui.pending_idle = 0;
+    ui.pending_idle.cancel();
     ui.content_query.shown = null;
     ui.ext_list.shown = null;
     ui.selected = null;
-    c.gtk_list_box_remove_all(ui.list);
+    ui.list.removeAll();
 }
 
 pub fn addSection(ui: *Ui, title: [:0]const u8) void {
@@ -126,8 +125,8 @@ fn deferRow(ui: *Ui, pending_row: Pending) bool {
     const eager = ui.rows.items.len < eager_rows and ui.pending.items.len == 0;
     if (ui.grid_mode or eager) return false;
     ui.pending.append(ui.query_arena.allocator(), pending_row) catch return false;
-    if (ui.pending_idle == 0) {
-        ui.pending_idle = c.g_idle_add_full(c.G_PRIORITY_LOW, &onPendingRows, ui, null);
+    if (!ui.pending_idle.active()) {
+        ui.pending_idle = glib.loop.addIdleFull(glib.loop.priority_low, Ui, ui, onPendingRows);
     }
     return true;
 }
@@ -144,8 +143,7 @@ fn lastItemRow(ui: *const Ui) ?usize {
 
 /// Builds every queued row now.
 pub fn ensureRows(ui: *Ui) void {
-    if (ui.pending_idle != 0) _ = c.g_source_remove(ui.pending_idle);
-    ui.pending_idle = 0;
+    ui.pending_idle.cancel();
     buildPending(ui, ui.pending.items.len);
 }
 
@@ -166,12 +164,11 @@ fn buildPending(ui: *Ui, row_count_max: usize) void {
 
 /// After the frame: the queued rows a few at a time, so a keystroke that
 /// comes meanwhile is not kept waiting (it drops them).
-fn onPendingRows(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+fn onPendingRows(ui: *Ui) glib.loop.Control {
     buildPending(ui, pending_rows_per_idle);
-    if (ui.pending.items.len > 0) return 1;
-    ui.pending_idle = 0;
-    return 0;
+    if (ui.pending.items.len > 0) return .keep;
+    ui.pending_idle.clear();
+    return .stop;
 }
 
 fn buildSection(ui: *Ui, title: [:0]const u8) void {
@@ -180,10 +177,10 @@ fn buildSection(ui: *Ui, title: [:0]const u8) void {
     ui.rows.ensureUnusedCapacity(ui.query_arena.allocator(), 1) catch return;
     const row = gtk.listBoxRow();
     gtk.addClass(row, "section");
-    c.gtk_list_box_row_set_selectable(row, 0);
-    c.gtk_list_box_row_set_activatable(row, 0);
-    c.gtk_list_box_row_set_child(row, gtk.widget(widgets.label(title, "section-title")));
-    c.gtk_list_box_append(ui.list, gtk.widget(row));
+    row.setSelectable(false);
+    row.setActivatable(false);
+    row.setChild(gtk.widget(widgets.label(title, "section-title")));
+    ui.list.append(gtk.widget(row));
     ui.rows.appendAssumeCapacity(.{
         .widget = .{ .list_row = row },
         .item = null,
@@ -216,13 +213,10 @@ fn buildItemRow(ui: *Ui, item_index: usize) void {
     if (ui.grid_mode) {
         const cell_width_px = window_layout.gridCellWidth(ui);
         // Pictures as sharp as the monitor shows them (2 on HiDPI).
-        const scale = @max(c.gtk_widget_get_scale_factor(gtk.widget(ui.grid)), 1);
+        const scale = @max(gtk.widget(ui.grid).scaleFactor(), 1);
         const cell = widgets.gridCell(&ui.row_look, item, cell_width_px, scale);
-        c.gtk_flow_box_append(ui.grid, cell);
-        const child = c.gtk_flow_box_get_child_at_index(
-            ui.grid,
-            @intCast(item_index),
-        ) orelse return;
+        ui.grid.append(cell);
+        const child = ui.grid.childAtIndex(@intCast(item_index)) orelse return;
         // As a list row (gtk.listBoxRow): a click keeps the search bar's focus.
         gtk.unfocusable(child);
         ui.rows.appendAssumeCapacity(.{ .widget = .{ .grid_cell = child }, .item = item_index });
@@ -234,8 +228,8 @@ fn buildItemRow(ui: *Ui, item_index: usize) void {
     else
         widgets.itemRow(&ui.row_look, item, &parts);
     const row_tag = ui.rows.items.len + 1;
-    c.g_object_set_data(gtk.widget(row), row_index_data_key, @ptrFromInt(row_tag));
-    c.gtk_list_box_append(ui.list, gtk.widget(row));
+    glib.object.setData(gtk.widget(row), row_index_data_key, @ptrFromInt(row_tag));
+    ui.list.append(gtk.widget(row));
     ui.rows.appendAssumeCapacity(.{
         .widget = .{ .list_row = row },
         .item = item_index,
@@ -249,14 +243,14 @@ fn buildItemRow(ui: *Ui, item_index: usize) void {
 pub fn showEmptyOrResults(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8) void {
     const searching = ui.view == .files or ui.view == .contents;
     if (ui.rows.items.len == 0 or (searching and ui.items.items.len == 0)) {
-        if (ui.rows.items.len > 0) c.gtk_list_box_remove_all(ui.list);
+        if (ui.rows.items.len > 0) ui.list.removeAll();
         ui.rows.clearRetainingCapacity();
         const empty = search.emptyText(ui, arena);
         const row = gtk.listBoxRow();
-        c.gtk_list_box_row_set_selectable(row, 0);
-        c.gtk_list_box_row_set_activatable(row, 0);
-        c.gtk_list_box_row_set_child(row, gtk.widget(widgets.label(empty, "empty")));
-        c.gtk_list_box_append(ui.list, gtk.widget(row));
+        row.setSelectable(false);
+        row.setActivatable(false);
+        row.setChild(gtk.widget(widgets.label(empty, "empty")));
+        ui.list.append(gtk.widget(row));
     }
     // A grid shows its cells; the list is there for the "No Results" row.
     gtk.setVisible(ui.grid, ui.grid_mode and ui.items.items.len > 0);
@@ -272,13 +266,13 @@ pub fn showEmptyOrResults(ui: *Ui, arena: std.mem.Allocator, query_text: []const
 /// gone, the one in its place, with `Ui.keepPlace`). The list is scrolled
 /// to the top, or left where it was if `Ui.keepView`'s row is found.
 pub fn selectAfterRefresh(ui: *Ui) void {
-    const adjustment = c.gtk_scrolled_window_get_vadjustment(ui.scroller);
+    const adjustment = ui.scroller.vadjustment();
     // Left alone until the row is looked for: the adjustment keeps the old
     // rows' range until the next layout, and moving it there and back
     // flashed the scrollbar.
     const scroll_kept = ui.reselect_scroll;
     ui.reselect_scroll = null;
-    if (scroll_kept == null) c.gtk_adjustment_set_value(adjustment, 0);
+    if (scroll_kept == null) adjustment.setValue(0);
     // An extension's list reloaded (its files changed) shows "Loading..."
     // until its rows come: the row to select again is looked for then
     // (`listCallback`), not among no rows at all (MYP-607).
@@ -317,7 +311,7 @@ pub fn selectAfterRefresh(ui: *Ui) void {
     // Where it was, with the row found again: that row is scrolled to (next
     // frame) only if it is out of sight. Not found, to the top.
     const scroll_back = found != null and scroll_kept != null;
-    if (scroll_kept != null and !scroll_back) c.gtk_adjustment_set_value(adjustment, 0);
+    if (scroll_kept != null and !scroll_back) adjustment.setValue(0);
     // The list was just scrolled to the top, where the first row is: no
     // need to wait a frame for its place to scroll to it.
     ui.scroll.suppressed = first == top and !scroll_back;
@@ -425,8 +419,8 @@ pub fn select(ui: *Ui, row_index: ?usize) void {
     ui.primary = "";
     const selected_index = row_index orelse {
         setFooterAction(ui, "", .action);
-        c.gtk_list_box_unselect_all(ui.list);
-        c.gtk_flow_box_unselect_all(ui.grid);
+        ui.list.unselectAll();
+        ui.grid.unselectAll();
         detail_pane.showDetail(ui, null);
         return;
     };
@@ -436,8 +430,8 @@ pub fn select(ui: *Ui, row_index: ?usize) void {
     assert(row.item.? < ui.items.items.len);
     assert(ui.grid_mode == (row.widget == .grid_cell));
     switch (row.widget) {
-        .grid_cell => |cell| c.gtk_flow_box_select_child(ui.grid, cell),
-        .list_row => |list_row| c.gtk_list_box_select_row(ui.list, list_row),
+        .grid_cell => |cell| ui.grid.selectChild(cell),
+        .list_row => |list_row| ui.list.selectRow(list_row),
     }
     if (!ui.scroll.suppressed) scrollTo(ui, row.widget.widget());
     const item = &ui.items.items[row.item.?];
@@ -504,70 +498,62 @@ pub fn setHint(ui: *Ui, text: []const u8, tone: HintTone) void {
         hintText(&buffer, &.{window_layout.enter_key_text})
     else
         hintText(&buffer, &.{ text, "  ", window_layout.enter_key_text });
-    c.gtk_label_set_text(hint, shown.ptr);
+    hint.setText(shown.ptr);
     gtk.setClass(hint, widgets.css_class.warn, warn);
     gtk.setVisible(hint, true);
 }
 
-fn scrollTo(ui: *Ui, row: *c.GtkWidget) void {
-    var bounds: c.graphene_rect_t = undefined;
+fn scrollTo(ui: *Ui, row: *gtk.Widget) void {
     // A row just added has no place yet: it is scrolled to on a later frame,
     // once the list's layout is done.
     const container = if (ui.grid_mode) gtk.widget(ui.grid) else gtk.widget(ui.list);
-    const has_bounds = c.gtk_widget_compute_bounds(row, container, &bounds) != 0;
-    const placed = has_bounds and bounds.size.height != 0;
+    const bounds = row.computeBounds(container);
+    const placed = bounds != null and bounds.?.size.height != 0;
     if (!placed) {
         if (ui.scroll.tick == 0) {
             ui.scroll.tries = 0;
-            ui.scroll.tick = c.gtk_widget_add_tick_callback(
-                gtk.widget(ui.scroller),
-                &onScrollTick,
-                ui,
-                null,
-            );
+            ui.scroll.tick = gtk.widget(ui.scroller).addTickCallback(Ui, ui, onScrollTick);
         }
         return;
     }
-    const adjustment = c.gtk_scrolled_window_get_vadjustment(ui.scroller);
-    const shown_top = c.gtk_adjustment_get_value(adjustment);
-    const shown_height = c.gtk_adjustment_get_page_size(adjustment);
-    const top: f64 = bounds.origin.y;
-    const bottom: f64 = top + bounds.size.height;
+    const adjustment = ui.scroller.vadjustment();
+    const shown_top = adjustment.value();
+    const shown_height = adjustment.pageSize();
+    const top: f64 = bounds.?.origin.y;
+    const bottom: f64 = top + bounds.?.size.height;
     // Keep a section header above the first item visible, and the selection
     // clear of the fade at the bottom edge (style.css, undershoot).
     const fade_px = window_layout.style_css.results_fade_px;
     if (top < shown_top + scroll_top_slack_px) {
-        c.gtk_adjustment_set_value(adjustment, @max(top - scroll_section_title_px, 0));
+        adjustment.setValue(@max(top - scroll_section_title_px, 0));
     } else if (bottom > shown_top + shown_height - fade_px) {
-        c.gtk_adjustment_set_value(adjustment, bottom - shown_height + fade_px);
+        adjustment.setValue(bottom - shown_height + fade_px);
     }
 }
 
-fn onScrollTick(_: ?*c.GtkWidget, _: ?*c.GdkFrameClock, data: ?*anyopaque) callconv(.c) c.gboolean {
-    const ui: *Ui = @ptrCast(@alignCast(data.?));
+fn onScrollTick(ui: *Ui) bool {
     ui.scroll.tries += 1;
     const row_index = ui.selected orelse {
         ui.scroll.tick = 0;
-        return 0;
+        return false;
     };
     if (row_index >= ui.rows.items.len) {
         ui.scroll.tick = 0;
-        return 0;
+        return false;
     }
     const row = ui.rows.items[row_index].widget.widget();
-    var bounds: c.graphene_rect_t = undefined;
     const container = if (ui.grid_mode) gtk.widget(ui.grid) else gtk.widget(ui.list);
-    const has_bounds = c.gtk_widget_compute_bounds(row, container, &bounds) != 0;
-    const placed = has_bounds and bounds.size.height > 0;
-    if (!placed and ui.scroll.tries < scroll_frames_max) return 1;
+    const bounds = row.computeBounds(container);
+    const placed = bounds != null and bounds.?.size.height > 0;
+    if (!placed and ui.scroll.tries < scroll_frames_max) return true;
     ui.scroll.tick = 0;
     if (placed) scrollTo(ui, row);
-    return 0;
+    return false;
 }
 
 pub fn onRowActivated(
-    _: *c.GtkListBox,
-    row: *c.GtkListBoxRow,
+    _: *gtk.ListBox,
+    row: *gtk.ListBoxRow,
     data: ?*anyopaque,
 ) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
@@ -575,7 +561,7 @@ pub fn onRowActivated(
         ui.suppress_next_activate = false;
         return;
     }
-    const row_tag = @intFromPtr(c.g_object_get_data(row, row_index_data_key));
+    const row_tag = @intFromPtr(glib.object.getData(row, row_index_data_key));
     // 0 is no data at all: a row Lumen did not build (the empty text).
     if (row_tag == 0 or row_tag - 1 >= ui.rows.items.len) return;
     const item_index = ui.rows.items[row_tag - 1].item orelse return;
@@ -589,8 +575,8 @@ pub fn onRowActivated(
 }
 
 pub fn onGridActivated(
-    _: *c.GtkFlowBox,
-    child: *c.GtkFlowBoxChild,
+    _: *gtk.FlowBox,
+    child: *gtk.FlowBoxChild,
     data: ?*anyopaque,
 ) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
@@ -598,7 +584,7 @@ pub fn onGridActivated(
         ui.suppress_next_activate = false;
         return;
     }
-    const cell_index = c.gtk_flow_box_child_get_index(child);
+    const cell_index = child.index();
     if (cell_index < 0 or cell_index >= ui.rows.items.len) return;
     // As in a list (MYP-559): a second click confirms.
     const cell: usize = @intCast(cell_index);

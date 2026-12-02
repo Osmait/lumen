@@ -14,8 +14,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
-const c = @import("c");
 const glib = @import("glib");
+const gtk = @import("gtk");
 const Db = @import("sys/Db.zig");
 const Ui = @import("ui/Ui.zig");
 const ui_config = @import("ui/config.zig");
@@ -26,7 +26,6 @@ const Settings = settings_mod.Settings;
 const ipc = @import("ipc.zig");
 const cli = @import("cli.zig");
 const ipc_server = @import("sys/ipc_server.zig");
-const proc = @import("sys/proc.zig");
 const hypr = @import("sys/hypr.zig");
 const session_env = @import("sys/session_env.zig");
 const os = @import("os");
@@ -45,7 +44,7 @@ const log = std.log.scoped(.main);
 /// The daemon's state, reached from GLib callbacks that carry no user
 /// data; main thread only. The only global of this file.
 const Daemon = struct {
-    app: ?*c.GApplication = null,
+    app: ?*glib.Application = null,
     /// LUMEN_APP_ID lets end-to-end tests run a second, isolated instance
     /// (GApplication is single-instance per id; the socket is per id too).
     app_id: [:0]const u8 = ipc.app_id_default,
@@ -71,7 +70,7 @@ fn readyUi() ?*Ui {
 /// restart the history silently stopped growing.
 const ClipboardWatcher = struct {
     /// Null when no watcher runs.
-    pid: ?c.GPid = null,
+    pid: ?glib.Pid = null,
     started_ns: u64 = 0,
     backoff_ms: c_uint = backoff_ms_min,
 
@@ -130,11 +129,11 @@ pub fn main(init: std.process.Init) !void {
     if (requestsHelp(arg_slices)) return printToStdout(init.io, cli.usage);
     if (arg_slices.len == 1 and first_flag == .version) return printToStdout(init.io, version_line);
 
-    if (c.g_getenv(ipc.env.app_id)) |app_id| daemon.app_id = std.mem.span(app_id);
+    if (glib.env.get(ipc.env.app_id)) |app_id| daemon.app_id = app_id;
     // GLib's rules, not ipc.validAppId's (which only keeps the socket's
     // path sound): GTK returned null for "lumen-test", and the null went
     // on as an application.
-    if (c.g_application_id_is_valid(daemon.app_id.ptr) == 0) {
+    if (!glib.Application.isValidId(daemon.app_id.ptr)) {
         std.process.fatal("{s}={s} is not a valid application id (like org.example.Name)", .{
             ipc.env.app_id,
             daemon.app_id,
@@ -170,13 +169,15 @@ pub fn main(init: std.process.Init) !void {
     // and gave them to every app it launched (MYP-564). Fixed by running
     // again in the session's environment, before GTK starts any thread.
     if (!client_only) session_env.reexecInSession(init.gpa, init.minimal.environ, argv.items);
-    const launcher = if (client_only) c.G_APPLICATION_IS_LAUNCHER else 0;
-    const flags = c.G_APPLICATION_HANDLES_COMMAND_LINE | launcher;
-    const gtk_app = c.gtk_application_new(daemon.app_id.ptr, flags) orelse {
+    const flags: glib.ApplicationFlags = .{
+        .handles_command_line = true,
+        .is_launcher = client_only,
+    };
+    const gtk_app = gtk.Application.new(daemon.app_id.ptr, flags) orelse {
         std.process.fatal("cannot create the application {s}", .{daemon.app_id});
     };
-    defer c.g_object_unref(gtk_app);
-    const app: *c.GApplication = @ptrCast(gtk_app);
+    defer gtk_app.unref();
+    const app = gtk_app.asGApplication();
     daemon.app = app;
     // Zig's default in ReleaseSafe is a checking allocator over mmap (every
     // allocation of 6 KB or more a fresh mapping); glibc's, tuned above, is
@@ -194,7 +195,7 @@ pub fn main(init: std.process.Init) !void {
     const argc = std.math.cast(c_int, argv.items.len) orelse {
         std.process.fatal("too many arguments", .{});
     };
-    const status = c.g_application_run(app, argc, @ptrCast(argv.items.ptr));
+    const status = app.run(argc, @ptrCast(argv.items.ptr));
     std.process.exit(std.math.cast(u8, status) orelse 1);
 }
 
@@ -202,8 +203,8 @@ pub fn main(init: std.process.Init) !void {
 /// daemon) is the primary one.
 fn daemonIsRunning() bool {
     const app = daemon.app orelse return false;
-    if (c.g_application_register(app, null, null) == 0) return false;
-    return c.g_application_get_is_remote(app) != 0;
+    if (!app.register()) return false;
+    return app.isRemote();
 }
 
 /// True when `arguments` asks for `--help` / `-h` in flag position (not as
@@ -249,7 +250,7 @@ fn printToStderr(io: std.Io, text: []const u8) void {
 const test_instance_lifetime_s = 300;
 
 /// Runs once, in the primary instance.
-fn startupCallback(gtk_app: *c.GtkApplication, data: ?*anyopaque) callconv(.c) void {
+fn startupCallback(gtk_app: *gtk.Application, data: ?*anyopaque) callconv(.c) void {
     os.assertMainThread();
     const start: *const Start = @ptrCast(@alignCast(data.?));
     assert(daemon.ui == null);
@@ -260,16 +261,16 @@ fn startupCallback(gtk_app: *c.GtkApplication, data: ?*anyopaque) callconv(.c) v
     // Started by hand or by install.sh, the daemon stayed in that shell's
     // folder: every app and terminal it launches started there too, and a
     // drive mounted there could not be unmounted (MYP-564).
-    _ = std.os.linux.chdir(c.g_get_home_dir());
+    _ = std.os.linux.chdir(glib.env.homeDir().ptr);
     useCNumbers();
     quitOnSignals();
     const path = dbPath() orelse {
         log.err("cannot create the data directory", .{});
         return;
     };
-    defer c.g_free(path);
-    var db = Db.openWith(std.mem.span(path), .{ .busy_timeout_ms = 50 }) catch |err| {
-        log.err("cannot open {s}: {t}", .{ path, err });
+    defer path.deinit();
+    var db = Db.openWith(path.slice(), .{ .busy_timeout_ms = 50 }) catch |err| {
+        log.err("cannot open {s}: {t}", .{ path.slice(), err });
         return;
     };
     db.pruneFrecency(start.gpa, os.nowSeconds()) catch |err| {
@@ -282,8 +283,8 @@ fn startupCallback(gtk_app: *c.GtkApplication, data: ?*anyopaque) callconv(.c) v
     ui.build();
     ui.on_settings_changed = &settingsChangedCallback;
     Ui.ext_view.start(ui);
-    c.g_application_hold(daemon.app.?);
-    if (c.g_getenv(ipc.env.test_mode) == null) {
+    daemon.app.?.hold();
+    if (glib.env.get(ipc.env.test_mode) == null) {
         // lumen.set in init.lua may turn the history off or change how much
         // it keeps; its values come with the first registry, which starts
         // the watcher (`settingsChangedCallback`). wl-paste hands over the
@@ -292,14 +293,14 @@ fn startupCallback(gtk_app: *c.GtkApplication, data: ?*anyopaque) callconv(.c) v
         if (ui.ext_host == null and ui.settings.clipboard) startClipboardWatcher();
     } else {
         // Tests feed the clipboard store directly (`--clip-store`).
-        _ = c.g_timeout_add_seconds(test_instance_lifetime_s, &testWatchdogCallback, null);
+        _ = glib.loop.addTimeoutSecondsVoid(test_instance_lifetime_s, testWatchdogCallback);
     }
     startFileIndex(ui);
     // The socket lets `lumen` (src/client.zig) reach the daemon without
     // loading GTK (~40 ms per keypress).
     ipc_server.start(start.gpa, daemon.app_id, &socketCallback);
     // Prewarm once the main loop is idle, so it does not delay startup.
-    _ = c.g_idle_add(&prewarmCallback, null);
+    _ = glib.loop.addIdleVoid(prewarmCallback);
     stats.startup_ns = stats.now() - stats.started_ns;
 }
 
@@ -308,17 +309,17 @@ fn startupCallback(gtk_app: *c.GtkApplication, data: ?*anyopaque) callconv(.c) v
 /// is removed, the name index saved, the extension host stopped. GLib
 /// delivers them on the main loop.
 fn quitOnSignals() void {
-    for ([_]c_int{ c.SIGTERM, c.SIGINT, c.SIGHUP }) |signal| {
-        _ = c.g_unix_signal_add(signal, &quitSignalCallback, null);
+    for ([_]glib.loop.Signal{ .term, .int, .hup }) |signal| {
+        _ = glib.loop.addUnixSignal(signal, quitSignalCallback);
     }
 }
 
-fn quitSignalCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn quitSignalCallback() glib.loop.Control {
     os.assertMainThread();
     log.info("signal received: shutting down", .{});
-    if (daemon.app) |app| c.g_application_quit(app);
+    if (daemon.app) |app| app.quit();
     // Kept: a second signal while shutting down finds the same answer.
-    return 1;
+    return .keep;
 }
 
 /// GTK set the whole locale from the environment when it started (before
@@ -327,13 +328,13 @@ fn quitSignalCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
 /// for every user, as in standard Lua and `lumen.json`, not "1,5" under
 /// de_DE. GTK formats its own numbers with g_ascii_*.
 fn useCNumbers() void {
-    _ = c.setlocale(c.LC_NUMERIC, "C");
+    glib.locale.setNumericC();
 }
 
 /// Where a command's answer goes: the GApplication command line that ran
 /// it, or the socket `lumen` asked through.
 const Reply = union(enum) {
-    command_line: *c.GApplicationCommandLine,
+    command_line: glib.CommandLine,
     socket: struct {
         stdout: *std.Io.Writer,
         stderr: *std.Io.Writer,
@@ -347,7 +348,7 @@ const Reply = union(enum) {
     fn print(reply: *const Reply, text: [:0]const u8) bool {
         switch (reply.*) {
             .command_line => |command_line| {
-                c.g_application_command_line_print(command_line, "%s", text.ptr);
+                command_line.print(text);
                 return true;
             },
             .socket => |socket| {
@@ -359,9 +360,7 @@ const Reply = union(enum) {
 
     fn printErr(reply: *const Reply, text: [:0]const u8) void {
         switch (reply.*) {
-            .command_line => |command_line| {
-                c.g_application_command_line_printerr(command_line, "%s", text.ptr);
-            },
+            .command_line => |command_line| command_line.printErr(text),
             .socket => |socket| {
                 socket.stderr.writeAll(text) catch
                     log.warn("an error message for the client was lost", .{});
@@ -369,7 +368,7 @@ const Reply = union(enum) {
         }
     }
 
-    fn commandLine(reply: *const Reply) ?*c.GApplicationCommandLine {
+    fn commandLine(reply: *const Reply) ?glib.CommandLine {
         return switch (reply.*) {
             .command_line => |command_line| command_line,
             .socket => null,
@@ -387,24 +386,26 @@ const Reply = union(enum) {
 /// Every invocation through GApplication (the first one, and those `lumen`
 /// hands to lumen-gtk) lands here.
 fn commandLineCallback(
-    _: *c.GApplication,
-    command_line: *c.GApplicationCommandLine,
+    _: *glib.Application,
+    raw_command_line: *glib.CommandLineRaw,
     _: ?*anyopaque,
 ) callconv(.c) c_int {
     os.assertMainThread();
-    var argc: c_int = 0;
-    const argv = c.g_application_command_line_get_arguments(command_line, &argc);
-    defer c.g_strfreev(argv);
+    const command_line = glib.CommandLine.fromPtr(raw_command_line);
+    const args = command_line.arguments();
+    defer args.deinit();
+    const argv = args.slice();
     var arguments: [ipc.arguments_max][:0]const u8 = undefined;
     // More than the socket takes is refused as it refuses them: cut, a
     // different command ran.
-    const given_count: usize = @intCast(@max(argc - 1, 0));
+    const given_count = argv.len -| 1;
     if (given_count > arguments.len) return usage(&.{ .command_line = command_line });
     var arguments_count: usize = 0;
     // From 1: without the program's name.
-    var argv_index: usize = 1;
-    while (argv_index < argc and arguments_count < arguments.len) : (argv_index += 1) {
-        arguments[arguments_count] = std.mem.span(argv[argv_index] orelse continue);
+    const tail = if (argv.len > 1) argv[1..] else argv[0..0];
+    for (tail) |arg| {
+        if (arguments_count >= arguments.len) break;
+        arguments[arguments_count] = std.mem.span(arg orelse continue);
         arguments_count += 1;
     }
     return run(arguments[0..arguments_count], &.{ .command_line = command_line });
@@ -555,7 +556,7 @@ fn runNow(now: Request.Now, reply: *const Reply) c_int {
         .help => return printed(reply.print(cli.usage)),
         .version => return printed(reply.print(version_line)),
         .quit => {
-            if (daemon.app) |app| c.g_application_quit(app);
+            if (daemon.app) |app| app.quit();
             return status_ok;
         },
         .clip_store => {
@@ -605,17 +606,16 @@ fn runWindow(window: Request.Window, reply: *const Reply) c_int {
         };
         // The job or the dmenu session holds `command_line` until it ends.
         if (window.extension_job) |job| {
-            const caller = glib.CommandLine.fromRaw(command_line);
             switch (job) {
                 .install => {
                     const url = window.extension_name.?;
-                    Ui.installer.install(ui, caller, url, window.install_as);
+                    Ui.installer.install(ui, command_line, url, window.install_as);
                 },
-                .update => Ui.installer.update(ui, caller, window.extension_name),
-                .uninstall => Ui.installer.uninstall(ui, caller, window.extension_name.?),
+                .update => Ui.installer.update(ui, command_line, window.extension_name),
+                .uninstall => Ui.installer.uninstall(ui, command_line, window.extension_name.?),
             }
         } else {
-            Ui.dmenu.start(ui, glib.CommandLine.fromRaw(command_line), window.prompt, window.query);
+            Ui.dmenu.start(ui, command_line, window.prompt, window.query);
         }
         return status_answered_later;
     }
@@ -623,7 +623,7 @@ fn runWindow(window: Request.Window, reply: *const Reply) c_int {
         if (Ui.ext_view.openTarget(ui, command_id, window.query)) return status_ok;
         if (ui.ext_registry == null and ui.ext_host != null) {
             if (reply.commandLine()) |command_line| {
-                if (Ui.ext_view.deferCommand(ui, glib.CommandLine.fromRaw(command_line), command_id, window.query)) {
+                if (Ui.ext_view.deferCommand(ui, command_line, command_id, window.query)) {
                     return status_answered_later;
                 }
             } else {
@@ -656,12 +656,12 @@ fn usage(reply: *const Reply) c_int {
     return status_usage;
 }
 
-fn shutdownCallback(_: *c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
+fn shutdownCallback(_: *gtk.Application, _: ?*anyopaque) callconv(.c) void {
     os.assertMainThread();
     daemon.shutting_down.store(true, .release);
     // The socket, and the clients still connected to it.
     ipc_server.shutdown();
-    if (daemon.clipboard_watcher.pid) |pid| _ = c.kill(pid, c.SIGTERM);
+    if (daemon.clipboard_watcher.pid) |pid| glib.spawn.terminatePid(pid);
     hypr.shutdown();
     const ui = readyUi() orelse return;
     ui.removeSources();
@@ -690,8 +690,8 @@ const content_results_max = 50;
 /// $HOME, indexed in the background; searchable at once from the mapped
 /// snapshot in $XDG_CACHE_HOME/lumen/files.idx.
 fn startFileIndex(ui: *Ui) void {
-    const home = std.mem.span(c.g_get_home_dir());
-    const cache_home = std.mem.span(c.g_get_user_cache_dir());
+    const home = glib.env.homeDir();
+    const cache_home = glib.env.userCacheDir();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const index_format = "{s}/lumen/files.idx";
     const index_path = std.mem.print(&path_buffer, index_format, .{cache_home}) catch return;
@@ -736,31 +736,30 @@ fn startFileIndex(ui: *Ui) void {
 fn onContentIndexPublished(_: ?*anyopaque) void {
     if (daemon.shutting_down.load(.acquire)) return;
     if (daemon.content_index_idle_queued.swap(true, .acq_rel)) return;
-    if (c.g_idle_add(&contentIndexPublishedIdle, null) == 0) {
+    if (!glib.loop.addIdleVoid(contentIndexPublishedIdle).active()) {
         daemon.content_index_idle_queued.store(false, .release);
     }
 }
 
-fn contentIndexPublishedIdle(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn contentIndexPublishedIdle() glib.loop.Control {
     os.assertMainThread();
     daemon.content_index_idle_queued.store(false, .release);
-    if (daemon.shutting_down.load(.acquire)) return 0;
-    const ui = readyUi() orelse return 0;
-    if (ui.view == .contents and c.gtk_widget_get_visible(@ptrCast(ui.window)) != 0) {
+    if (daemon.shutting_down.load(.acquire)) return .stop;
+    const ui = readyUi() orelse return .stop;
+    if (ui.view == .contents and gtk.isVisible(ui.window)) {
         ui.refresh();
     }
-    return 0;
+    return .stop;
 }
 
-fn dbPath() ?[*:0]u8 {
-    const end: ?*const anyopaque = null;
-    const data_dir = c.g_build_filename(c.g_get_user_data_dir(), "lumen", end);
-    defer c.g_free(data_dir);
-    if (c.g_mkdir_with_parents(data_dir, 0o700) != 0) return null;
+fn dbPath() ?glib.OwnedString {
+    const data_dir = glib.gio.buildFilename2(glib.env.userDataDir().ptr, "lumen");
+    defer data_dir.deinit();
+    if (!glib.gio.mkdirWithParents(data_dir.ptr, 0o700)) return null;
     // Owner-only even if it already existed (made by hand or by another
     // tool), without following symlinks.
-    os.makePrivate(std.mem.span(data_dir));
-    return c.g_build_filename(data_dir, "lumen.db", end);
+    os.makePrivate(data_dir.slice());
+    return glib.gio.buildFilename2(data_dir.ptr, "lumen.db");
 }
 
 /// `wl-paste --watch lumen --clip-store`: one short-lived process per copy.
@@ -771,38 +770,30 @@ fn startClipboardWatcher() void {
     os.assertMainThread();
     const watcher = &daemon.clipboard_watcher;
     assert(!watcher.running());
-    const self_exe = c.g_file_read_link("/proc/self/exe", null) orelse return;
-    defer c.g_free(self_exe);
+    const self_exe = glib.gio.readLink("/proc/self/exe") orelse return;
+    defer self_exe.deinit();
     var client_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var argv = [_:null]?[*:0]const u8{
         "wl-paste",
         "--type",
         "text",
         "--watch",
-        clipboardClientPath(&client_buffer, self_exe),
+        clipboardClientPath(&client_buffer, self_exe.ptr),
         "--clip-store",
     };
-    var pid: c.GPid = undefined;
-    var err: ?*c.GError = null;
     // The child checks it is still ours once the death signal is armed.
     const parent_pid: usize = @intCast(std.os.linux.getpid());
-    const spawned = c.g_spawn_async(
-        null,
+    const pid = glib.spawn.spawnAsyncWithSetup(
         @ptrCast(&argv),
-        null,
-        c.G_SPAWN_SEARCH_PATH | c.G_SPAWN_DO_NOT_REAP_CHILD,
+        .{ .search_path = true, .do_not_reap_child = true },
         &dieWithParent,
         @ptrFromInt(parent_pid),
-        &pid,
-        &err,
-    ) != 0;
-    if (!spawned) {
-        proc.warnError(.main, err, "clipboard watcher", .{});
-        return;
-    }
+        .main,
+        "clipboard watcher",
+    ) orelse return;
     watcher.pid = pid;
     watcher.started_ns = stats.now();
-    _ = c.g_child_watch_add(pid, &clipboardWatcherExitCallback, null);
+    _ = glib.loop.addChildWatch(pid, clipboardWatcherExitCallback);
 }
 
 /// Prefer the small `lumen` client beside this binary: wl-paste runs it
@@ -815,8 +806,8 @@ fn clipboardClientPath(path_buffer: []u8, self_exe: [*:0]const u8) [*:0]const u8
     return client.ptr;
 }
 
-fn clipboardWatcherExitCallback(pid: c.GPid, status: c_int, _: ?*anyopaque) callconv(.c) void {
-    c.g_spawn_close_pid(pid);
+fn clipboardWatcherExitCallback(pid: glib.Pid, status: c_int) void {
+    glib.spawn.closePid(pid);
     const watcher = &daemon.clipboard_watcher;
     if (watcher.pid == pid) watcher.pid = null;
     // Stopped on purpose: shutting down, or history turned off.
@@ -830,23 +821,23 @@ fn clipboardWatcherExitCallback(pid: c.GPid, status: c_int, _: ?*anyopaque) call
         "clipboard watcher exited ({d}); restarting in {d} ms",
         .{ status, watcher.backoff_ms },
     );
-    _ = c.g_timeout_add(watcher.backoff_ms, &clipboardWatcherRestartCallback, null);
+    _ = glib.loop.addTimeoutVoid(watcher.backoff_ms, clipboardWatcherRestartCallback);
     watcher.backoff_ms = @min(watcher.backoff_ms * 2, ClipboardWatcher.backoff_ms_max);
 }
 
-fn clipboardWatcherRestartCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn clipboardWatcherRestartCallback() glib.loop.Control {
     // Meanwhile Settings may have turned the history off, or on again
     // (which started a watcher of its own).
-    if (daemon.shutting_down.load(.acquire)) return 0;
-    if (daemon.clipboard_watcher.running()) return 0;
-    const ui = readyUi() orelse return 0;
+    if (daemon.shutting_down.load(.acquire)) return .stop;
+    if (daemon.clipboard_watcher.running()) return .stop;
+    const ui = readyUi() orelse return .stop;
     if (ui.settings.clipboard) startClipboardWatcher();
-    return 0;
+    return .stop;
 }
 
 /// Clipboard History on/off in Settings starts or stops the watcher.
 fn settingsChangedCallback() void {
-    if (c.g_getenv(ipc.env.test_mode) != null) return;
+    if (glib.env.get(ipc.env.test_mode) != null) return;
     if (daemon.shutting_down.load(.acquire)) return;
     const ui = readyUi() orelse return;
     // Until init.lua's settings arrive, the file's are not the ones in
@@ -859,7 +850,7 @@ fn settingsChangedCallback() void {
             startClipboardWatcher();
         }
     } else {
-        if (watcher.pid) |pid| _ = c.kill(pid, c.SIGTERM);
+        if (watcher.pid) |pid| glib.spawn.terminatePid(pid);
     }
 }
 
@@ -868,20 +859,20 @@ fn settingsChangedCallback() void {
 /// next to the one the following daemon starts (MYP-464). Its parent is
 /// then another process, and the child goes instead.
 fn dieWithParent(parent_pid: ?*anyopaque) callconv(.c) void {
-    _ = c.prctl(c.PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM));
+    glib.spawn.setParentDeathSignalTerm();
     const expected: std.os.linux.pid_t = @intCast(@intFromPtr(parent_pid));
     if (std.os.linux.getppid() != expected) std.os.linux.exit_group(1);
 }
 
-fn prewarmCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn prewarmCallback() glib.loop.Control {
     if (readyUi()) |ui| ui.prewarm();
-    return 0;
+    return .stop;
 }
 
-fn testWatchdogCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn testWatchdogCallback() glib.loop.Control {
     log.warn("test instance alive for {d} s: quitting", .{test_instance_lifetime_s});
-    if (daemon.app) |app| c.g_application_quit(app);
-    return 0;
+    if (daemon.app) |app| app.quit();
+    return .stop;
 }
 
 fn storeClipInto(
@@ -952,7 +943,7 @@ fn clipStore(init: std.process.Init) !void {
     const settings_path = try std.mem.printSentinel(
         &settings_path_buffer,
         "{s}/lumen/settings.conf",
-        .{std.mem.span(c.g_get_user_config_dir())},
+        .{glib.env.userConfigDir()},
         0,
     );
     var settings = Settings.load(init.gpa, settings_path);
@@ -960,8 +951,8 @@ fn clipStore(init: std.process.Init) !void {
     if (!settings.clipboard) return;
 
     const path = dbPath() orelse return error.DataDir;
-    defer c.g_free(path);
-    var db = try Db.open(std.mem.span(path));
+    defer path.deinit();
+    var db = try Db.open(path.slice());
     defer db.close();
     // This process does not run init.lua, whose lumen.set may keep more
     // than the file says: trimming to the file's value deleted those
@@ -993,16 +984,16 @@ test "numbers use a decimal point under a comma-decimal locale" {
     const comma_locales = [_][*:0]const u8{
         "de_DE.UTF-8", "de_DE.utf8", "es_ES.UTF-8", "es_ES.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
     };
-    defer _ = c.setlocale(c.LC_ALL, "C");
+    defer _ = glib.locale.setAll("C");
     // As GTK does at startup, with a locale that writes 1,5.
     const found = for (comma_locales) |locale| {
-        if (c.setlocale(c.LC_ALL, locale) == null) continue;
-        if (c.localeconv().decimal_point[0] == ',') break true;
+        if (!glib.locale.setAll(locale)) continue;
+        if (glib.locale.decimalPoint() == ',') break true;
     } else false;
     if (!found) return error.SkipZigTest;
     useCNumbers();
     // What Lua's tostring and tonumber go by (lua_getlocaledecpoint).
-    try std.testing.expectEqual('.', c.localeconv().decimal_point[0]);
+    try std.testing.expectEqual('.', glib.locale.decimalPoint());
 }
 
 test "requestsHelp distinguishes help flag from option values" {
@@ -1060,25 +1051,7 @@ test "the views the usage lists open" {
 /// expecting `parent_pid`.
 fn spawnStatusExpecting(parent_pid: usize) !c_int {
     var argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "exit 0" };
-    var wait_status: c_int = -1;
-    var err: ?*c.GError = null;
-    const spawned = c.g_spawn_sync(
-        null,
-        @ptrCast(&argv),
-        null,
-        0,
-        &dieWithParent,
-        @ptrFromInt(parent_pid),
-        null,
-        null,
-        &wait_status,
-        &err,
-    ) != 0;
-    if (!spawned) {
-        if (err) |spawn_error| c.g_error_free(spawn_error);
-        return error.SpawnFailed;
-    }
-    return wait_status;
+    return glib.spawn.spawnSync(@ptrCast(&argv), &dieWithParent, @ptrFromInt(parent_pid));
 }
 
 test "a watcher whose parent is not the daemon that started it goes (MYP-464)" {

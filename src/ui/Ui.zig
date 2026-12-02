@@ -19,8 +19,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const core = @import("core");
 const os = @import("os");
 const item_mod = @import("../item.zig");
@@ -76,13 +76,13 @@ pub const injectKey = keyboard.injectKey;
 
 gpa: std.mem.Allocator,
 io: std.Io,
-app: *c.GtkApplication,
+app: *gtk.Application,
 db: Db,
 apps: Apps,
 /// Coalesces the app monitor's bursts (onAppsChanged).
-apps_reload_timer: c_uint = 0,
-app_monitor: ?*c.GAppInfoMonitor = null,
-app_monitor_handler: c_ulong = 0,
+apps_reload_timer: glib.loop.Source = .{},
+app_monitor: ?*glib.AppInfoMonitor = null,
+app_monitor_handler: glib.SignalId = 0,
 /// File index, started by main once the window exists.
 files: ?*index.Service = null,
 /// Content (full-text) index, started by main after `files`.
@@ -97,20 +97,20 @@ content_search: ?*ContentSearch = null,
 /// `applyLayout` waits for this, and the functions that touch the widgets
 /// assert it.
 built: bool = false,
-window: *c.GtkWindow = undefined,
+window: *gtk.Window = undefined,
 /// The search bar and the results, sized by the layout settings.
-column: *c.GtkBox = undefined,
+column: *gtk.Box = undefined,
 /// lumen.layout from init.lua (defaults until the files load).
 layout: layout_mod.Layout = .{},
 /// Takes the room above the results when the search bar is at the bottom.
-spacer: *c.GtkBox = undefined,
+spacer: *gtk.Box = undefined,
 search_bar: window_layout.SearchBar = undefined,
 /// The island holding the results (and the detail pane).
-results: *c.GtkBox = undefined,
-scroller: *c.GtkScrolledWindow = undefined,
-list: *c.GtkListBox = undefined,
+results: *gtk.Box = undefined,
+scroller: *gtk.ScrolledWindow = undefined,
+list: *gtk.ListBox = undefined,
 /// Extension commands with `grid = true` show their rows here instead.
-grid: *c.GtkFlowBox = undefined,
+grid: *gtk.FlowBox = undefined,
 detail: detail_pane.DetailPane = .{},
 /// The bar under the results (lumen.layout's footer).
 footer: window_layout.Footer = undefined,
@@ -118,7 +118,7 @@ footer: window_layout.Footer = undefined,
 panel: ActionPanel = .{},
 /// Clear full-screen layers under the window, one per monitor: a click on
 /// one (anywhere outside Lumen) hides it.
-backdrops: [backdrops_max]?*c.GtkWindow = @splat(null),
+backdrops: [backdrops_max]?*gtk.Window = @splat(null),
 frame_clock_hooked: bool = false,
 
 // ------------------------------------------------- the view and its rows
@@ -153,7 +153,7 @@ rows: std.ArrayList(row_list.Row) = .empty,
 /// (`row_list.ensureRows` when something needs them sooner). In
 /// `query_arena`.
 pending: std.ArrayList(row_list.Pending) = .empty,
-pending_idle: c_uint = 0,
+pending_idle: glib.loop.Source = .{},
 selected: ?usize = null,
 scroll: row_list.Scroll = .{},
 /// True while the ext view's command shows its rows in `grid`, of
@@ -416,12 +416,12 @@ comptime {
 /// End-to-end tests run a second, isolated Lumen (LUMEN_TEST=1): it must not
 /// take the keyboard from the session, nor ask Hyprland where to go.
 pub fn testMode() bool {
-    return c.g_getenv(ipc.env.test_mode) != null;
+    return glib.env.get(ipc.env.test_mode) != null;
 }
 
 /// Takes `db`. Call `build` before anything else: the widgets are made
 /// there. Main thread only (GTK), like every method of Ui.
-pub fn init(gpa: std.mem.Allocator, io: std.Io, app: *c.GtkApplication, db: Db) Ui {
+pub fn init(gpa: std.mem.Allocator, io: std.Io, app: *gtk.Application, db: Db) Ui {
     return .{
         .gpa = gpa,
         .io = io,
@@ -441,14 +441,14 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, app: *c.GtkApplication, db: Db) 
 /// Reads the apps and the settings, then makes the window (hidden).
 pub fn build(self: *Ui) void {
     self.apps.reload();
-    const monitor = c.g_app_info_monitor_get();
+    const monitor = glib.AppInfoMonitor.get();
     self.app_monitor = monitor;
     self.app_monitor_handler = widgets.connectId(monitor, "changed", &onAppsChanged, self);
 
     config.loadCss(self);
     self.config_dir = self.gpa.printSentinel(
         "{s}/lumen",
-        .{std.mem.span(c.g_get_user_config_dir())},
+        .{glib.env.userConfigDir()},
         0,
     ) catch "";
     self.settings_path = if (self.config_dir.len > 0)
@@ -489,8 +489,7 @@ pub fn keepPlace(self: *Ui) void {
 pub fn keepView(self: *Ui) void {
     self.keepSelection();
     if (self.reselect.len == 0) return;
-    const adjustment = c.gtk_scrolled_window_get_vadjustment(self.scroller);
-    self.reselect_scroll = c.gtk_adjustment_get_value(adjustment);
+    self.reselect_scroll = self.scroller.vadjustment().value();
 }
 
 pub fn setReselect(self: *Ui, comptime fmt: []const u8, args: anytype) void {
@@ -553,15 +552,15 @@ pub fn showWith(self: *Ui, view: View, text: ?[*:0]const u8) void {
     self.setViewWithQuery(target_view, if (text) |initial| std.mem.span(initial) else "");
     if (was_hidden) backdrop.showBackdrops(self);
     gtk.setVisible(self.window, true);
-    c.gtk_window_present(self.window);
-    _ = c.gtk_widget_grab_focus(gtk.widget(self.search_bar.entry));
+    self.window.present();
+    _ = gtk.widget(self.search_bar.entry).grabFocus();
     // Focusing selects the text; put the cursor at the end instead.
-    c.gtk_editable_set_position(gtk.editable(self.search_bar.entry), -1);
+    gtk.editable(self.search_bar.entry).setPosition(-1);
 
     // Time to the first painted frame (the frame clock exists once the
     // window is realized, so it is hooked on the first show).
     if (!self.frame_clock_hooked) {
-        if (c.gtk_widget_get_frame_clock(gtk.widget(self.window))) |clock| {
+        if (gtk.widget(self.window).frameClock()) |clock| {
             widgets.connect(clock, "after-paint", &onAfterPaint, null);
             self.frame_clock_hooked = true;
         }
@@ -584,13 +583,12 @@ fn onAfterPaint(_: *anyopaque, _: ?*anyopaque) callconv(.c) void {
 /// ~31 ms. Runs once, hidden, right after the daemon starts.
 pub fn prewarm(self: *Ui) void {
     if (gtk.isVisible(self.window)) return;
-    c.gtk_widget_realize(gtk.widget(self.window));
+    const window = gtk.widget(self.window);
+    window.realize();
     backdrop.prewarmBackdrops(self);
     self.setView(.root);
-    var size_px: c_int = 0;
-    const window = gtk.widget(self.window);
-    c.gtk_widget_measure(window, c.GTK_ORIENTATION_HORIZONTAL, -1, &size_px, null, null, null);
-    c.gtk_widget_measure(window, c.GTK_ORIENTATION_VERTICAL, -1, &size_px, null, null, null);
+    _ = window.measureMinimum(.horizontal, -1);
+    _ = window.measureMinimum(.vertical, -1);
 }
 
 pub fn hide(self: *Ui) void {
@@ -680,12 +678,12 @@ pub fn goBack(self: *Ui) void {
 /// `g_utf8_strlen` never reads past the NUL terminator.
 pub fn setEntryText(self: *Ui, text: [:0]const u8) void {
     if (std.unicode.utf8ValidateSlice(text)) {
-        c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), text.ptr);
+        gtk.editable(self.search_bar.entry).setText(text.ptr);
         return;
     }
     const clean = core.utf8.sanitizeAlloc(self.gpa, text) catch "";
     defer if (clean.len > 0) self.gpa.free(clean);
-    c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), clean.ptr);
+    gtk.editable(self.search_bar.entry).setText(clean.ptr);
 }
 
 /// The view's rows again, query and place kept (a setting changed).
@@ -729,9 +727,9 @@ pub fn setViewWithQuery(self: *Ui, view: View, initial_query: [:0]const u8) void
     _ = self.data_arena.reset(arena_keep);
     if (view == .ext) ext_view.enter(self);
     // A password preference hides what is typed.
-    c.gtk_text_set_visibility(self.search_bar.entry, @intFromBool(
+    self.search_bar.entry.setVisibility(
         !(view == .input and prefs_view.isPassword(self)),
-    ));
+    );
     self.base = search.loadBase(self, self.data_arena.allocator());
     self.updateViewChrome();
 
@@ -746,12 +744,12 @@ pub fn setViewWithQuery(self: *Ui, view: View, initial_query: [:0]const u8) void
     const owns_query = clean_query.ptr != initial_query.ptr and clean_query.len > 0;
     defer if (owns_query) self.gpa.free(clean_query);
 
-    const current = std.mem.span(c.gtk_editable_get_text(gtk.editable(self.search_bar.entry)));
+    const current = gtk.editable(self.search_bar.entry).text();
     if (!std.mem.eql(u8, current, clean_query)) {
         assert(!self.ignore_changed);
         self.ignore_changed = true;
         defer self.ignore_changed = false;
-        c.gtk_editable_set_text(gtk.editable(self.search_bar.entry), clean_query.ptr);
+        gtk.editable(self.search_bar.entry).setText(clean_query.ptr);
     }
     self.refresh();
     // The rows are this base's now: nothing points into replaced app lists.
@@ -764,8 +762,8 @@ pub fn setViewWithQuery(self: *Ui, view: View, initial_query: [:0]const u8) void
 /// went to the row, or to a row already gone (MYP-552).
 pub fn refocusSearch(self: *Ui) void {
     if (!gtk.isVisible(self.window)) return;
-    if (c.gtk_widget_has_focus(gtk.widget(self.search_bar.entry)) != 0) return;
-    _ = c.gtk_text_grab_focus_without_selecting(self.search_bar.entry);
+    if (gtk.widget(self.search_bar.entry).hasFocus()) return;
+    _ = self.search_bar.entry.grabFocusWithoutSelecting();
 }
 
 /// Applies layout, placeholder, scope chip, and footer title for `self.view`
@@ -774,15 +772,15 @@ pub fn updateViewChrome(self: *Ui) void {
     const view = self.view;
     window_layout.layoutFor(self, view);
     var placeholder_bytes: [128]u8 = undefined;
-    c.gtk_text_set_placeholder_text(
-        self.search_bar.entry,
+    self.search_bar.entry.setPlaceholderText(
         self.placeholderFor(view, &placeholder_bytes),
     );
-    c.gtk_label_set_text(self.search_bar.scope, self.viewTitle());
-    c.gtk_widget_set_visible(gtk.widget(self.search_bar.scope), @intFromBool(
+    self.search_bar.scope.setText(self.viewTitle());
+    gtk.setVisible(
+        self.search_bar.scope,
         view != .root and self.layout.show.scope and self.layout.searchbar.has(.scope),
-    ));
-    c.gtk_label_set_text(self.footer.title, self.viewTitle());
+    );
+    self.footer.title.setText(self.viewTitle());
 }
 
 /// The view's name: the search bar's scope chip and the footer's title.
@@ -836,7 +834,7 @@ fn placeholderFor(self: *Ui, view: View, out: *[128]u8) [*:0]const u8 {
 
 /// The search bar's text, as typed.
 pub fn query(self: *Ui) []const u8 {
-    return std.mem.span(c.gtk_editable_get_text(gtk.editable(self.search_bar.entry)));
+    return gtk.editable(self.search_bar.entry).text();
 }
 
 /// The rows again for the query: on every keystroke, and when an answer
@@ -867,7 +865,7 @@ pub fn refresh(self: *Ui) void {
     row_list.resetRows(self);
     self.confirm_key = "";
     self.confirm_repeat_keyval = null;
-    c.gtk_flow_box_remove_all(self.grid);
+    self.grid.removeAll();
     widgets.forgetGridPictures();
     widgets.forgetRowIcons();
 
@@ -1040,21 +1038,19 @@ pub fn perform(self: *Ui, operation: item_mod.Operation) void {
 /// filter's worker (its answers are such callbacks).
 pub fn removeSources(self: *Ui) void {
     os.assertMainThread();
-    if (self.apps_reload_timer != 0) _ = c.g_source_remove(self.apps_reload_timer);
-    self.apps_reload_timer = 0;
+    self.apps_reload_timer.cancel();
     if (self.app_monitor) |monitor| {
         if (self.app_monitor_handler != 0) {
-            c.g_signal_handler_disconnect(@ptrCast(monitor), self.app_monitor_handler);
+            glib.object.disconnect(monitor, self.app_monitor_handler);
             self.app_monitor_handler = 0;
         }
-        c.g_object_unref(monitor);
+        monitor.unref();
         self.app_monitor = null;
     }
-    if (self.pending_idle != 0) _ = c.g_source_remove(self.pending_idle);
-    self.pending_idle = 0;
+    self.pending_idle.cancel();
     clip_view.shutdown(self);
     if (self.scroll.tick != 0) {
-        c.gtk_widget_remove_tick_callback(gtk.widget(self.scroller), self.scroll.tick);
+        gtk.widget(self.scroller).removeTickCallback(self.scroll.tick);
         self.scroll.tick = 0;
     }
     dmenu.finish(self, null);
@@ -1068,16 +1064,15 @@ pub fn removeSources(self: *Ui) void {
 
 /// An install or update changes many .desktop files: one reload (~5 ms of
 /// parsing) for the burst. Hidden, the next show builds its view anew.
-fn onAppsChanged(_: *c.GAppInfoMonitor, data: ?*anyopaque) callconv(.c) void {
+fn onAppsChanged(_: *glib.AppInfoMonitor, data: ?*anyopaque) callconv(.c) void {
     const self: *Ui = @ptrCast(@alignCast(data));
-    if (self.apps_reload_timer == 0) {
-        self.apps_reload_timer = c.g_timeout_add(apps_reload_delay_ms, &reloadApps, self);
+    if (!self.apps_reload_timer.active()) {
+        self.apps_reload_timer = glib.loop.addTimeout(apps_reload_delay_ms, Ui, self, reloadApps);
     }
 }
 
-fn reloadApps(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const self: *Ui = @ptrCast(@alignCast(data));
-    self.apps_reload_timer = 0;
+fn reloadApps(self: *Ui) glib.loop.Control {
+    self.apps_reload_timer.clear();
     self.apps.reload();
     if (gtk.isVisible(self.window)) {
         self.keepSelection();
@@ -1093,7 +1088,7 @@ fn reloadApps(data: ?*anyopaque) callconv(.c) c.gboolean {
         clip_view.reset(self);
         self.apps.dropStale();
     }
-    return 0;
+    return .stop;
 }
 
 test {
@@ -1220,23 +1215,23 @@ test "confirmStep requires a second matching press after key release before conf
     // Held physical Enter repeats without release do NOT confirm.
     key = "";
     repeat_keyval = null;
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", c.GDK_KEY_Return));
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", c.GDK_KEY_Return));
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", c.GDK_KEY_Return));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", glib.keys.key.Return));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", glib.keys.key.Return));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, "sys:shutdown", glib.keys.key.Return));
     // Releasing Return clears repeat_keyval; the next press confirms.
     repeat_keyval = null;
-    try std.testing.expect(!confirmStep(&key, &repeat_keyval, "sys:shutdown", c.GDK_KEY_Return));
+    try std.testing.expect(!confirmStep(&key, &repeat_keyval, "sys:shutdown", glib.keys.key.Return));
 
     // Held physical Ctrl+Shift+X repeats without release do NOT clear clipboard history.
     key = "";
     repeat_keyval = null;
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, c.GDK_KEY_x));
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, c.GDK_KEY_x));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, glib.keys.key.x));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, glib.keys.key.x));
     repeat_keyval = null;
-    try std.testing.expect(!confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, c.GDK_KEY_x));
+    try std.testing.expect(!confirmStep(&key, &repeat_keyval, clip_clear_confirm_key, glib.keys.key.x));
 
     // Switching target requires confirmation for the new target.
-    try std.testing.expect(confirmStep(&key, &repeat_keyval, "cmd:restart", c.GDK_KEY_Return));
+    try std.testing.expect(confirmStep(&key, &repeat_keyval, "cmd:restart", glib.keys.key.Return));
     try std.testing.expectEqualStrings("cmd:restart", key);
 }
 

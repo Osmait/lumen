@@ -3,7 +3,8 @@
 //! glycin, so `gdk_texture_new_from_bytes` takes the files as they are.
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const core = @import("core");
 
 const svgs = .{
@@ -70,16 +71,16 @@ pub fn svg(name: []const u8) ?[]const u8 {
 
 /// Textures made so far, by position in `svgs`: kept for the process. Main
 /// thread only (GTK).
-var cache: [svgs.len]?*c.GdkTexture = @splat(null);
+var cache: [svgs.len]?*gtk.gdk.Texture = @splat(null);
 
 /// The logo as a texture, made on first use and kept for the process.
-pub fn texture(name: []const u8) ?*c.GdkTexture {
+pub fn texture(name: []const u8) ?*gtk.gdk.Texture {
     const logo_index = find(name) orelse return null;
     if (cache[logo_index]) |cached| return cached;
     const data = svg(name) orelse return null;
-    const bytes = c.g_bytes_new_static(data.ptr, data.len);
-    defer c.g_bytes_unref(bytes);
-    cache[logo_index] = c.gdk_texture_new_from_bytes(bytes, null) orelse return null;
+    const bytes = glib.Bytes.newStatic(data);
+    defer bytes.unref();
+    cache[logo_index] = gtk.gdk.Texture.fromBytes(bytes) orelse return null;
     return cache[logo_index];
 }
 

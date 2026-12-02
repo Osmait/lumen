@@ -10,8 +10,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const hypr = @import("../sys/hypr.zig");
 const layout_mod = @import("../layout.zig");
 const backdrop = @import("backdrop.zig");
@@ -74,30 +74,30 @@ comptime {
 
 /// The back arrow, magnifier, prompt, scope chip, text field and Ctrl K chip.
 pub const SearchBar = struct {
-    box: *c.GtkBox,
-    back: *c.GtkWidget,
+    box: *gtk.Box,
+    back: *gtk.Widget,
     /// The magnifier before the text.
-    icon: *c.GtkWidget,
+    icon: *gtk.Widget,
     /// lumen.layout's prompt (rofi's "drun"), before the text.
-    prompt: *c.GtkLabel,
+    prompt: *gtk.Label,
     /// The view's name (hidden in the root view).
-    scope: *c.GtkLabel,
-    entry: *c.GtkText,
-    key_chip: *c.GtkWidget,
+    scope: *gtk.Label,
+    entry: *gtk.Text,
+    key_chip: *gtk.Widget,
 };
 
 /// The view's name, what Enter does, and Actions.
 pub const Footer = struct {
-    box: *c.GtkBox,
-    title: *c.GtkLabel,
-    action: *c.GtkLabel,
-    enter: *c.GtkLabel,
-    separator: *c.GtkLabel,
+    box: *gtk.Box,
+    title: *gtk.Label,
+    action: *gtk.Label,
+    enter: *gtk.Label,
+    separator: *gtk.Label,
 
     /// What Enter does on the selected row, or a warning waiting for Enter.
     pub fn setAction(footer: *const Footer, text: [:0]const u8, tone: HintTone) void {
         const warn = tone == .warning;
-        c.gtk_label_set_text(footer.action, text.ptr);
+        footer.action.setText(text.ptr);
         gtk.setClass(footer.action, widgets.css_class.warn, warn);
         const any = text.len > 0;
         gtk.setVisible(footer.action, any);
@@ -173,94 +173,90 @@ pub fn build(ui: *Ui) void {
     ui.column = column;
     gtk.addClass(column, "shell");
     gtk.setSizeRequest(column, panelWidth(ui), panelHeight(ui));
-    c.gtk_overlay_set_child(overlay, gtk.widget(column));
+    overlay.setChild(gtk.widget(column));
 
     buildSearchBar(ui, column);
     buildResults(ui, column);
     buildFooter(ui, column);
     ui.panel.build(ui, overlay);
-    const keys = c.gtk_event_controller_key_new();
-    c.gtk_event_controller_set_propagation_phase(keys, c.GTK_PHASE_CAPTURE);
+    const keys = gtk.EventController.newKey();
+    keys.setPropagationPhase(.capture);
     widgets.connect(keys, "key-pressed", &onKey, ui);
     widgets.connect(keys, "key-released", &onKeyReleased, ui);
-    c.gtk_widget_add_controller(gtk.widget(ui.window), keys);
+    gtk.widget(ui.window).addController(keys);
 
     // A click on the clear part of the surface hides the window, like one on
     // the backdrop. Capture phase: it sees every press, and claims none.
-    const click = c.gtk_gesture_click_new();
-    c.gtk_event_controller_set_propagation_phase(click, c.GTK_PHASE_CAPTURE);
+    const click = gtk.EventController.newClick();
+    click.setPropagationPhase(.capture);
     widgets.connect(click, "pressed", &backdrop.onWindowPressed, ui);
-    c.gtk_widget_add_controller(gtk.widget(ui.window), click);
+    gtk.widget(ui.window).addController(click);
 }
 
 /// The layer-shell window and the overlay everything goes in.
-fn buildWindow(ui: *Ui) *c.GtkOverlay {
+fn buildWindow(ui: *Ui) *gtk.Overlay {
     const window = gtk.window(ui.app);
     ui.window = window;
     gtk.addClass(window, "lumen");
-    c.gtk_window_set_title(window, "Lumen");
-    c.gtk_window_set_resizable(window, 0);
-    c.gtk_window_set_decorated(window, 0);
+    window.setTitle("Lumen");
+    window.setResizable(false);
+    window.setDecorated(false);
     // A fixed size: the layer surface would otherwise grow to its content's
     // natural size (a large image preview, a long path).
-    c.gtk_window_set_default_size(
-        window,
+    window.setDefaultSize(
         panelWidth(ui) + 2 * style_css.shell_margin_px,
         panelHeight(ui) + 2 * style_css.shell_margin_px,
     );
 
-    c.gtk_layer_init_for_window(window);
-    c.gtk_layer_set_layer(window, c.GTK_LAYER_SHELL_LAYER_OVERLAY);
-    const keyboard_mode = if (Ui.testMode())
-        c.GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
-    else
-        c.GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE;
-    c.gtk_layer_set_keyboard_mode(window, keyboard_mode);
-    c.gtk_layer_set_namespace(window, "lumen");
-    c.gtk_layer_set_anchor(window, c.GTK_LAYER_SHELL_EDGE_TOP, 1);
+    gtk.layer_shell.initForWindow(window);
+    gtk.layer_shell.setLayer(window, .overlay);
+    const keyboard_mode: gtk.layer_shell.KeyboardMode = if (Ui.testMode()) .none else .exclusive;
+    gtk.layer_shell.setKeyboardMode(window, keyboard_mode);
+    gtk.layer_shell.setNamespace(window, "lumen");
+    gtk.layer_shell.setAnchor(window, .top, true);
 
     const overlay = gtk.overlay();
-    c.gtk_window_set_child(window, gtk.widget(overlay));
+    window.setChild(gtk.widget(overlay));
     return overlay;
 }
 
 /// The back arrow, magnifier, prompt, scope, entry and Ctrl K chip.
-fn buildSearchBar(ui: *Ui, column: *c.GtkBox) void {
+fn buildSearchBar(ui: *Ui, column: *gtk.Box) void {
     const search = widgets.hbox(0);
     gtk.addClass(search, "search");
     ui.search_bar.box = search;
-    ui.search_bar.back = c.gtk_image_new_from_icon_name("go-previous-symbolic");
+    ui.search_bar.back = gtk.widget(gtk.imageFromIconName("go-previous-symbolic"));
     gtk.addClass(ui.search_bar.back, "back");
-    gtk.setValign(ui.search_bar.back, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.search_bar.back, .center);
     // An image has no click of its own: a gesture makes it the back button.
-    c.gtk_widget_set_cursor_from_name(ui.search_bar.back, "pointer");
-    const back_click = c.gtk_gesture_click_new();
+    ui.search_bar.back.setCursorFromName("pointer");
+    const back_click = gtk.EventController.newClick();
     widgets.connect(back_click, "released", &onBackClicked, ui);
-    c.gtk_widget_add_controller(ui.search_bar.back, back_click);
+    ui.search_bar.back.addController(back_click);
     gtk.append(search, ui.search_bar.back);
-    ui.search_bar.icon = c.gtk_image_new_from_icon_name("system-search-symbolic");
+    ui.search_bar.icon = gtk.widget(gtk.imageFromIconName("system-search-symbolic"));
     gtk.addClass(ui.search_bar.icon, "search-icon");
-    gtk.setValign(ui.search_bar.icon, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.search_bar.icon, .center);
     gtk.setVisible(ui.search_bar.icon, false);
     gtk.append(search, ui.search_bar.icon);
     ui.search_bar.prompt = widgets.label("", "prompt");
-    gtk.setValign(ui.search_bar.prompt, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.search_bar.prompt, .center);
     gtk.setVisible(ui.search_bar.prompt, false);
     gtk.append(search, ui.search_bar.prompt);
     ui.search_bar.scope = widgets.label("", "scope");
-    gtk.setValign(ui.search_bar.scope, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.search_bar.scope, .center);
     gtk.setVisible(ui.search_bar.scope, false);
     gtk.append(search, ui.search_bar.scope);
     ui.search_bar.entry = gtk.textField();
     gtk.addClass(ui.search_bar.entry, "query");
     gtk.setHexpand(ui.search_bar.entry, true);
-    gtk.setValign(ui.search_bar.entry, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.search_bar.entry, .center);
     gtk.append(search, ui.search_bar.entry);
     widgets.connect(ui.search_bar.entry, "changed", &onChanged, ui);
     const key_chip = widgets.label(actions_keys_text, widgets.css_class.keys);
     ui.search_bar.key_chip = gtk.widget(key_chip);
-    gtk.setValign(key_chip, c.GTK_ALIGN_CENTER);
-    c.gtk_widget_set_tooltip_text(gtk.widget(key_chip), "Actions");
+    gtk.setValign(key_chip, .center);
+    gtk.widget(key_chip).setTooltipText("Actions");
     gtk.append(search, key_chip);
     ui.spacer = widgets.vbox(0);
     gtk.setVexpand(ui.spacer, true);
@@ -270,34 +266,30 @@ fn buildSearchBar(ui: *Ui, column: *c.GtkBox) void {
 }
 
 /// The list and the grid in their scroller, beside the detail pane.
-fn buildResults(ui: *Ui, column: *c.GtkBox) void {
+fn buildResults(ui: *Ui, column: *gtk.Box) void {
     const body = widgets.hbox(0);
     gtk.addClass(body, "results-island");
     ui.results = body;
     ui.scroller = gtk.scrolledWindow();
-    c.gtk_scrolled_window_set_policy(
-        ui.scroller,
-        c.GTK_POLICY_NEVER,
-        c.GTK_POLICY_AUTOMATIC,
-    );
+    ui.scroller.setPolicy(.never, .automatic);
     // As tall as the rows, up to the space left under the search bar.
-    c.gtk_scrolled_window_set_propagate_natural_height(ui.scroller, 1);
-    c.gtk_scrolled_window_set_max_content_height(ui.scroller, listHeightMax(ui));
+    ui.scroller.setPropagateNaturalHeight(true);
+    ui.scroller.setMaxContentHeight(listHeightMax(ui));
     gtk.setHexpand(ui.scroller, true);
     ui.list = gtk.listBox();
     gtk.addClass(ui.list, "results");
-    c.gtk_list_box_set_selection_mode(ui.list, c.GTK_SELECTION_SINGLE);
+    ui.list.setSelectionMode(.single);
     gtk.setFocusable(ui.list, false);
     widgets.connect(ui.list, "row-activated", &row_list.onRowActivated, ui);
     ui.grid = gtk.flowBox();
     gtk.addClass(ui.grid, "grid");
-    c.gtk_flow_box_set_selection_mode(ui.grid, c.GTK_SELECTION_SINGLE);
-    c.gtk_flow_box_set_homogeneous(ui.grid, 1);
-    c.gtk_flow_box_set_activate_on_single_click(ui.grid, 1);
-    c.gtk_flow_box_set_row_spacing(ui.grid, grid_spacing_px);
-    c.gtk_flow_box_set_column_spacing(ui.grid, grid_spacing_px);
+    ui.grid.setSelectionMode(.single);
+    ui.grid.setHomogeneous(true);
+    ui.grid.setActivateOnSingleClick(true);
+    ui.grid.setRowSpacing(grid_spacing_px);
+    ui.grid.setColumnSpacing(grid_spacing_px);
     gtk.setFocusable(ui.grid, false);
-    gtk.setValign(ui.grid, c.GTK_ALIGN_START);
+    gtk.setValign(ui.grid, .start);
     gtk.setVisible(ui.grid, false);
     widgets.connect(ui.grid, "child-activated", &row_list.onGridActivated, ui);
     // The list and the grid share the scroller; showEmptyOrResults shows one
@@ -305,7 +297,7 @@ fn buildResults(ui: *Ui, column: *c.GtkBox) void {
     const lists = widgets.vbox(0);
     gtk.append(lists, ui.list);
     gtk.append(lists, ui.grid);
-    c.gtk_scrolled_window_set_child(ui.scroller, gtk.widget(lists));
+    ui.scroller.setChild(gtk.widget(lists));
     gtk.append(body, ui.scroller);
     detail_pane.buildDetail(ui);
     gtk.append(body, ui.detail.box);
@@ -313,33 +305,33 @@ fn buildResults(ui: *Ui, column: *c.GtkBox) void {
 }
 
 /// The footer (lumen.layout { footer = true }): title, action, keys.
-fn buildFooter(ui: *Ui, column: *c.GtkBox) void {
+fn buildFooter(ui: *Ui, column: *gtk.Box) void {
     ui.footer.box = widgets.hbox(8);
     gtk.addClass(ui.footer.box, "footer");
     gtk.setSizeRequest(ui.footer.box, -1, footer_height_px);
     ui.footer.title = widgets.label("Lumen", "footer-title");
     gtk.setHexpand(ui.footer.title, true);
-    c.gtk_label_set_xalign(ui.footer.title, 0);
-    c.gtk_label_set_ellipsize(ui.footer.title, c.PANGO_ELLIPSIZE_END);
+    ui.footer.title.setXalign(0);
+    ui.footer.title.setEllipsize(.end);
     gtk.append(ui.footer.box, ui.footer.title);
     ui.footer.action = widgets.label("", footer_action_class);
     gtk.append(ui.footer.box, ui.footer.action);
     ui.footer.enter = widgets.label(enter_key_text, widgets.css_class.keys);
-    gtk.setValign(ui.footer.enter, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.footer.enter, .center);
     gtk.append(ui.footer.box, ui.footer.enter);
     ui.footer.separator = widgets.label("", "footer-sep");
-    gtk.setValign(ui.footer.separator, c.GTK_ALIGN_CENTER);
+    gtk.setValign(ui.footer.separator, .center);
     gtk.append(ui.footer.box, ui.footer.separator);
     gtk.append(ui.footer.box, widgets.label("Actions", footer_action_class));
     const actions_key_label = widgets.label(actions_keys_text, widgets.css_class.keys);
-    gtk.setValign(actions_key_label, c.GTK_ALIGN_CENTER);
+    gtk.setValign(actions_key_label, .center);
     gtk.append(ui.footer.box, actions_key_label);
     gtk.setVisible(ui.footer.box, false);
     gtk.append(column, ui.footer.box);
 }
 
 /// The search bar's widget for `part`.
-fn barWidget(ui: *Ui, part: layout_mod.BarPart) *c.GtkWidget {
+fn barWidget(ui: *Ui, part: layout_mod.BarPart) *gtk.Widget {
     return switch (part) {
         .back => ui.search_bar.back,
         .icon => ui.search_bar.icon,
@@ -360,57 +352,55 @@ pub fn applyStructure(ui: *Ui) void {
     ui.row_look.rows_inline = layout.rows == .@"inline";
     ui.row_look.parts = layout.row;
     // The search bar's parts in order; setView decides which of them show.
-    const bar: *c.GtkBox = ui.search_bar.box;
-    var previous: ?*c.GtkWidget = null;
+    const bar: *gtk.Box = ui.search_bar.box;
+    var previous: ?*gtk.Widget = null;
     for (layout.searchbar.slice()) |part| {
         const widget = barWidget(ui, part);
-        c.gtk_box_reorder_child_after(bar, widget, previous);
+        bar.reorderChildAfter(widget, previous);
         previous = widget;
     }
-    c.gtk_label_set_text(ui.search_bar.prompt, layout.prompt.ptr);
-    c.gtk_widget_set_visible(gtk.widget(ui.search_bar.prompt), @intFromBool(
+    ui.search_bar.prompt.setText(layout.prompt.ptr);
+    gtk.setVisible(
+        ui.search_bar.prompt,
         layout.prompt.len > 0 and layout.searchbar.has(.prompt),
-    ));
-    const column_box: *c.GtkBox = ui.column;
-    c.gtk_box_set_spacing(column_box, if (layout.panels == .single) 0 else pieces_gap_px);
+    );
+    const column_box: *gtk.Box = ui.column;
+    column_box.setSpacing(if (layout.panels == .single) 0 else pieces_gap_px);
     gtk.setClass(ui.column, "single", layout.panels == .single);
     gtk.setClass(ui.column, "search-bottom", layout.search == .bottom);
     gtk.setClass(ui.column, "with-footer", layout.footer);
     // The spacer first, then the search bar and the results in the chosen
     // order, the footer last.
-    c.gtk_box_reorder_child_after(column_box, gtk.widget(ui.spacer), null);
+    column_box.reorderChildAfter(gtk.widget(ui.spacer), null);
     const first, const second = if (layout.search == .bottom)
         .{ ui.results, ui.search_bar.box }
     else
         .{ ui.search_bar.box, ui.results };
-    c.gtk_box_reorder_child_after(column_box, gtk.widget(first), gtk.widget(ui.spacer));
-    c.gtk_box_reorder_child_after(column_box, gtk.widget(second), gtk.widget(first));
-    c.gtk_box_reorder_child_after(column_box, gtk.widget(ui.footer.box), gtk.widget(second));
+    column_box.reorderChildAfter(gtk.widget(first), gtk.widget(ui.spacer));
+    column_box.reorderChildAfter(gtk.widget(second), gtk.widget(first));
+    column_box.reorderChildAfter(gtk.widget(ui.footer.box), gtk.widget(second));
     gtk.setVisible(ui.spacer, layout.search == .bottom);
     gtk.setVisible(ui.footer.box, layout.footer);
-    c.gtk_widget_set_visible(ui.search_bar.key_chip, @intFromBool(
+    ui.search_bar.key_chip.setVisible(
         layout.show.key_hints and layout.searchbar.has(.keys),
-    ));
+    );
     // With a footer, or the search bar at the bottom, the action panel opens
     // down there, above them.
-    c.gtk_widget_set_valign(
-        gtk.widget(ui.panel.box),
-        if (layout.footer or layout.search == .bottom) c.GTK_ALIGN_END else c.GTK_ALIGN_START,
+    gtk.setValign(
+        ui.panel.box,
+        if (layout.footer or layout.search == .bottom) .end else .start,
     );
     gtk.setClass(ui.panel.box, "from-footer", layout.footer);
     gtk.setClass(ui.panel.box, "from-bottom", layout.search == .bottom);
 
-    const island: *c.GtkBox = ui.results;
-    c.gtk_orientable_set_orientation(
-        ui.results,
-        if (layout.detail == .bottom) c.GTK_ORIENTATION_VERTICAL else c.GTK_ORIENTATION_HORIZONTAL,
-    );
+    const island: *gtk.Box = ui.results;
+    island.setOrientation(if (layout.detail == .bottom) .vertical else .horizontal);
     // Null puts the detail pane first: on the left of the list.
-    const detail_after: ?*c.GtkWidget = switch (layout.detail) {
+    const detail_after: ?*gtk.Widget = switch (layout.detail) {
         .left => null,
         else => gtk.widget(ui.scroller),
     };
-    c.gtk_box_reorder_child_after(island, gtk.widget(ui.detail.box), detail_after);
+    island.reorderChildAfter(gtk.widget(ui.detail.box), detail_after);
     gtk.setClass(ui.results, "detail-left", layout.detail == .left);
     gtk.setClass(ui.results, "detail-bottom", layout.detail == .bottom);
     ui.updateViewChrome();
@@ -428,13 +418,10 @@ pub fn applyLayout(ui: *Ui) void {
     // window's size does not.
     sizeList(ui, gtk.isVisible(ui.detail.box));
     if (gtk.isVisible(ui.window)) placeOnFocusedMonitor(ui);
-    var width_current_px: c_int = 0;
-    var height_current_px: c_int = 0;
-    c.gtk_widget_get_size_request(gtk.widget(ui.column), &width_current_px, &height_current_px);
-    if (width_current_px == width_px and height_current_px == height_px) return;
+    const current_size = gtk.widget(ui.column).sizeRequest();
+    if (current_size.width == width_px and current_size.height == height_px) return;
     gtk.setSizeRequest(ui.column, width_px, height_px);
-    c.gtk_window_set_default_size(
-        ui.window,
+    ui.window.setDefaultSize(
         width_px + 2 * style_css.shell_margin_px,
         height_px + 2 * style_css.shell_margin_px,
     );
@@ -442,7 +429,7 @@ pub fn applyLayout(ui: *Ui) void {
         gtk.setVisible(ui.window, false);
         gtk.setVisible(ui.window, true);
         placeOnFocusedMonitor(ui);
-        _ = c.gtk_widget_grab_focus(gtk.widget(ui.search_bar.entry));
+        _ = gtk.widget(ui.search_bar.entry).grabFocus();
     }
 }
 
@@ -451,11 +438,10 @@ pub fn applyLayout(ui: *Ui) void {
 /// and ~half the height.
 fn sizeList(ui: *Ui, has_detail: bool) void {
     const detail_below = ui.layout.detail == .bottom;
-    c.gtk_widget_set_size_request(gtk.widget(ui.scroller), listWidth(ui, has_detail) orelse -1, -1);
+    gtk.setSizeRequest(ui.scroller, listWidth(ui, has_detail) orelse -1, -1);
     gtk.setHexpand(ui.scroller, !has_detail or detail_below);
     const list_height_max = listHeightMax(ui);
-    c.gtk_scrolled_window_set_max_content_height(
-        ui.scroller,
+    ui.scroller.setMaxContentHeight(
         if (has_detail and detail_below) @divTrunc(list_height_max, 2) else list_height_max,
     );
 }
@@ -480,12 +466,12 @@ pub fn layoutFor(ui: *Ui, view: View) void {
     ui.grid_mode = if (open_command) |shown| shown.grid else false;
     if (ui.grid_mode) {
         ui.grid_columns = ext_view.command(ui).?.columns;
-        c.gtk_flow_box_set_min_children_per_line(ui.grid, @intCast(ui.grid_columns));
-        c.gtk_flow_box_set_max_children_per_line(ui.grid, @intCast(ui.grid_columns));
+        ui.grid.setMinChildrenPerLine(@intCast(ui.grid_columns));
+        ui.grid.setMaxChildrenPerLine(@intCast(ui.grid_columns));
     }
     const back_shows = backVisible(ui.layout, view);
     gtk.setVisible(ui.search_bar.back, back_shows);
-    c.gtk_widget_set_visible(ui.search_bar.icon, @intFromBool(searchIconVisible(ui.layout, view)));
+    ui.search_bar.icon.setVisible(searchIconVisible(ui.layout, view));
     gtk.setVisible(ui.detail.box, has_detail);
     // A preview needs room: the results take the full height then.
     gtk.setVexpand(ui.results, has_detail);
@@ -497,45 +483,41 @@ pub fn layoutFor(ui: *Ui, view: View) void {
 /// GDK monitor), at the configured vertical position and offset.
 pub fn placeOnFocusedMonitor(ui: *Ui) void {
     if (Ui.testMode()) return;
-    const display = c.gdk_display_get_default() orelse return;
+    const display = gtk.gdk.Display.default() orelse return;
     const monitor = chooseMonitor(ui, display) orelse return;
-    defer c.g_object_unref(monitor);
-    c.gtk_layer_set_monitor(ui.window, monitor);
-    var geometry: c.GdkRectangle = undefined;
-    c.gdk_monitor_get_geometry(monitor, &geometry);
+    defer monitor.unref();
+    gtk.layer_shell.setMonitor(ui.window, monitor);
+    const geometry = monitor.geometry();
     applyPosition(ui, geometry.height);
 }
 
 /// Returns a referenced `GdkMonitor`: Hyprland's focused monitor when present,
 /// otherwise the window surface's monitor or the first monitor in `display`.
-fn chooseMonitor(ui: *Ui, display: *c.GdkDisplay) ?*c.GdkMonitor {
+fn chooseMonitor(ui: *Ui, display: *gtk.gdk.Display) ?*gtk.gdk.Monitor {
     var arena: std.heap.ArenaAllocator = .init(ui.gpa);
     defer arena.deinit();
-    const monitors = c.gdk_display_get_monitors(display);
+    const monitors = display.monitors();
     if (hypr.focusedMonitorName(arena.allocator())) |name| {
-        const monitor_count = c.g_list_model_get_n_items(monitors);
-        var i: c_uint = 0;
+        const monitor_count = monitors.len();
+        var i: u32 = 0;
         while (i < monitor_count) : (i += 1) {
-            const monitor_object = c.g_list_model_get_item(monitors, i) orelse continue;
-            const monitor: *c.GdkMonitor = @ptrCast(monitor_object);
-            const connector = c.gdk_monitor_get_connector(monitor);
-            if (connector != null and std.mem.eql(u8, std.mem.span(connector.?), name)) {
-                return monitor;
+            const monitor = monitors.itemAs(gtk.gdk.Monitor, i) orelse continue;
+            if (monitor.connector()) |connector| {
+                if (std.mem.eql(u8, connector, name)) return monitor;
             }
-            c.g_object_unref(monitor_object);
+            monitor.unref();
         }
     }
-    if (c.gtk_native_get_surface(@ptrCast(ui.window))) |surface| {
-        if (c.gdk_display_get_monitor_at_surface(display, surface)) |monitor| {
-            return @ptrCast(c.g_object_ref(monitor));
+    if (ui.window.surface()) |surface| {
+        if (display.monitorAtSurface(surface)) |monitor| {
+            return monitor.ref();
         }
     }
-    const first = c.g_list_model_get_item(monitors, 0) orelse return null;
-    return @ptrCast(first);
+    return monitors.itemAs(gtk.gdk.Monitor, 0);
 }
 
 fn applyPosition(ui: *Ui, monitor_height_px: c_int) void {
-    const window: *c.GtkWindow = ui.window;
+    const window: *gtk.Window = ui.window;
     const chosen: layout_mod.Position = switch (ui.settings.position) {
         .upper_third => .upper_third,
         .center => .center,
@@ -545,8 +527,8 @@ fn applyPosition(ui: *Ui, monitor_height_px: c_int) void {
     // The pieces sit `style_css.shell_margin_px` inside the surface, room
     // for their shadows, so the margin is the pieces' place minus that.
     const at_bottom = position == .bottom;
-    c.gtk_layer_set_anchor(window, c.GTK_LAYER_SHELL_EDGE_TOP, @intFromBool(!at_bottom));
-    c.gtk_layer_set_anchor(window, c.GTK_LAYER_SHELL_EDGE_BOTTOM, @intFromBool(at_bottom));
+    gtk.layer_shell.setAnchor(window, .top, !at_bottom);
+    gtk.layer_shell.setAnchor(window, .bottom, at_bottom);
     const room_px = @max(monitor_height_px - panelHeight(ui), 0);
     const room_above_tenths: c_int = switch (position) {
         .center => position_center_tenths,
@@ -558,14 +540,14 @@ fn applyPosition(ui: *Ui, monitor_height_px: c_int) void {
         .top, .bottom => offset_px - style_css.shell_margin_px,
         .upper_third, .center => @max(room_above_px - style_css.shell_margin_px, 0) + offset_px,
     };
-    c.gtk_layer_set_margin(
+    gtk.layer_shell.setMargin(
         window,
-        if (at_bottom) c.GTK_LAYER_SHELL_EDGE_BOTTOM else c.GTK_LAYER_SHELL_EDGE_TOP,
+        if (at_bottom) .bottom else .top,
         margin_px,
     );
 }
 
-fn onChanged(_: *c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
+fn onChanged(_: *gtk.Editable, data: ?*anyopaque) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
     // A view's query being put back: it refreshes once, after (MYP-577).
     if (ui.ignore_changed) return;
@@ -573,7 +555,7 @@ fn onChanged(_: *c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
 }
 
 fn onBackClicked(
-    _: *c.GtkEventController,
+    _: *gtk.EventController,
     _: c_int,
     _: f64,
     _: f64,
@@ -584,16 +566,16 @@ fn onBackClicked(
     // left on the launcher (MYP-596).
     if (ui.view == .dmenu) return ui.hide();
     if (ui.view != .root) ui.goBack();
-    _ = c.gtk_widget_grab_focus(gtk.widget(ui.search_bar.entry));
+    _ = gtk.widget(ui.search_bar.entry).grabFocus();
 }
 
 fn onKey(
-    _: *c.GtkEventControllerKey,
+    _: *gtk.EventControllerKey,
     keyval: c_uint,
     keycode: c_uint,
-    state: c.GdkModifierType,
+    state: gtk.gdk.ModifierType,
     data: ?*anyopaque,
-) callconv(.c) c.gboolean {
+) callconv(.c) glib.gboolean {
     const ui: *Ui = @ptrCast(@alignCast(data));
     if (!keyboard.isModifierKey(keyval)) ui.key_ns = stats.now();
     const shortcut_keyval = keyboard.shortcutKeyval(keyval, keycode, state);
@@ -601,10 +583,10 @@ fn onKey(
 }
 
 fn onKeyReleased(
-    _: *c.GtkEventControllerKey,
+    _: *gtk.EventControllerKey,
     keyval: c_uint,
     keycode: c_uint,
-    state: c.GdkModifierType,
+    state: gtk.gdk.ModifierType,
     data: ?*anyopaque,
 ) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
