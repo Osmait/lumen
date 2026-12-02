@@ -99,13 +99,19 @@ pub fn closePid(pid: Pid) void {
 }
 
 pub fn spawnAsyncWithSetup(
-    argv: [*]const ?[*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
     flags: Flags,
-    child_setup: ?*const fn (?*anyopaque) callconv(.c) void,
-    user_data: ?*anyopaque,
+    comptime setup: fn (usize) void,
+    setup_arg: usize,
     comptime log_scope: @TypeOf(.enum_literal),
     label: []const u8,
 ) ?Pid {
+    const Trampoline = struct {
+        fn call(data: ?*anyopaque) callconv(.c) void {
+            setup(@intFromPtr(data));
+        }
+    };
+    const user_data: ?*anyopaque = if (setup_arg == 0) null else @ptrFromInt(setup_arg);
     var pid: Pid = 0;
     var err: ?*c.GError = null;
     const spawned = c.g_spawn_async(
@@ -113,7 +119,7 @@ pub fn spawnAsyncWithSetup(
         argv,
         null,
         flags.toRaw(),
-        child_setup,
+        &Trampoline.call,
         user_data,
         &pid,
         &err,
@@ -126,10 +132,16 @@ pub fn spawnAsyncWithSetup(
 }
 
 pub fn spawnSync(
-    argv: [*]const ?[*:0]const u8,
-    child_setup: ?*const fn (?*anyopaque) callconv(.c) void,
-    user_data: ?*anyopaque,
-) error{SpawnFailed}!c_int {
+    argv: [*:null]const ?[*:0]const u8,
+    comptime setup: fn (usize) void,
+    setup_arg: usize,
+) error{SpawnFailed}!i32 {
+    const Trampoline = struct {
+        fn call(data: ?*anyopaque) callconv(.c) void {
+            setup(@intFromPtr(data));
+        }
+    };
+    const user_data: ?*anyopaque = if (setup_arg == 0) null else @ptrFromInt(setup_arg);
     var wait_status: c_int = -1;
     var err: ?*c.GError = null;
     const spawned = c.g_spawn_sync(
@@ -137,7 +149,7 @@ pub fn spawnSync(
         argv,
         null,
         0,
-        child_setup,
+        &Trampoline.call,
         user_data,
         null,
         null,
@@ -148,7 +160,7 @@ pub fn spawnSync(
         if (err) |spawn_error| c.g_error_free(spawn_error);
         return error.SpawnFailed;
     }
-    return wait_status;
+    return @intCast(wait_status);
 }
 
 pub fn setParentDeathSignalTerm() void {

@@ -3,8 +3,9 @@
 //!   core   pure logic (fuzzy, calculator, frecency, layouts, script headers)
 //!   os     the Linux calls made directly: files, time, sockets, children
 //!          (std only, no libc: the client uses it too)
+//!   glibc  glibc allocator tuning, heap stats, trimming and realpath (libc only)
 //!   index  file index: scan, mmap store, cascaded search, inotify
-//!          -> core, os
+//!          -> core, os, glibc
 //!   c      hand-written GLib/GIO/GTK4/gtk4-layer-shell bindings (private to glib, gtk)
 //!   glib   idiomatic Zig wrappers over GLib/GIO/GDK-keys -> c
 //!   gtk    idiomatic Zig wrappers over GTK4/GDK/Pango/layer-shell -> c, glib
@@ -73,7 +74,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run unit tests");
-    const tested = [_]*std.Build.Module{ base.core, base.os, base.index, luart, glib, gtk, daemon, client };
+    const tested = [_]*std.Build.Module{ base.core, base.os, base.glibc, base.index, luart, glib, gtk, daemon, client };
     for (tested) |module| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
@@ -82,10 +83,11 @@ pub fn build(b: *std.Build) void {
 const BaseModules = struct {
     core: *std.Build.Module,
     os: *std.Build.Module,
+    glibc: *std.Build.Module,
     index: *std.Build.Module,
 };
 
-/// core, os and index, compiled in `optimize` (the program's, or always
+/// core, os, glibc and index, compiled in `optimize` (the program's, or always
 /// optimized for the performance checks).
 fn baseModules(
     b: *std.Build,
@@ -102,6 +104,12 @@ fn baseModules(
         .target = target,
         .optimize = optimize,
     });
+    const glibc = b.createModule(.{
+        .root_source_file = b.path("src/glibc.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const index = b.createModule(.{
         .root_source_file = b.path("src/index/root.zig"),
         .target = target,
@@ -111,7 +119,8 @@ fn baseModules(
     // Accent and case folding (core.fold) is shared by every search.
     index.addImport("core", core);
     index.addImport("os", os);
-    return .{ .core = core, .os = os, .index = index };
+    index.addImport("glibc", glibc);
+    return .{ .core = core, .os = os, .glibc = glibc, .index = index };
 }
 
 /// Lua for extensions (src/luart), over `lua` (`cLibraries`).
@@ -325,6 +334,7 @@ fn daemonModule(b: *std.Build, options: struct {
     });
     daemon.addImport("core", options.base.core);
     daemon.addImport("os", options.base.os);
+    daemon.addImport("glibc", options.base.glibc);
     daemon.addImport("index", options.base.index);
     daemon.addImport("glib", options.glib);
     daemon.addImport("gtk", options.gtk);

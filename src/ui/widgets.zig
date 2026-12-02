@@ -675,9 +675,6 @@ fn badgeIcon(badge: @FieldType(item_mod.Icon, "badge")) *gtk.Widget {
 
 // -------------------------------------------------------------- helpers
 
-pub const connect = gtk.connect;
-pub const connectId = gtk.connectId;
-
 pub const hbox = gtk.hbox;
 pub const vbox = gtk.vbox;
 

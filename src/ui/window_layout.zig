@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const glib = @import("glib");
 const gtk = @import("gtk");
 const hypr = @import("../sys/hypr.zig");
 const layout_mod = @import("../layout.zig");
@@ -181,15 +180,15 @@ pub fn build(ui: *Ui) void {
     ui.panel.build(ui, overlay);
     const keys = gtk.EventController.newKey();
     keys.setPropagationPhase(.capture);
-    widgets.connect(keys, "key-pressed", &onKey, ui);
-    widgets.connect(keys, "key-released", &onKeyReleased, ui);
+    gtk.signal.onKeyPressed(keys, Ui, ui, onKey);
+    gtk.signal.onKeyReleased(keys, Ui, ui, onKeyReleased);
     gtk.widget(ui.window).addController(keys);
 
     // A click on the clear part of the surface hides the window, like one on
     // the backdrop. Capture phase: it sees every press, and claims none.
     const click = gtk.EventController.newClick();
     click.setPropagationPhase(.capture);
-    widgets.connect(click, "pressed", &backdrop.onWindowPressed, ui);
+    gtk.signal.onPressed(click, Ui, ui, backdrop.onWindowPressed);
     gtk.widget(ui.window).addController(click);
 }
 
@@ -231,7 +230,7 @@ fn buildSearchBar(ui: *Ui, column: *gtk.Box) void {
     // An image has no click of its own: a gesture makes it the back button.
     ui.search_bar.back.setCursorFromName("pointer");
     const back_click = gtk.EventController.newClick();
-    widgets.connect(back_click, "released", &onBackClicked, ui);
+    gtk.signal.onReleased(back_click, Ui, ui, onBackClicked);
     ui.search_bar.back.addController(back_click);
     gtk.append(search, ui.search_bar.back);
     ui.search_bar.icon = gtk.widget(gtk.imageFromIconName("system-search-symbolic"));
@@ -252,7 +251,7 @@ fn buildSearchBar(ui: *Ui, column: *gtk.Box) void {
     gtk.setHexpand(ui.search_bar.entry, true);
     gtk.setValign(ui.search_bar.entry, .center);
     gtk.append(search, ui.search_bar.entry);
-    widgets.connect(ui.search_bar.entry, "changed", &onChanged, ui);
+    _ = gtk.signal.onChanged(ui.search_bar.entry, Ui, ui, onChanged);
     const key_chip = widgets.label(actions_keys_text, widgets.css_class.keys);
     ui.search_bar.key_chip = gtk.widget(key_chip);
     gtk.setValign(key_chip, .center);
@@ -280,7 +279,7 @@ fn buildResults(ui: *Ui, column: *gtk.Box) void {
     gtk.addClass(ui.list, "results");
     ui.list.setSelectionMode(.single);
     gtk.setFocusable(ui.list, false);
-    widgets.connect(ui.list, "row-activated", &row_list.onRowActivated, ui);
+    gtk.signal.onRowActivated(ui.list, Ui, ui, row_list.onRowActivated);
     ui.grid = gtk.flowBox();
     gtk.addClass(ui.grid, "grid");
     ui.grid.setSelectionMode(.single);
@@ -291,7 +290,7 @@ fn buildResults(ui: *Ui, column: *gtk.Box) void {
     gtk.setFocusable(ui.grid, false);
     gtk.setValign(ui.grid, .start);
     gtk.setVisible(ui.grid, false);
-    widgets.connect(ui.grid, "child-activated", &row_list.onGridActivated, ui);
+    gtk.signal.onChildActivated(ui.grid, Ui, ui, row_list.onGridActivated);
     // The list and the grid share the scroller; showEmptyOrResults shows one
     // of them at a time.
     const lists = widgets.vbox(0);
@@ -547,8 +546,7 @@ fn applyPosition(ui: *Ui, monitor_height_px: c_int) void {
     );
 }
 
-fn onChanged(_: *gtk.Editable, data: ?*anyopaque) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+fn onChanged(ui: *Ui) void {
     // A view's query being put back: it refreshes once, after (MYP-577).
     if (ui.ignore_changed) return;
     ui.refresh();
@@ -556,12 +554,10 @@ fn onChanged(_: *gtk.Editable, data: ?*anyopaque) callconv(.c) void {
 
 fn onBackClicked(
     _: *gtk.EventController,
-    _: c_int,
     _: f64,
     _: f64,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+    ui: *Ui,
+) void {
     // In dmenu, as Esc: the script gets nothing and the window hides, not
     // left on the launcher (MYP-596).
     if (ui.view == .dmenu) return ui.hide();
@@ -570,26 +566,22 @@ fn onBackClicked(
 }
 
 fn onKey(
-    _: *gtk.EventControllerKey,
     keyval: c_uint,
     keycode: c_uint,
     state: gtk.gdk.ModifierType,
-    data: ?*anyopaque,
-) callconv(.c) glib.gboolean {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+    ui: *Ui,
+) bool {
     if (!keyboard.isModifierKey(keyval)) ui.key_ns = stats.now();
     const shortcut_keyval = keyboard.shortcutKeyval(keyval, keycode, state);
     return keyboard.handleKeyEvent(ui, shortcut_keyval, state, true);
 }
 
 fn onKeyReleased(
-    _: *gtk.EventControllerKey,
     keyval: c_uint,
     keycode: c_uint,
     state: gtk.gdk.ModifierType,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+    ui: *Ui,
+) void {
     // As the press was read (`shortcutKeyval`), Ctrl let go first or not:
     // a confirmation armed by Ctrl+Shift+X waits for this key's release.
     keyboard.handleKeyReleased(ui, keyboard.latinKeyval(keyval, keycode, state));

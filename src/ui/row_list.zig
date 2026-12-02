@@ -551,12 +551,7 @@ fn onScrollTick(ui: *Ui) bool {
     return false;
 }
 
-pub fn onRowActivated(
-    _: *gtk.ListBox,
-    row: *gtk.ListBoxRow,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+pub fn onRowActivated(row: *gtk.ListBoxRow, ui: *Ui) void {
     if (ui.suppress_next_activate) {
         ui.suppress_next_activate = false;
         return;
@@ -574,12 +569,7 @@ pub fn onRowActivated(
     ui.refocusSearch();
 }
 
-pub fn onGridActivated(
-    _: *gtk.FlowBox,
-    child: *gtk.FlowBoxChild,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+pub fn onGridActivated(child: *gtk.FlowBoxChild, ui: *Ui) void {
     if (ui.suppress_next_activate) {
         ui.suppress_next_activate = false;
         return;

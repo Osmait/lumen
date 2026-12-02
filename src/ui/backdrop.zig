@@ -22,7 +22,7 @@ pub fn makeBackdrop(ui: *Ui) *gtk.Window {
     // Over the bars too: a click on them closes Lumen as well.
     gtk.layer_shell.setExclusiveZone(window, -1);
     const click = gtk.EventController.newClick();
-    gtk.connect(click, "pressed", &onBackdropPressed, ui);
+    gtk.signal.onPressed(click, Ui, ui, onBackdropPressed);
     gtk.widget(window).addController(click);
     return window;
 }
@@ -81,12 +81,10 @@ pub fn isOn(ui: *Ui, piece: anytype, x: f64, y: f64) bool {
 
 pub fn onWindowPressed(
     gesture: *gtk.EventController,
-    _: c_int,
     x: f64,
     y: f64,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const self: *Ui = @ptrCast(@alignCast(data));
+    self: *Ui,
+) void {
     // A press that closed the panel and was claimed never reached the list,
     // so the flag it set may still be up: this press is a new click, and a
     // row it lands on activates (MYP-445).
@@ -109,11 +107,9 @@ pub fn onWindowPressed(
 
 pub fn onBackdropPressed(
     _: *gtk.EventController,
-    _: c_int,
     _: f64,
     _: f64,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const self: *Ui = @ptrCast(@alignCast(data));
+    self: *Ui,
+) void {
     self.hide();
 }

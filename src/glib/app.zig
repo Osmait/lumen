@@ -39,8 +39,10 @@ pub const Application = opaque {
         return c.g_application_get_is_remote(@ptrCast(self)) != 0;
     }
 
-    pub fn run(self: *Application, argc: c_int, argv: ?[*]?[*:0]u8) c_int {
-        return c.g_application_run(@ptrCast(self), argc, argv);
+    pub fn run(self: *Application, argv: []const ?[*:0]const u8) u8 {
+        const argc = std.math.cast(c_int, argv.len) orelse return 1;
+        const status = c.g_application_run(@ptrCast(self), argc, @ptrCast(@constCast(argv.ptr)));
+        return std.math.cast(u8, status) orelse 1;
     }
 
     pub fn unref(self: *Application) void {

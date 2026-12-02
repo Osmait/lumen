@@ -32,7 +32,7 @@ pub fn build(panel: *ActionPanel, ui: *Ui, overlay: *gtk.Overlay) void {
     gtk.append(panel.box, widgets.label("Actions", "actions-title"));
     panel.list = gtk.listBox();
     gtk.setFocusable(panel.list, false);
-    widgets.connect(panel.list, "row-activated", &onRowActivated, ui);
+    gtk.signal.onRowActivated(panel.list, Ui, ui, onRowActivated);
     gtk.append(panel.box, panel.list);
     gtk.setVisible(panel.box, false);
     overlay.addOverlay(gtk.widget(panel.box));
@@ -106,8 +106,7 @@ pub fn select(panel: *ActionPanel, entry_index: usize) void {
     panel.list.selectRow(row);
 }
 
-fn onRowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+fn onRowActivated(row: *gtk.ListBoxRow, ui: *Ui) void {
     const raw_index = row.index();
     if (raw_index < 0) return;
     const entry_index: usize = @intCast(raw_index);

@@ -17,14 +17,13 @@ pub const format = @import("format.zig");
 pub const recency = @import("recency.zig");
 pub const paths = @import("paths.zig");
 pub const ContentService = @import("ContentService.zig");
-
-extern fn malloc_trim(pad: usize) c_int;
+const glibc = @import("glibc");
 
 /// Hands freed heap back to the kernel. glibc keeps freed blocks for reuse;
 /// after a rebuild (hundreds of MB of temporary pairs) that is memory the
 /// daemon would otherwise sit on until it exits.
 pub fn trimHeap() void {
-    _ = malloc_trim(0);
+    glibc.trimHeap();
 }
 
 test {

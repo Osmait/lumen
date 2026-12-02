@@ -65,9 +65,8 @@ const Kind = core.file_kind.Kind;
 
 const Ui = @This();
 
-/// For main: GLib signal connection, the content worker's callback, and
-/// the end-to-end tests' `lumen --dump` and `lumen --key`.
-pub const connect = widgets.connect;
+/// For main: the content worker's callback and the end-to-end tests'
+/// `lumen --dump` and `lumen --key`.
 pub const onContentResult = file_results.onContentResult;
 pub const dump = @import("dump.zig").dump;
 pub const injectKey = keyboard.injectKey;
@@ -443,7 +442,7 @@ pub fn build(self: *Ui) void {
     self.apps.reload();
     const monitor = glib.AppInfoMonitor.get();
     self.app_monitor = monitor;
-    self.app_monitor_handler = widgets.connectId(monitor, "changed", &onAppsChanged, self);
+    self.app_monitor_handler = gtk.signal.onChanged(monitor, Ui, self, onAppsChanged);
 
     config.loadCss(self);
     self.config_dir = self.gpa.printSentinel(
@@ -561,7 +560,7 @@ pub fn showWith(self: *Ui, view: View, text: ?[*:0]const u8) void {
     // window is realized, so it is hooked on the first show).
     if (!self.frame_clock_hooked) {
         if (gtk.widget(self.window).frameClock()) |clock| {
-            widgets.connect(clock, "after-paint", &onAfterPaint, null);
+            gtk.signal.onAfterPaint(clock, onAfterPaint);
             self.frame_clock_hooked = true;
         }
     }
@@ -573,7 +572,7 @@ pub fn showWith(self: *Ui, view: View, text: ?[*:0]const u8) void {
     }
 }
 
-fn onAfterPaint(_: *anyopaque, _: ?*anyopaque) callconv(.c) void {
+fn onAfterPaint() void {
     stats.onPainted();
 }
 
@@ -1064,8 +1063,7 @@ pub fn removeSources(self: *Ui) void {
 
 /// An install or update changes many .desktop files: one reload (~5 ms of
 /// parsing) for the burst. Hidden, the next show builds its view anew.
-fn onAppsChanged(_: *glib.AppInfoMonitor, data: ?*anyopaque) callconv(.c) void {
-    const self: *Ui = @ptrCast(@alignCast(data));
+fn onAppsChanged(self: *Ui) void {
     if (!self.apps_reload_timer.active()) {
         self.apps_reload_timer = glib.loop.addTimeout(apps_reload_delay_ms, Ui, self, reloadApps);
     }

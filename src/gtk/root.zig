@@ -6,9 +6,6 @@ pub const layer_shell = @import("layer_shell.zig");
 pub const widgets = @import("widgets.zig");
 pub const signal = @import("signal.zig");
 
-pub const connect = signal.connect;
-pub const connectId = signal.connectId;
-
 pub const style_provider_priority_user = widgets.style_provider_priority_user;
 
 pub const Align = widgets.Align;
