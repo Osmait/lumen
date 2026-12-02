@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const index = @import("index");
 const os = @import("os");
 const version = @import("build_options").version;

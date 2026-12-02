@@ -22,7 +22,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
-const c = @import("c");
+const glib = @import("glib");
 const os = @import("os");
 const proc = @import("proc.zig");
 const ipc = @import("../ipc.zig");
@@ -99,8 +99,7 @@ fn makeValidUtf8(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}
 }
 
 fn hasHyprlandEnv() bool {
-    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return false;
-    return signature_z[0] != 0;
+    return glib.env.getNonEmpty("HYPRLAND_INSTANCE_SIGNATURE") != null;
 }
 
 fn query(arena: std.mem.Allocator, comptime T: type, what: [:0]const u8) ?T {
@@ -220,11 +219,8 @@ const TalkResult = union(enum) { reply: []const u8, unavailable, refused };
 /// Connects to one of Hyprland's sockets; `.unavailable` without Hyprland,
 /// `.refused` if peer UID differs.
 fn connect(socket: Socket, options: os.unix.ConnectOptions) ConnectResult {
-    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return .unavailable;
-    const runtime_dir_z = c.g_getenv(ipc.env.runtime_dir) orelse return .unavailable;
-    const instance_signature = std.mem.span(signature_z);
-    if (instance_signature.len == 0) return .unavailable;
-    const runtime_dir = std.mem.span(runtime_dir_z);
+    const instance_signature = glib.env.getNonEmpty("HYPRLAND_INSTANCE_SIGNATURE") orelse return .unavailable;
+    const runtime_dir = glib.env.get(ipc.env.runtime_dir) orelse return .unavailable;
     var path_buffer: [@sizeOf(@FieldType(linux.sockaddr.un, "path"))]u8 = undefined;
     const path = std.mem.print(
         &path_buffer,
@@ -299,16 +295,14 @@ fn isAllOk(reply: []const u8) bool {
 
 const DispatchReply = struct {
     fd: linux.fd_t,
-    watch_source: c_uint = 0,
-    timer_source: c_uint = 0,
+    watch_source: glib.loop.Source = .{},
+    timer_source: glib.loop.Source = .{},
     buf: [256]u8 = undefined,
     len: usize = 0,
 
     fn finish(reply: *DispatchReply) void {
-        if (reply.watch_source != 0) _ = c.g_source_remove(reply.watch_source);
-        if (reply.timer_source != 0) _ = c.g_source_remove(reply.timer_source);
-        reply.watch_source = 0;
-        reply.timer_source = 0;
+        reply.watch_source.cancel();
+        reply.timer_source.cancel();
         if (reply.fd >= 0) _ = linux.close(reply.fd);
         reply.fd = -1;
         const text = reply.buf[0..reply.len];
@@ -334,31 +328,29 @@ fn setNonblocking(fd: linux.fd_t) bool {
     return os.unix.failed(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) == null;
 }
 
-fn onDispatchReply(fd: c_int, condition: c_uint, data: ?*anyopaque) callconv(.c) c.gboolean {
-    const reply: *DispatchReply = @ptrCast(@alignCast(data.?));
+fn onDispatchReply(fd: i32, condition: glib.loop.IoMask, reply: *DispatchReply) glib.loop.Control {
     while (reply.len < reply.buf.len) {
         const res = linux.read(fd, reply.buf[reply.len..].ptr, reply.buf.len - reply.len);
         if (os.unix.failed(res)) |errno| switch (errno) {
             .INTR => continue,
             .AGAIN => {
-                if (condition & (c.G_IO_HUP | c.G_IO_ERR) != 0) break;
-                return 1;
+                if (condition.hup or condition.err) break;
+                return .keep;
             },
             else => break,
         };
         if (res == 0) break;
         reply.len += res;
     }
-    reply.watch_source = 0;
+    reply.watch_source.clear();
     reply.finish();
-    return 0;
+    return .stop;
 }
 
-fn onDispatchReplyTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const reply: *DispatchReply = @ptrCast(@alignCast(data.?));
-    reply.timer_source = 0;
+fn onDispatchReplyTimeout(reply: *DispatchReply) glib.loop.Control {
+    reply.timer_source.clear();
     reply.finish();
-    return 0;
+    return .stop;
 }
 
 fn readReplySync(fd: linux.fd_t) void {
@@ -394,16 +386,18 @@ fn finishDispatchFd(fd: linux.fd_t, mode: ReplyMode) void {
         readReplySync(fd);
         return;
     };
-    reply.watch_source = c.g_unix_fd_add(
+    reply.watch_source = glib.loop.addUnixFd(
         fd,
-        c.G_IO_IN | c.G_IO_HUP | c.G_IO_ERR,
-        &onDispatchReply,
+        .{ .in = true, .hup = true, .err = true },
+        DispatchReply,
         reply,
+        onDispatchReply,
     );
-    reply.timer_source = c.g_timeout_add(
+    reply.timer_source = glib.loop.addTimeout(
         dispatch_reply_timeout_ms,
-        &onDispatchReplyTimeout,
+        DispatchReply,
         reply,
+        onDispatchReplyTimeout,
     );
 }
 
@@ -634,9 +628,7 @@ var syntax_cache: SyntaxCache = .{};
 /// `lua_probe` (~0.05 ms over its socket). Hyprlang, not remembered, when
 /// Hyprland cannot be reached: the next dispatch asks again.
 fn currentSyntax(gpa: std.mem.Allocator) Syntax {
-    const signature_z = c.g_getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return .hyprlang;
-    const signature = std.mem.span(signature_z);
-    if (signature.len == 0) return .hyprlang;
+    const signature = glib.env.getNonEmpty("HYPRLAND_INSTANCE_SIGNATURE") orelse return .hyprlang;
     if (syntax_cache.get(signature)) |syntax| return syntax;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -694,8 +686,8 @@ fn batchWith(
             dispatch_queue.cancelIdle();
             flush_queued();
             if (dispatch_queue.append(commands)) {
-                if (dispatch_queue.idle_source == 0) {
-                    dispatch_queue.idle_source = c.g_idle_add(&batchIdleCallback, null);
+                if (!dispatch_queue.idle_source.active()) {
+                    dispatch_queue.idle_source = glib.loop.addIdleVoid(batchIdleCallback);
                 }
                 return;
             }
@@ -706,15 +698,15 @@ fn batchWith(
     }
     // Send on the next idle, in case the action does not hide the window;
     // sendAfterHide replaces this when it does.
-    if (dispatch_queue.idle_source == 0) {
-        dispatch_queue.idle_source = c.g_idle_add(&batchIdleCallback, null);
+    if (!dispatch_queue.idle_source.active()) {
+        dispatch_queue.idle_source = glib.loop.addIdleVoid(batchIdleCallback);
     }
 }
 
-fn batchIdleCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
-    dispatch_queue.idle_source = 0;
+fn batchIdleCallback() glib.loop.Control {
+    dispatch_queue.idle_source.clear();
     sendQueued();
-    return 0;
+    return .stop;
 }
 
 /// Dispatches queued for the window to hide (`DispatchQueue`). A layout is
@@ -743,7 +735,7 @@ const DispatchQueue = struct {
     buffer: [dispatch_queue_bytes_max]u8 = undefined,
     len: usize = 0,
     /// The idle source that sends the queue if the window does not hide.
-    idle_source: c_uint = 0,
+    idle_source: glib.loop.Source = .{},
 
     /// Appends `commands`; false when they do not fit, and then nothing of
     /// them was queued. None leaves the queue as it was, even empty.
@@ -765,8 +757,7 @@ const DispatchQueue = struct {
     }
 
     fn cancelIdle(queue: *DispatchQueue) void {
-        if (queue.idle_source != 0) _ = c.g_source_remove(queue.idle_source);
-        queue.idle_source = 0;
+        queue.idle_source.cancel();
     }
 };
 
@@ -860,23 +851,21 @@ const FocusWaiter = struct {
     callbacks: [4]FocusCallback = undefined,
     callbacks_count: usize = 0,
     events_fd: linux.fd_t = -1,
-    /// The event socket's watch and the fallback timer; 0 when not set.
-    watch_source: c_uint = 0,
-    timer_source: c_uint = 0,
+    /// The event socket's watch and the fallback timer; inactive when not set.
+    watch_source: glib.loop.Source = .{},
+    timer_source: glib.loop.Source = .{},
     /// Events read so far; a line may arrive in pieces.
     events_buffer: [events_buffer_bytes]u8 = undefined,
     events_len: usize = 0,
 
     fn waiting(waiter: *const FocusWaiter) bool {
-        return waiter.timer_source != 0;
+        return waiter.timer_source.active();
     }
 
     fn stop(waiter: *FocusWaiter) void {
-        if (waiter.watch_source != 0) _ = c.g_source_remove(waiter.watch_source);
-        if (waiter.timer_source != 0) _ = c.g_source_remove(waiter.timer_source);
+        waiter.watch_source.cancel();
+        waiter.timer_source.cancel();
         if (waiter.events_fd >= 0) _ = linux.close(waiter.events_fd);
-        waiter.watch_source = 0;
-        waiter.timer_source = 0;
         waiter.events_fd = -1;
         waiter.callbacks_count = 0;
         waiter.events_len = 0;
@@ -911,12 +900,11 @@ pub fn afterFocusChange(
     for (waiter.callbacks[0..waiter.callbacks_count]) |*entry| {
         if (entry.callback == callback) {
             entry.context = context;
-            if (waiter.timer_source != 0) {
-                _ = c.g_source_remove(waiter.timer_source);
-                waiter.timer_source = c.g_timeout_add(
+            if (waiter.timer_source.active()) {
+                waiter.timer_source.cancel();
+                waiter.timer_source = glib.loop.addTimeoutVoid(
                     fallback_ms,
-                    &afterFocusChangeTimeoutCallback,
-                    null,
+                    afterFocusChangeTimeoutCallback,
                 );
             }
             return;
@@ -936,25 +924,29 @@ pub fn afterFocusChange(
     switch (connect(.events, .{ .nonblock = true })) {
         .fd => |fd| {
             waiter.events_fd = fd;
-            waiter.watch_source = c.g_unix_fd_add(fd, c.G_IO_IN, &afterFocusChangeEventsCallback, null);
+            waiter.watch_source = glib.loop.addUnixFdVoid(
+                fd,
+                .{ .in = true },
+                afterFocusChangeEventsCallback,
+            );
         },
         .unavailable, .refused => {},
     }
-    waiter.timer_source = c.g_timeout_add(fallback_ms, &afterFocusChangeTimeoutCallback, null);
+    waiter.timer_source = glib.loop.addTimeoutVoid(fallback_ms, afterFocusChangeTimeoutCallback);
 }
 
-fn afterFocusChangeTimeoutCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn afterFocusChangeTimeoutCallback() glib.loop.Control {
     // The source ends with this call: fire must not remove it again.
-    focus_waiter.timer_source = 0;
+    focus_waiter.timer_source.clear();
     focus_waiter.fire();
-    return 0;
+    return .stop;
 }
 
 /// Reads at most this many times per turn of the main loop: a burst of
 /// events is read over several turns, never holding the window.
 const events_reads_max = 64;
 
-fn afterFocusChangeEventsCallback(fd: c_int, _: c_uint, _: ?*anyopaque) callconv(.c) c.gboolean {
+fn afterFocusChangeEventsCallback(fd: i32, _: glib.loop.IoMask) glib.loop.Control {
     const waiter = &focus_waiter;
     var closed = false;
     for (0..events_reads_max) |_| {
@@ -972,9 +964,9 @@ fn afterFocusChangeEventsCallback(fd: c_int, _: c_uint, _: ?*anyopaque) callconv
                 waiter.events_len += bytes_read;
                 if (focusEvent(waiter.events_buffer[0..waiter.events_len])) {
                     // The source ends with this call: fire must not remove it again.
-                    waiter.watch_source = 0;
+                    waiter.watch_source.clear();
                     waiter.fire();
-                    return 0;
+                    return .stop;
                 }
             },
             .AGAIN => break,
@@ -988,14 +980,14 @@ fn afterFocusChangeEventsCallback(fd: c_int, _: c_uint, _: ?*anyopaque) callconv
     if (closed) {
         // Detach the dead socket so GLib does not busy-spin on EOF/HUP;
         // the fallback timer still fires on schedule.
-        waiter.watch_source = 0;
+        waiter.watch_source.clear();
         if (waiter.events_fd >= 0) {
             _ = linux.close(waiter.events_fd);
             waiter.events_fd = -1;
         }
-        return 0;
+        return .stop;
     }
-    return 1;
+    return .keep;
 }
 
 /// Compacts a full event buffer after `focusEvent` found no match, keeping any
@@ -1063,13 +1055,13 @@ test "a focus change among Hyprland's events" {
         )),
     );
     _ = linux.close(pair[1]);
-    focus_waiter = .{ .events_fd = pair[0], .watch_source = 1 };
+    focus_waiter = .{ .events_fd = pair[0], .watch_source = .{ .id = 1 } };
     defer focus_waiter.stop();
     try std.testing.expectEqual(
-        @as(c.gboolean, 0),
-        afterFocusChangeEventsCallback(pair[0], 0, null),
+        glib.loop.Control.stop,
+        afterFocusChangeEventsCallback(pair[0], .{}),
     );
-    try std.testing.expectEqual(@as(c_uint, 0), focus_waiter.watch_source);
+    try std.testing.expect(!focus_waiter.watch_source.active());
     try std.testing.expectEqual(@as(linux.fd_t, -1), focus_waiter.events_fd);
 }
 
@@ -1428,12 +1420,12 @@ test "batch flushes queued commands before overflowing and afterFocusChange upda
     };
     afterFocusChange(&Seen.onFocus, 1, 5000);
     const first_timer = focus_waiter.timer_source;
-    try testing.expect(first_timer != 0);
+    try testing.expect(first_timer.active());
     afterFocusChange(&Seen.onFocus, 2, 5000);
     try testing.expectEqual(@as(usize, 1), focus_waiter.callbacks_count);
     try testing.expectEqual(@as(usize, 2), focus_waiter.callbacks[0].context);
-    try testing.expect(focus_waiter.timer_source != 0);
-    try testing.expect(focus_waiter.timer_source != first_timer);
+    try testing.expect(focus_waiter.timer_source.active());
+    try testing.expect(focus_waiter.timer_source.id != first_timer.id);
     focus_waiter.fire();
     try testing.expectEqual(@as(usize, 2), Seen.ctx);
 }
@@ -1462,7 +1454,7 @@ test "no commands leave the queue empty and schedule nothing (MYP-641)" {
 
     batchWith(testing.allocator, &.{}, &Stub.flush, &Stub.direct);
     try testing.expectEqual(@as(usize, 0), dispatch_queue.len);
-    try testing.expectEqual(@as(c_uint, 0), dispatch_queue.idle_source);
+    try testing.expect(!dispatch_queue.idle_source.active());
     try testing.expectEqual(@as(usize, 0), Stub.calls);
 
     // A queue that holds commands keeps them as they were.
@@ -1524,7 +1516,7 @@ test "dispatchOverFd keeps socket open until peer replies in sync and async mode
         if (mode == .async) {
             const deadline_ns = os.monotonicNs() + 2 * std.time.ns_per_s;
             while (active_replies.items.len > 0 and os.monotonicNs() < deadline_ns) {
-                _ = c.g_main_context_iteration(null, 1);
+                _ = glib.loop.iterate(true);
             }
             try testing.expectEqual(@as(usize, 0), active_replies.items.len);
         }

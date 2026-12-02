@@ -240,7 +240,7 @@ pub fn appendRow(
 /// The name of the app with desktop id `id`, else the id itself.
 pub fn appName(ui: *Ui, arena: std.mem.Allocator, id: []const u8) [:0]const u8 {
     for (ui.apps.items) |app| {
-        const app_id = std.mem.span(c.g_app_info_get_id(app.action.app) orelse continue);
+        const app_id = app.action.app.id() orelse continue;
         if (std.mem.eql(u8, app_id, id)) return app.title;
     }
     return arena.dupeSentinel(u8, id, 0) catch "";

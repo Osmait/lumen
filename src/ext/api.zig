@@ -1,8 +1,7 @@
 //! The `lumen` module extensions see (`local lumen = require("lumen")`).
 //! EXTENSIONS.md documents it; keep the two in step.
 //!
-//! `lua.c` is Lua's C API; `gtk` is GTK and GLib (what other files call
-//! `c`).
+//! `lua.c` is Lua's C API.
 
 const std = @import("std");
 const lua = @import("luart").lua;
@@ -16,7 +15,7 @@ const proc = @import("../sys/proc.zig");
 const themes = @import("../ui/themes.zig");
 const os = @import("os");
 const child = os.child;
-const gtk = @import("c");
+const glib = @import("glib");
 const Settings = @import("../settings.zig").Settings;
 const layout_mod = @import("../layout.zig");
 
@@ -624,8 +623,7 @@ fn keymap(L: *lua.State) lua.Error!c_int {
         "lumen.keymap: \"{s}\" is not a key (write it like \"ctrl+g\" or \"alt+shift+F5\")",
         .{keys},
     );
-    const modifiers_required = gtk.GDK_CONTROL_MASK | gtk.GDK_ALT_MASK | gtk.GDK_SUPER_MASK;
-    if (parsed.modifiers & modifiers_required == 0) {
+    if (!parsed.hasShortcutModifier()) {
         return lua.fail(
             L,
             "lumen.keymap: \"{s}\" needs ctrl, alt or super (plain keys type into the search)",
@@ -643,46 +641,8 @@ fn keymap(L: *lua.State) lua.Error!c_int {
     return 0;
 }
 
-pub const Keys = struct { keyval: c_uint, modifiers: gtk.GdkModifierType };
-
-const Modifier = struct { name: []const u8, mask: gtk.GdkModifierType };
-
-const modifiers = [_]Modifier{
-    .{ .name = "ctrl", .mask = gtk.GDK_CONTROL_MASK },
-    .{ .name = "control", .mask = gtk.GDK_CONTROL_MASK },
-    .{ .name = "alt", .mask = gtk.GDK_ALT_MASK },
-    .{ .name = "shift", .mask = gtk.GDK_SHIFT_MASK },
-    .{ .name = "super", .mask = gtk.GDK_SUPER_MASK },
-};
-
-/// "ctrl+shift+g", "alt+F5", "super+space": modifiers, then a key named as
-/// GDK names it (letters in either case). Null when it is not a key.
-pub fn parseKeys(text: []const u8) ?Keys {
-    var modifiers_mask: gtk.GdkModifierType = 0;
-    var parts = std.mem.splitScalar(u8, text, '+');
-    var key_name: []const u8 = "";
-    while (parts.next()) |part| {
-        if (parts.peek() == null) {
-            key_name = part;
-            break;
-        }
-        modifiers_mask |= modifierMask(part) orelse return null;
-    }
-    if (key_name.len == 0 or key_name.len > key_name_bytes_max) return null;
-    var name_terminated: [key_name_bytes_max + 1:0]u8 = @splat(0);
-    @memcpy(name_terminated[0..key_name.len], key_name);
-    if (key_name.len == 1) name_terminated[0] = std.ascii.toLower(key_name[0]);
-    const keyval = gtk.gdk_keyval_from_name(&name_terminated);
-    if (keyval == 0 or keyval == gtk.GDK_KEY_VoidSymbol) return null;
-    return .{ .keyval = gtk.gdk_keyval_to_lower(keyval), .modifiers = modifiers_mask };
-}
-
-fn modifierMask(name: []const u8) ?gtk.GdkModifierType {
-    for (modifiers) |modifier| {
-        if (std.ascii.eqlIgnoreCase(name, modifier.name)) return modifier.mask;
-    }
-    return null;
-}
+pub const Keys = glib.keys.Keys;
+pub const parseKeys = glib.keys.parse;
 
 /// `lumen.set { width = "wide", density = "compact", suggestions = false }`:
 /// settings init.lua fixes (Settings shows them as set here). Keys and
@@ -989,14 +949,14 @@ fn jsonEncode(L: *lua.State) lua.Error!c_int {
 
 test "keys parse like ctrl+g" {
     const ctrl_g = parseKeys("ctrl+g").?;
-    try std.testing.expectEqual(gtk.GDK_CONTROL_MASK, ctrl_g.modifiers);
+    try std.testing.expectEqual(glib.keys.ctrl_mask, ctrl_g.modifiers);
     try std.testing.expectEqual(@as(c_uint, 'g'), ctrl_g.keyval);
     try std.testing.expectEqual(parseKeys("Ctrl+Shift+G").?.keyval, ctrl_g.keyval);
     try std.testing.expectEqual(
-        gtk.GDK_CONTROL_MASK | gtk.GDK_SHIFT_MASK,
+        glib.keys.ctrl_mask | glib.keys.shift_mask,
         parseKeys("ctrl+shift+g").?.modifiers,
     );
-    try std.testing.expectEqual(gtk.GDK_KEY_Return, parseKeys("alt+Return").?.keyval);
+    try std.testing.expectEqual(glib.keys.return_key, parseKeys("alt+Return").?.keyval);
     try std.testing.expect(parseKeys("hyper+g") == null);
     try std.testing.expect(parseKeys("ctrl+nosuchkey") == null);
     try std.testing.expect(parseKeys("ctrl+") == null);

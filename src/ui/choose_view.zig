@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -474,22 +475,19 @@ pub fn appOptions(
         }) catch return;
     }
     var declared: std.StringHashMapUnmanaged(void) = .empty;
-    if (c.g_app_info_get_all_for_type(mime)) |list| {
-        defer c.g_list_free_full(list, &c.g_object_unref);
-        var node: ?*c.GList = list;
-        while (node) |list_node| : (node = list_node.next) {
-            const app_info: *c.GAppInfo = @ptrCast(@alignCast(list_node.data));
-            const app_id = c.g_app_info_get_id(app_info) orelse continue;
-            const id = arena.dupe(u8, std.mem.span(app_id)) catch continue;
-            declared.put(arena, id, {}) catch {
-                log.warn("out of memory: an app may list under Other Apps", .{});
-            };
-        }
+    var app_list = glib.AppList.allForType(mime);
+    defer app_list.deinit();
+    var iter = app_list.iterator();
+    while (iter.next()) |app_info| {
+        const app_id = app_info.id() orelse continue;
+        const id = arena.dupe(u8, app_id) catch continue;
+        declared.put(arena, id, {}) catch {
+            log.warn("out of memory: an app may list under Other Apps", .{});
+        };
     }
     for ([_]bool{ true, false }) |want_declared| {
         for (ui.apps.items) |app| {
-            const app_info = app.action.app;
-            const id = std.mem.span(c.g_app_info_get_id(app_info) orelse continue);
+            const id = app.action.app.id() orelse continue;
             if (declared.contains(id) != want_declared) continue;
             const id_z = arena.dupeSentinel(u8, id, 0) catch continue;
             out.append(arena, .{

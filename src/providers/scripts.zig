@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const c = @import("c");
+const glib = @import("glib");
 const script_meta = @import("core").script_meta;
 const os = @import("os");
 const Item = @import("../item.zig").Item;
@@ -16,7 +16,7 @@ const scripts_entries_max = 512;
 
 /// ~/.config/lumen/scripts, in `arena`; null only when out of memory.
 pub fn folderPath(arena: std.mem.Allocator) ?[:0]const u8 {
-    const config = std.mem.span(c.g_get_user_config_dir());
+    const config = glib.env.userConfigDir();
     return arena.printSentinel("{s}/lumen/scripts", .{config}, 0) catch null;
 }
 
@@ -95,23 +95,23 @@ const FolderStamp = union(enum) {
 
 /// The folder at `path` as it is now.
 fn stamp(path: [:0]const u8) FolderStamp {
-    const dir_handle = c.g_dir_open(path.ptr, 0, null) orelse return .missing;
-    defer c.g_dir_close(dir_handle);
+    const fd = os.openDir(path.ptr) catch return .missing;
+    defer os.close(fd);
+    var iter: os.DirIter = .{ .fd = fd };
     // Each file hashed on its own, the hashes summed: readdir gives them in
     // the file system's order, which can differ for the same files.
     var files_sum: u64 = 0;
     var entries_seen: usize = 0;
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    while (c.g_dir_read_name(dir_handle)) |name_terminated| {
+    while (iter.next() catch null) |entry| {
         if (entries_seen >= scripts_entries_max) break;
         entries_seen += 1;
-        const name = std.mem.span(name_terminated);
         var hasher: std.hash.Wyhash = .init(0);
-        hasher.update(name);
+        hasher.update(entry.name);
         const file_path = std.mem.printSentinel(
             &path_buffer,
             "{s}/{s}",
-            .{ path, name },
+            .{ path, entry.name },
             0,
         ) catch continue;
         const file_stamp = os.Stamp.of(file_path.ptr);
@@ -141,20 +141,21 @@ const ScanResult = struct { items: []Item, complete: bool };
 
 /// Scans the scripts directory at `path`. Everything lives in `arena`.
 fn scan(arena: std.mem.Allocator, path: [:0]const u8) ScanResult {
-    const dir_handle = c.g_dir_open(path.ptr, 0, null) orelse return .{
+    const fd = os.openDir(path.ptr) catch return .{
         .items = &.{},
         .complete = true,
     };
-    defer c.g_dir_close(dir_handle);
+    defer os.close(fd);
+    var iter: os.DirIter = .{ .fd = fd };
 
     var items: std.ArrayList(Item) = .empty;
     var dropped: usize = 0;
     var entries_seen: usize = 0;
     defer if (dropped > 0) log.warn("{d} scripts left out: out of memory", .{dropped});
-    while (c.g_dir_read_name(dir_handle)) |name_terminated| {
+    while (iter.next() catch null) |entry| {
         if (entries_seen >= scripts_entries_max) break;
         entries_seen += 1;
-        const name = std.mem.span(name_terminated);
+        const name = entry.name;
         if (name.len == 0 or name[0] == '.') continue;
         const item = (itemOf(arena, path, name) catch {
             dropped += 1;
@@ -235,7 +236,7 @@ fn workingFolder(
     const folder = current_directory_path;
     if (folder.len == 0) return arena.dupeSentinel(u8, path, 0);
     if (std.mem.eql(u8, folder, "~") or std.mem.startsWith(u8, folder, "~/")) {
-        const home = std.mem.span(c.g_get_home_dir());
+        const home = glib.env.homeDir();
         return arena.printSentinel("{s}{s}", .{ home, folder[1..] }, 0);
     }
     if (folder[0] == '/') return arena.dupeSentinel(u8, folder, 0);
@@ -391,7 +392,7 @@ test "scripts that need arguments are left out; the folder they run in" {
 
     try std.testing.expectEqualStrings("/s", try workingFolder(arena, "/s", ""));
     try std.testing.expectEqualStrings("/s/sub", try workingFolder(arena, "/s", "sub"));
-    const home = std.mem.span(c.g_get_home_dir());
+    const home = glib.env.homeDir();
     const projects = try workingFolder(arena, "/s", "~/Projects/app");
     try std.testing.expect(std.mem.startsWith(u8, projects, home));
     try std.testing.expect(std.mem.endsWith(u8, projects, "/Projects/app"));

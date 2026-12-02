@@ -33,7 +33,7 @@
 //! `loading.reloadExecute`.
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 const os = @import("os");
 const core = @import("core");
 const MainLoopQueue = @import("../sys/MainLoopQueue.zig").MainLoopQueue;
@@ -632,7 +632,7 @@ const Probe = struct {
         while (@field(probe, field) == null) {
             if (os.monotonicNs() > until_ns) return error.Timeout;
             // Nothing is ready: nap for 1 ms (a poll with no descriptors).
-            if (c.g_main_context_iteration(null, 0) == 0) {
+            if (!glib.loop.iterate(false)) {
                 _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, 1);
             }
         }
@@ -1244,7 +1244,7 @@ test "shutdown cancels queued deliveries without leaking or calling back" {
         os.sleepUs(1000);
     }
     host.shutdown();
-    while (c.g_main_context_iteration(null, 0) != 0) {}
+    glib.loop.drainPending();
     try testing.expect(probe.registry == null);
 }
 
@@ -1447,7 +1447,7 @@ test "multiple act and submit operations queue FIFO without dropping earlier one
     const until_ns = os.monotonicNs() + 10 * std.time.ns_per_s;
     while (probe.acts_seen < 4) {
         if (os.monotonicNs() > until_ns) return error.Timeout;
-        if (c.g_main_context_iteration(null, 0) == 0) {
+        if (!glib.loop.iterate(false)) {
             _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, 1);
         }
     }
@@ -1463,7 +1463,7 @@ fn waitActs(probe: *Probe, count: usize) !void {
     const until_ns = os.monotonicNs() + 10 * std.time.ns_per_s;
     while (probe.acts_seen < count) {
         if (os.monotonicNs() > until_ns) return error.Timeout;
-        if (c.g_main_context_iteration(null, 0) == 0) {
+        if (!glib.loop.iterate(false)) {
             _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, 1);
         }
     }

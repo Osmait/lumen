@@ -5,7 +5,6 @@
 //! number of folder entries.
 
 const std = @import("std");
-const c = @import("c");
 const os = @import("os");
 
 /// Changes when init.lua or any .lua file in an extension's folder or
@@ -140,18 +139,18 @@ fn hashFolders(hasher: *std.hash.Wyhash, config_dir: []const u8, kind: []const u
     var top_buffer: [4096]u8 = undefined;
     const top = std.mem.printSentinel(&top_buffer, "{s}/{s}", .{ config_dir, kind }, 0) catch
         return;
-    const folder_handle = c.g_dir_open(top.ptr, 0, null) orelse return;
-    defer c.g_dir_close(folder_handle);
+    const fd = os.openDir(top.ptr) catch return;
+    defer os.close(fd);
+    var iter: os.DirIter = .{ .fd = fd };
     var folders_sum: u64 = 0;
     var entries_count: usize = 0;
-    while (c.g_dir_read_name(folder_handle)) |folder_name_c| : (entries_count += 1) {
+    while (iter.next() catch null) |entry| : (entries_count += 1) {
         if (entries_count == stamp_entries_max) break;
-        const folder_name = std.mem.span(folder_name_c);
         var folder_buffer: [4096]u8 = undefined;
         const folder = std.mem.printSentinel(
             &folder_buffer,
             "{s}/{s}",
-            .{ top, folder_name },
+            .{ top, entry.name },
             0,
         ) catch continue;
         // Summed, as in `hashLua`: the folders' order is readdir's too.
