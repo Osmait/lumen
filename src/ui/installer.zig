@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
+const glib = @import("glib");
 const Host = @import("../ext/Host.zig");
 const os = @import("os");
 const core = @import("core");
@@ -15,7 +15,6 @@ const Ui = @import("Ui.zig");
 const ext_view = @import("ext_view.zig");
 
 const log = std.log.scoped(.install);
-const proc = @import("../sys/proc.zig");
 
 const Kind = enum { install, update, uninstall };
 
@@ -47,8 +46,8 @@ comptime {
 const Job = struct {
     ui: *Ui,
     /// The caller's command line; null when started from Settings.
-    caller: ?*c.GApplicationCommandLine,
-    subprocess: *c.GSubprocess,
+    caller: ?glib.CommandLine,
+    subprocess: glib.SubprocessHandle,
     kind: Kind,
     name: core.FixedStr(extension_name_bytes_max) = .{},
     /// The folder the job is about: the extension's (or extensions/, for
@@ -60,12 +59,12 @@ const Job = struct {
     /// is an extension: a failure never deletes a folder another job made.
     work: core.FixedStr(std.Io.Dir.max_path_bytes) = .{},
     /// Cancels the read of the output when `timer` fires.
-    cancellable: *c.GCancellable,
+    cancellable: glib.Cancellable,
     /// Cancels `g_subprocess_wait_async` only on daemon shutdown, never on
     /// timeout, so `onDone` waits for the killed process to exit before `rm -rf`.
-    wait_cancellable: *c.GCancellable,
-    /// `job_timeout_s` from the start; 0 once fired or removed.
-    timer: c_uint = 0,
+    wait_cancellable: glib.Cancellable,
+    /// `job_timeout_s` from the start; inactive once fired or removed.
+    timer: glib.loop.Source = .{},
     timed_out: bool = false,
     /// The end of what the job printed: only its last lines are ever shown,
     /// and git's output is not bounded (a clone with progress, a pull
@@ -130,21 +129,18 @@ pub fn shutdown() void {
     os.assertMainThread();
     shutting_down = true;
     for (active_jobs.items) |job| {
-        if (job.timer != 0) {
-            _ = c.g_source_remove(job.timer);
-            job.timer = 0;
-        }
-        c.g_cancellable_cancel(job.cancellable);
-        c.g_cancellable_cancel(job.wait_cancellable);
+        job.timer.cancel();
+        job.cancellable.cancel();
+        job.wait_cancellable.cancel();
         killJobGroup(job.subprocess);
         if (job.caller) |command_line| {
-            c.g_application_command_line_set_exit_status(command_line, 1);
-            c.g_object_unref(command_line);
+            command_line.setExitStatus(1);
+            command_line.unref();
             job.caller = null;
         }
     }
     for (active_removals.items) |removal| {
-        c.g_cancellable_cancel(removal.cancellable);
+        removal.cancellable.cancel();
         if (removal.subprocess) |sub| killJobGroup(sub);
     }
     for (busy.items) |held| std.heap.c_allocator.free(held);
@@ -222,7 +218,7 @@ fn extensionDataFolder(ui: *Ui, out: []u8, name: []const u8) ?[:0]const u8 {
         return std.mem.printSentinel(out, "{s}/extensions/{s}", .{ host.data_dir, name }, 0) catch null;
     }
     // As `ext_view.start` gives the host.
-    const data_home = std.mem.span(c.g_get_user_data_dir());
+    const data_home = glib.env.userDataDir();
     return std.mem.printSentinel(out, "{s}/lumen/extensions/{s}", .{ data_home, name }, 0) catch null;
 }
 
@@ -288,7 +284,7 @@ fn tail(text: []const u8, bytes_max: usize) struct { []const u8, []const u8 } {
 /// A failure: to the caller's stderr (exit 1), or on the selected row.
 fn fail(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -298,7 +294,7 @@ fn fail(
 /// Like `fail`, keeping the message across a reload that is already in flight.
 fn failAndReload(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -307,7 +303,7 @@ fn failAndReload(
 
 fn failImpl(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     pending_reload: bool,
     comptime fmt: []const u8,
     args: anytype,
@@ -315,8 +311,8 @@ fn failImpl(
     var message_bytes: [failure_bytes_max]u8 = undefined;
     const message = format(&message_bytes, fmt, args);
     const command_line = caller orelse return note(ui, message, pending_reload);
-    c.g_application_command_line_printerr(command_line, "lumen: %s\n", message.ptr);
-    c.g_application_command_line_set_exit_status(command_line, 1);
+    command_line.printErrLine("lumen: ", message);
+    command_line.setExitStatus(1);
 }
 
 /// Returns the last non-empty trimmed line of `message` so multi-line git
@@ -376,15 +372,12 @@ fn resolveLocalUrl(out: *[url_bytes_max]u8, url: []const u8, cwd: ?[]const u8) ?
 
 pub fn install(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     url: []const u8,
     name_given: ?[]const u8,
 ) void {
     var resolved_buf: [url_bytes_max]u8 = undefined;
-    const cwd: ?[]const u8 = if (caller) |command_line|
-        (if (c.g_application_command_line_get_cwd(command_line)) |ptr| std.mem.span(ptr) else null)
-    else
-        null;
+    const cwd: ?[]const u8 = if (caller) |command_line| command_line.cwd() else null;
     const effective_url = resolveLocalUrl(&resolved_buf, url, cwd) orelse {
         return fail(ui, caller, "URL too long", .{});
     };
@@ -755,7 +748,7 @@ fn recordUpdateLocks(job: *Job) void {
     }
 }
 
-pub fn update(ui: *Ui, caller: ?*c.GApplicationCommandLine, name: ?[]const u8) void {
+pub fn update(ui: *Ui, caller: ?glib.CommandLine, name: ?[]const u8) void {
     var folder_bytes: [path_bytes_max]u8 = undefined;
     const file_allow: [*:0]const u8 = if (Ui.testMode()) "always" else "never";
     if (name) |extension_name| {
@@ -827,7 +820,7 @@ pub fn update(ui: *Ui, caller: ?*c.GApplicationCommandLine, name: ?[]const u8) v
     start(ui, caller, .update, "", folder, folder, &argv);
 }
 
-pub fn uninstall(ui: *Ui, caller: ?*c.GApplicationCommandLine, name: []const u8) void {
+pub fn uninstall(ui: *Ui, caller: ?glib.CommandLine, name: []const u8) void {
     if (!Host.validId(name)) return fail(ui, caller, "no extension named \"{s}\"", .{name});
     var folder_bytes: [path_bytes_max]u8 = undefined;
     const folder = extensionFolder(ui, &folder_bytes, name) orelse {
@@ -847,22 +840,22 @@ pub fn uninstall(ui: *Ui, caller: ?*c.GApplicationCommandLine, name: []const u8)
     start(ui, caller, .uninstall, name, folder, folder, &argv);
 }
 
-fn childSetSid(_: ?*anyopaque) callconv(.c) void {
+fn childSetSid() void {
     _ = std.os.linux.setsid();
 }
 
-fn killJobGroup(subprocess: *c.GSubprocess) void {
-    if (c.g_subprocess_get_identifier(subprocess)) |ident| {
-        if (std.fmt.parseInt(i32, std.mem.span(ident), 10)) |pid| {
+fn killJobGroup(subprocess: glib.SubprocessHandle) void {
+    if (subprocess.identifier()) |ident| {
+        if (std.fmt.parseInt(i32, ident, 10)) |pid| {
             if (pid > 0) _ = std.os.linux.kill(-pid, .KILL);
         } else |_| {}
     }
-    c.g_subprocess_force_exit(subprocess);
+    subprocess.forceExit();
 }
 
 fn start(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     kind: Kind,
     name: []const u8,
     folder: []const u8,
@@ -873,9 +866,8 @@ fn start(
         return fail(ui, caller, "{s}: another install, update or removal is running on it", .{folder});
     }
     markBusy(folder) catch return fail(ui, caller, "out of memory", .{});
-    const flags = c.G_SUBPROCESS_FLAGS_STDOUT_PIPE | c.G_SUBPROCESS_FLAGS_STDERR_MERGE;
-    const launcher = c.g_subprocess_launcher_new(flags);
-    defer c.g_object_unref(launcher);
+    const launcher = glib.SubprocessLauncher.new(.{ .stdout_pipe = true, .stderr_merge = true });
+    defer launcher.unref();
     // Nobody can answer a prompt, keep git messages in English, and isolate
     // the child in its own session/process group so timeouts kill grandchildren too.
     // Without a terminal (setsid) and with stdin on /dev/null, ssh cannot
@@ -883,32 +875,32 @@ fn start(
     // user's own ssh command stays (GIT_SSH_COMMAND, core.sshCommand: the
     // key a private repository needs); `ssh -oBatchMode=yes` set here
     // replaced it (MYP-614).
-    c.g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", 1);
-    c.g_subprocess_launcher_setenv(launcher, "SSH_ASKPASS_REQUIRE", "never", 1);
-    c.g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", 1);
-    c.g_subprocess_launcher_unsetenv(launcher, "CDPATH");
-    c.g_subprocess_launcher_set_child_setup(launcher, &childSetSid, null, null);
-    var err: ?*c.GError = null;
-    const subprocess = c.g_subprocess_launcher_spawnv(launcher, argv, &err) orelse {
+    launcher.setEnv("GIT_TERMINAL_PROMPT", "0", true);
+    launcher.setEnv("SSH_ASKPASS_REQUIRE", "never", true);
+    launcher.setEnv("LC_ALL", "C", true);
+    launcher.unsetEnv("CDPATH");
+    launcher.setChildSetup(childSetSid);
+    var err: ?glib.Error = null;
+    const subprocess = launcher.spawnv(argv, &err) orelse {
         unmarkBusy(folder);
-        const reason = if (err) |gerror| std.mem.span(gerror.message) else "cannot start";
+        const reason = if (err) |gerror| gerror.message() else "cannot start";
         fail(ui, caller, "{s}: {s}", .{ std.mem.span(argv[0].?), reason });
-        if (err) |gerror| c.g_error_free(gerror);
+        if (err) |gerror| gerror.deinit();
         return;
     };
     const job = ui.gpa.create(Job) catch {
         unmarkBusy(folder);
         killJobGroup(subprocess);
-        c.g_object_unref(subprocess);
+        subprocess.unref();
         return fail(ui, caller, "out of memory", .{});
     };
     job.* = .{
         .ui = ui,
-        .caller = if (caller) |command_line| @ptrCast(c.g_object_ref(command_line)) else null,
+        .caller = if (caller) |command_line| command_line.ref() else null,
         .subprocess = subprocess,
         .kind = kind,
-        .cancellable = c.g_cancellable_new(),
-        .wait_cancellable = c.g_cancellable_new(),
+        .cancellable = glib.Cancellable.new(),
+        .wait_cancellable = glib.Cancellable.new(),
     };
     job.name.set(name);
     // extensionFolder builds them in buffers of this size: they always fit.
@@ -917,7 +909,7 @@ fn start(
     job.folder.set(folder);
     job.work.set(work);
     active_jobs.append(std.heap.c_allocator, job) catch {};
-    job.timer = c.g_timeout_add_seconds(job_timeout_s, &onTimeout, job);
+    job.timer = glib.loop.addTimeoutSeconds(job_timeout_s, Job, job, onTimeout);
     // Read as bytes, chunk by chunk, keeping only the end: git prints file
     // names and messages in any encoding, and how much it prints has no
     // bound (communicate kept all of it).
@@ -925,98 +917,85 @@ fn start(
 }
 
 fn readOutput(job: *Job) void {
-    const stdout = c.g_subprocess_get_stdout_pipe(job.subprocess) orelse {
-        c.g_subprocess_wait_async(job.subprocess, job.wait_cancellable, &onDone, job);
+    const stdout = job.subprocess.stdoutPipe() orelse {
+        job.subprocess.waitAsync(job.wait_cancellable, Job, job, onDone);
         return;
     };
-    c.g_input_stream_read_async(
-        stdout,
-        &job.chunk,
-        job.chunk.len,
-        c.G_PRIORITY_DEFAULT,
-        job.cancellable,
-        &onOutput,
-        job,
-    );
+    stdout.readAsync(&job.chunk, job.cancellable, Job, job, onOutput);
 }
 
 /// Past `job_timeout_s`: the command is killed and the read of its output
 /// given up (a child of git's may hold the pipe open), so the job ends.
-fn onTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const job: *Job = @ptrCast(@alignCast(data.?));
-    job.timer = 0;
-    if (shutting_down) return 0;
+fn onTimeout(job: *Job) glib.loop.Control {
+    job.timer.clear();
+    if (shutting_down) return .stop;
     job.timed_out = true;
     killJobGroup(job.subprocess);
-    c.g_cancellable_cancel(job.cancellable);
-    return 0;
+    job.cancellable.cancel();
+    return .stop;
 }
 
-fn onOutput(_: ?*c.GObject, async_result: *c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
-    const job: *Job = @ptrCast(@alignCast(data.?));
-    var err: ?*c.GError = null;
-    if (c.g_subprocess_get_stdout_pipe(job.subprocess)) |stdout| {
-        const bytes_read = c.g_input_stream_read_finish(stdout, async_result, &err);
-        if (bytes_read > 0 and !shutting_down) {
-            job.keepOutput(job.chunk[0..@intCast(bytes_read)]);
+fn onOutput(job: *Job, res: glib.io.InputStream.ReadResult) void {
+    if (job.subprocess.stdoutPipe()) |stdout| {
+        if (res.bytes_read > 0 and !shutting_down) {
+            job.keepOutput(job.chunk[0..@intCast(res.bytes_read)]);
             return readOutput(job);
         }
         // The end of the output, or a read that failed: the exit decides. A
         // failed read closes the pipe, or a program still writing would block
         // on it and never exit.
-        if (err != null or shutting_down) _ = c.g_input_stream_close(stdout, null, null);
-        if (job.timed_out) {
-            if (err) |gerror| c.g_error_free(gerror);
-        } else {
-            proc.warnError(.install, err, "reading {s}'s output", .{@tagName(job.kind)});
+        if (res.err != null or shutting_down) stdout.close();
+        if (res.err) |gerror| {
+            if (job.timed_out) {
+                gerror.deinit();
+            } else {
+                gerror.warn(.install, "reading {s}'s output", .{@tagName(job.kind)});
+            }
         }
     }
     if (shutting_down) {
-        if (job.timer != 0) _ = c.g_source_remove(job.timer);
-        c.g_object_unref(job.cancellable);
-        c.g_object_unref(job.wait_cancellable);
-        c.g_object_unref(job.subprocess);
-        if (job.caller) |command_line| c.g_object_unref(command_line);
+        job.timer.cancel();
+        job.cancellable.unref();
+        job.wait_cancellable.unref();
+        job.subprocess.unref();
+        if (job.caller) |command_line| command_line.unref();
         job.ui.gpa.destroy(job);
         return;
     }
-    c.g_subprocess_wait_async(job.subprocess, job.wait_cancellable, &onDone, job);
+    job.subprocess.waitAsync(job.wait_cancellable, Job, job, onDone);
 }
 
 /// What the job printed, as UTF-8 (U+FFFD for what is not, NUL included):
-/// it goes to the caller over D-Bus and onto a row. Free with g_free.
-fn outputText(job: *const Job) [:0]u8 {
-    return std.mem.span(c.g_utf8_make_valid(&job.output, @intCast(job.output_len)));
+/// it goes to the caller over D-Bus and onto a row. Caller calls `.deinit()`.
+fn outputText(job: *const Job) glib.OwnedString {
+    return glib.text.makeValidUtf8(job.output[0..job.output_len]);
 }
 
 /// What git says last on a failure, in bytes: the message has to fit 1 KB.
 const failure_output_bytes_max = 800;
 
-fn onDone(_: ?*c.GObject, async_result: *c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
-    const job: *Job = @ptrCast(@alignCast(data.?));
+fn onDone(job: *Job, res: glib.spawn.WaitResult) void {
     const ui = job.ui;
     const caller = job.caller;
     // Unless the removal of a failed clone has it now (`removeTreeThenReload`).
     var busy_handed_over = false;
     defer {
         if (!shutting_down) untrackJob(job);
-        if (job.timer != 0) _ = c.g_source_remove(job.timer);
-        c.g_object_unref(job.cancellable);
-        c.g_object_unref(job.wait_cancellable);
+        job.timer.cancel();
+        job.cancellable.unref();
+        job.wait_cancellable.unref();
         if (!shutting_down and !busy_handed_over) unmarkBusy(job.folderPath());
-        c.g_object_unref(job.subprocess);
+        job.subprocess.unref();
         // The caller's `lumen --install` returns once this is released.
-        if (caller) |command_line| c.g_object_unref(command_line);
+        if (caller) |command_line| command_line.unref();
         ui.gpa.destroy(job);
     }
-    var err: ?*c.GError = null;
-    const ran = c.g_subprocess_wait_finish(job.subprocess, async_result, &err) != 0;
-    defer if (err) |gerror| c.g_error_free(gerror);
+    defer if (res.err) |gerror| gerror.deinit();
     if (shutting_down) return;
     const output = outputText(job);
-    defer c.g_free(output.ptr);
-    const succeeded = !job.timed_out and ran and err == null and
-        c.g_subprocess_get_successful(job.subprocess) != 0;
+    defer output.deinit();
+    const succeeded = !job.timed_out and res.ok and res.err == null and
+        job.subprocess.isSuccessful();
     if (!succeeded) {
         // A failed clone can leave half a folder behind, and the next
         // install would find it there. The extensions reload once it is
@@ -1034,14 +1013,14 @@ fn onDone(_: ?*c.GObject, async_result: *c.GAsyncResult, data: ?*anyopaque) call
             const stopped = "{s} stopped: no end after {d} s";
             return failAndReload(ui, caller, stopped, .{ @tagName(job.kind), job_timeout_s });
         }
-        const why = if (err) |gerror|
-            std.mem.span(gerror.message)
+        const why = if (res.err) |gerror|
+            gerror.message()
         else
-            std.mem.trim(u8, output, " \n");
+            std.mem.trim(u8, output.slice(), " \n");
         const end = tail(why, failure_output_bytes_max);
         return failAndReload(ui, caller, "{s} failed:\n{s}{s}", .{ @tagName(job.kind), end[0], end[1] });
     }
-    busy_handed_over = reportSuccess(job, output);
+    busy_handed_over = reportSuccess(job, output.slice());
 }
 
 /// The outcome of a job that succeeded: to the caller, or on the selected
@@ -1113,7 +1092,7 @@ fn reportSuccess(job: *Job, output: [:0]const u8) bool {
         },
     }
     ext_view.reload(ui);
-    if (caller) |command_line| c.g_application_command_line_set_exit_status(command_line, 0);
+    if (caller) |command_line| command_line.setExitStatus(0);
     // From Settings: the removed extension's page, if it is still the one
     // shown, has nothing left to show.
     const on_its_page = ui.view == .prefs and std.mem.eql(
@@ -1144,14 +1123,14 @@ const failure_bytes_max = 1024;
 /// Success: to the caller's stdout, or on the selected row.
 fn print(
     ui: *Ui,
-    caller: ?*c.GApplicationCommandLine,
+    caller: ?glib.CommandLine,
     comptime fmt: []const u8,
     args: anytype,
 ) void {
     var message_bytes: [print_bytes_max]u8 = undefined;
     const message = format(&message_bytes, fmt, args);
     const command_line = caller orelse return note(ui, message, true);
-    c.g_application_command_line_print(command_line, "%s", message.ptr);
+    command_line.print(message);
 }
 
 /// Removes `folder` like rm -rf without waiting for it (the GTK thread
@@ -1163,27 +1142,27 @@ fn removeTreeThenReload(ui: *Ui, folder: [:0]const u8, busy_folder: []const u8) 
         unmarkBusy(busy_folder);
         return ext_view.reload(ui);
     };
-    removal.* = .{ .ui = ui, .cancellable = c.g_cancellable_new() };
+    removal.* = .{ .ui = ui, .cancellable = glib.Cancellable.new() };
     removal.busy_folder.set(busy_folder);
     var argv = [_:null]?[*:0]const u8{ "rm", "-rf", "--", folder.ptr };
-    var err: ?*c.GError = null;
-    const subprocess = c.g_subprocess_newv(
+    var err: ?glib.Error = null;
+    const subprocess = glib.SubprocessHandle.spawn(
         @ptrCast(&argv),
-        c.G_SUBPROCESS_FLAGS_NONE,
+        .{},
         &err,
     ) orelse {
-        proc.warnError(.install, err, "rm {s}", .{folder});
+        if (err) |gerror| gerror.warn(.install, "rm {s}", .{folder});
         return removal.finish();
     };
     removal.subprocess = subprocess;
     active_removals.append(std.heap.c_allocator, removal) catch {};
-    c.g_subprocess_wait_check_async(subprocess, removal.cancellable, &onRemoved, removal);
+    subprocess.waitCheckAsync(removal.cancellable, Removal, removal, onRemoved);
 }
 
 const Removal = struct {
     ui: *Ui,
-    cancellable: *c.GCancellable,
-    subprocess: ?*c.GSubprocess = null,
+    cancellable: glib.Cancellable,
+    subprocess: ?glib.SubprocessHandle = null,
     busy_folder: core.FixedStr(std.Io.Dir.max_path_bytes) = .{},
 
     fn finish(removal: *Removal) void {
@@ -1192,22 +1171,17 @@ const Removal = struct {
             unmarkBusy(removal.busy_folder.slice());
             ext_view.reload(removal.ui);
         }
-        c.g_object_unref(removal.cancellable);
+        removal.cancellable.unref();
         std.heap.c_allocator.destroy(removal);
     }
 };
 
-fn onRemoved(
-    source: ?*c.GObject,
-    async_result: *c.GAsyncResult,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const removal: *Removal = @ptrCast(@alignCast(data.?));
-    const subprocess: *c.GSubprocess = @ptrCast(source.?);
-    defer c.g_object_unref(subprocess);
-    var err: ?*c.GError = null;
-    if (c.g_subprocess_wait_check_finish(subprocess, async_result, &err) == 0) {
-        if (!shutting_down) proc.warnError(.install, err, "rm", .{}) else if (err) |e| c.g_error_free(e);
+fn onRemoved(removal: *Removal, subprocess: glib.SubprocessHandle, res: glib.spawn.WaitResult) void {
+    defer subprocess.unref();
+    if (!res.ok) {
+        if (res.err) |gerror| {
+            if (!shutting_down) gerror.warn(.install, "rm", .{}) else gerror.deinit();
+        }
     }
     removal.finish();
 }
@@ -1653,43 +1627,39 @@ test "g_subprocess_wait_async waits for killed process exit when wait_cancellabl
         ran: bool = false,
         alive_after_done: bool = true,
         pid: i32 = 0,
-        fn onWaitDone(source: ?*c.GObject, res: *c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(data.?));
-            const sub: *c.GSubprocess = @ptrCast(source.?);
-            var err: ?*c.GError = null;
-            self.ran = c.g_subprocess_wait_finish(sub, res, &err) != 0;
-            if (err) |gerror| c.g_error_free(gerror);
+        fn onWaitDone(self: *@This(), res: glib.spawn.WaitResult) void {
+            self.ran = res.ok;
+            if (res.err) |gerror| gerror.deinit();
             self.alive_after_done = self.pid > 0 and
                 std.os.linux.errno(std.os.linux.kill(self.pid, @fromBackingInt(@intCast(0)))) == .SUCCESS;
             self.done = true;
         }
     };
-    const flags = c.G_SUBPROCESS_FLAGS_STDOUT_PIPE | c.G_SUBPROCESS_FLAGS_STDERR_MERGE;
-    const launcher = c.g_subprocess_launcher_new(flags);
-    defer c.g_object_unref(launcher);
+    const launcher = glib.SubprocessLauncher.new(.{ .stdout_pipe = true, .stderr_merge = true });
+    defer launcher.unref();
     var argv = [_:null]?[*:0]const u8{ "sh", "-c", "sleep 30" };
-    var err: ?*c.GError = null;
-    const sub = c.g_subprocess_launcher_spawnv(launcher, &argv, &err) orelse {
-        if (err) |gerror| c.g_error_free(gerror);
+    var err: ?glib.Error = null;
+    const sub = launcher.spawnv(&argv, &err) orelse {
+        if (err) |gerror| gerror.deinit();
         return error.TestUnexpectedResult;
     };
-    defer c.g_object_unref(sub);
-    const read_cancel = c.g_cancellable_new();
-    defer c.g_object_unref(read_cancel);
-    const wait_cancel = c.g_cancellable_new();
-    defer c.g_object_unref(wait_cancel);
+    defer sub.unref();
+    const read_cancel = glib.Cancellable.new();
+    defer read_cancel.unref();
+    const wait_cancel = glib.Cancellable.new();
+    defer wait_cancel.unref();
 
     var state: State = .{};
-    if (c.g_subprocess_get_identifier(sub)) |ident| {
-        state.pid = std.fmt.parseInt(i32, std.mem.span(ident), 10) catch 0;
+    if (sub.identifier()) |ident| {
+        state.pid = std.fmt.parseInt(i32, ident, 10) catch 0;
     }
-    c.g_subprocess_force_exit(sub);
-    c.g_cancellable_cancel(read_cancel);
-    c.g_subprocess_wait_async(sub, wait_cancel, &State.onWaitDone, &state);
+    sub.forceExit();
+    read_cancel.cancel();
+    sub.waitAsync(wait_cancel, State, &state, State.onWaitDone);
 
     const deadline_ns = os.monotonicNs() + 5 * std.time.ns_per_s;
     while (!state.done and os.monotonicNs() < deadline_ns) {
-        _ = c.g_main_context_iteration(null, 1);
+        _ = glib.loop.iterate(true);
     }
     try std.testing.expect(state.done);
     try std.testing.expect(state.ran);

@@ -3,7 +3,7 @@
 //! opens the choose view (choose_view.zig).
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -261,13 +261,13 @@ pub fn defaultAppsCandidates(ui: *Ui, arena: std.mem.Allocator) []Item {
         const chosen = ui.settings.open_with.get(@tagName(kind));
         const accessory: [:0]const u8 = if (chosen) |id| appName(ui, arena, id) else blk: {
             const mime = kind.sampleMime();
-            const system_default = c.g_app_info_get_default_for_type(mime, 0) orelse {
+            const system_default = glib.AppInfo.defaultForType(mime, false) orelse {
                 break :blk "System Default";
             };
-            defer c.g_object_unref(system_default);
+            defer system_default.unref();
             break :blk arena.printSentinel(
                 "System: {s}",
-                .{c.g_app_info_get_display_name(system_default) orelse ""},
+                .{system_default.displayName() orelse ""},
                 0,
             ) catch "";
         };

@@ -11,7 +11,7 @@
 //! (also `nonselectable\x1ftrue`).
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -65,9 +65,9 @@ const Line = struct {
 pub const Session = struct {
     gpa: std.mem.Allocator,
     /// The caller's command line, referenced until it has its answer.
-    caller: *c.GApplicationCommandLine,
-    stream: ?*c.GInputStream,
-    cancellable: *c.GCancellable,
+    caller: glib.CommandLine,
+    stream: ?glib.InputStream,
+    cancellable: glib.Cancellable,
     /// Holds the lines' text.
     arena: std.heap.ArenaAllocator,
     /// In `gpa`: grown in the arena, each larger copy left the last one
@@ -85,12 +85,12 @@ pub const Session = struct {
     ui: *Ui,
     /// One rebuild per `rebuildDelay` while lines arrive: rebuilding the
     /// view for every read made a slow producer keep the main thread busy.
-    rebuild_timer: c_uint = 0,
+    rebuild_timer: glib.loop.Source = .{},
 
     fn destroy(session: *Session) void {
-        if (session.rebuild_timer != 0) _ = c.g_source_remove(session.rebuild_timer);
-        if (session.stream) |stream| c.g_object_unref(stream);
-        c.g_object_unref(session.cancellable);
+        session.rebuild_timer.cancel();
+        if (session.stream) |stream| stream.unref();
+        session.cancellable.unref();
         session.partial.deinit(session.gpa);
         session.lines.deinit(session.gpa);
         session.arena.deinit();
@@ -101,20 +101,20 @@ pub const Session = struct {
 /// Starts a session for `caller` and shows it. Main thread.
 pub fn start(
     ui: *Ui,
-    caller: *c.GApplicationCommandLine,
+    caller: glib.CommandLine,
     prompt: ?[]const u8,
     query: ?[*:0]const u8,
 ) void {
     if (ui.picker != null) finish(ui, null);
     const session = ui.gpa.create(Session) catch {
-        c.g_application_command_line_set_exit_status(caller, 1);
+        caller.setExitStatus(1);
         return;
     };
     session.* = .{
         .gpa = ui.gpa,
-        .caller = @ptrCast(c.g_object_ref(caller)),
-        .stream = c.g_application_command_line_get_stdin(caller),
-        .cancellable = c.g_cancellable_new(),
+        .caller = caller.ref(),
+        .stream = caller.stdinStream(),
+        .cancellable = glib.Cancellable.new(),
         .arena = .init(ui.gpa),
         .prompt = "",
         .ui = ui,
@@ -128,28 +128,13 @@ pub fn start(
 
 fn readMore(session: *Session) void {
     session.reading = true;
-    c.g_input_stream_read_bytes_async(
-        session.stream.?,
-        read_chunk_bytes,
-        0,
-        session.cancellable,
-        &onRead,
-        session,
-    );
+    session.stream.?.readBytesAsync(read_chunk_bytes, session.cancellable, Session, session, onRead);
 }
 
-fn onRead(_: ?*c.GObject, async_result: *c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
-    const session: *Session = @ptrCast(@alignCast(data.?));
+fn onRead(session: *Session, chunk: []const u8) void {
     session.reading = false;
-    var err: ?*c.GError = null;
-    const bytes = c.g_input_stream_read_bytes_finish(session.stream.?, async_result, &err);
-    defer if (bytes) |received| c.g_bytes_unref(received);
-    if (err) |gerror| c.g_error_free(gerror);
     if (session.finished) return session.destroy();
 
-    var length: usize = 0;
-    const received_data = if (bytes) |received| c.g_bytes_get_data(received, &length) else null;
-    const chunk: []const u8 = if (received_data) |chunk_start| chunk_start[0..length] else "";
     if (chunk.len == 0) {
         // End of input (or an error): the last line may lack its newline.
         if (session.partial.items.len > 0) addLine(session, session.partial.items);
@@ -189,26 +174,24 @@ fn onRead(_: ?*c.GObject, async_result: *c.GAsyncResult, data: ?*anyopaque) call
     // The first screens at once (as many lines as the list shows with
     // nothing typed), the end at once, the rest now and then.
     if (session.done_reading or session.lines.items.len <= rows_unfiltered_max) {
-        if (session.rebuild_timer != 0) _ = c.g_source_remove(session.rebuild_timer);
-        session.rebuild_timer = 0;
+        session.rebuild_timer.cancel();
         showLines(session);
-    } else if (session.rebuild_timer == 0) {
+    } else if (!session.rebuild_timer.active()) {
         const delay_ms = rebuildDelay(session.lines.items.len);
-        session.rebuild_timer = c.g_timeout_add(delay_ms, &onRebuildTimer, session);
+        session.rebuild_timer = glib.loop.addTimeout(delay_ms, Session, session, onRebuildTimer);
     }
 }
 
 /// Milliseconds between rebuilds while `line_count` lines have arrived.
-fn rebuildDelay(line_count: usize) c_uint {
+fn rebuildDelay(line_count: usize) u32 {
     return if (line_count > rebuild_slow_lines_min) rebuild_slow_delay_ms else rebuild_delay_ms;
 }
 
-fn onRebuildTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const session: *Session = @ptrCast(@alignCast(data.?));
-    session.rebuild_timer = 0;
-    if (session.finished) return 0;
+fn onRebuildTimer(session: *Session) glib.loop.Control {
+    session.rebuild_timer.clear();
+    if (session.finished) return .stop;
     showLines(session);
-    return 0;
+    return .stop;
 }
 
 fn showLines(session: *Session) void {
@@ -272,18 +255,15 @@ pub fn finish(ui: *Ui, choice: ?[]const u8) void {
     ui.picker = null;
     if (choice) |choice_text| {
         printChoice(session.gpa, session.caller, choice_text);
-        c.g_application_command_line_set_exit_status(session.caller, 0);
-    } else c.g_application_command_line_set_exit_status(session.caller, 1);
+        session.caller.setExitStatus(0);
+    } else session.caller.setExitStatus(1);
     // The caller's `lumen --dmenu` returns once this is released.
-    c.g_object_unref(session.caller);
+    session.caller.unref();
     session.finished = true;
-    if (session.rebuild_timer != 0) {
-        _ = c.g_source_remove(session.rebuild_timer);
-        session.rebuild_timer = 0;
-    }
+    session.rebuild_timer.cancel();
     // The rows point into the session's lines.
     if (ui.view == .dmenu) row_list.clearRows(ui);
-    if (session.reading) c.g_cancellable_cancel(session.cancellable) else session.destroy();
+    if (session.reading) session.cancellable.cancel() else session.destroy();
 }
 
 /// What starts a choice sent to the caller, base64 after it: a remote
@@ -295,13 +275,13 @@ pub fn finish(ui: *Ui, choice: ?[]const u8) void {
 const choice_marker = "\x1b]lumen-dmenu;";
 
 /// Prints `choice` to the caller, encoded, and a newline after it.
-fn printChoice(gpa: std.mem.Allocator, caller: *c.GApplicationCommandLine, choice: []const u8) void {
+fn printChoice(gpa: std.mem.Allocator, caller: glib.CommandLine, choice: []const u8) void {
     const message = encodeChoice(gpa, choice) catch {
         log.warn("out of memory: the choice is not printed", .{});
         return;
     };
     defer gpa.free(message);
-    c.g_application_command_line_print(caller, "%s", message.ptr);
+    caller.print(message);
 }
 
 fn encodeChoice(gpa: std.mem.Allocator, choice: []const u8) std.mem.Allocator.Error![:0]u8 {
@@ -335,11 +315,10 @@ fn decodeChoice(gpa: std.mem.Allocator, message: []const u8) ?[]u8 {
 /// when no daemon runs): GLib prints a remote's output with g_print, and
 /// this handler writes a choice back as the bytes it was.
 pub fn installCallerOutput() void {
-    _ = c.g_set_print_handler(&printToStdout);
+    glib.app.setPrintHandler(printToStdout);
 }
 
-fn printToStdout(message: [*:0]const u8) callconv(.c) void {
-    const text = std.mem.span(message);
+fn printToStdout(text: [:0]const u8) void {
     const gpa = std.heap.page_allocator;
     if (decodeChoice(gpa, text)) |choice| {
         defer gpa.free(choice);

@@ -70,6 +70,14 @@ pub const DesktopAppInfo = struct {
 pub const AppInfo = struct {
     ptr: *c.GAppInfo,
 
+    pub fn defaultForType(mime: [*:0]const u8, must_support_uris: bool) ?AppInfo {
+        return .{ .ptr = c.g_app_info_get_default_for_type(mime, @intFromBool(must_support_uris)) orelse return null };
+    }
+
+    pub fn unref(self: AppInfo) void {
+        c.g_object_unref(self.ptr);
+    }
+
     pub fn shouldShow(self: AppInfo) bool {
         return c.g_app_info_should_show(self.ptr) != 0;
     }
@@ -166,6 +174,10 @@ pub const AppList = struct {
 
 pub fn guessContentType(path: [:0]const u8) ?OwnedString {
     return .{ .ptr = c.g_content_type_guess(path.ptr, null, 0, null) orelse return null };
+}
+
+pub fn contentTypeDescription(content_type: [*:0]const u8) ?OwnedString {
+    return .{ .ptr = c.g_content_type_get_description(content_type) orelse return null };
 }
 
 pub fn filenameToUri(path: [:0]const u8) ?OwnedString {

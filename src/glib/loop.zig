@@ -108,6 +108,21 @@ pub fn addTimeoutVoid(ms: u32, comptime callback: fn () Control) Source {
     return .{ .id = c.g_timeout_add(ms, &Trampoline.call, null) };
 }
 
+pub fn addTimeoutSeconds(
+    seconds: u32,
+    comptime T: type,
+    context: *T,
+    comptime callback: fn (*T) Control,
+) Source {
+    const Trampoline = struct {
+        fn call(data: ?*anyopaque) callconv(.c) c.gboolean {
+            const ctx: *T = @ptrCast(@alignCast(data.?));
+            return callback(ctx).toRaw();
+        }
+    };
+    return .{ .id = c.g_timeout_add_seconds(seconds, &Trampoline.call, context) };
+}
+
 pub fn addUnixFd(
     fd: i32,
     mask: IoMask,

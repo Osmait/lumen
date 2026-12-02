@@ -21,6 +21,28 @@ pub fn userConfigDir() [:0]const u8 {
     return std.mem.span(c.g_get_user_config_dir());
 }
 
+pub fn userDataDir() [:0]const u8 {
+    return std.mem.span(c.g_get_user_data_dir());
+}
+
+pub fn userCacheDir() [:0]const u8 {
+    return std.mem.span(c.g_get_user_cache_dir());
+}
+
+pub const SystemDirsIter = struct {
+    cursor: [*:null]const ?[*:0]const u8,
+
+    pub fn next(self: *SystemDirsIter) ?[:0]const u8 {
+        const dir = self.cursor[0] orelse return null;
+        self.cursor += 1;
+        return std.mem.span(dir);
+    }
+};
+
+pub fn systemDataDirs() SystemDirsIter {
+    return .{ .cursor = c.g_get_system_data_dirs() };
+}
+
 pub fn findProgramInPath(name: [:0]const u8) bool {
     const program_path = c.g_find_program_in_path(name.ptr) orelse return false;
     c.g_free(program_path);

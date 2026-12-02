@@ -289,7 +289,7 @@ fn deliver(context: *anyopaque, result: *Result) void {
 // ----------------------------------------------------------------- tests
 
 const testing = std.testing;
-const c = @import("c");
+const glib = @import("glib");
 
 /// Takes the results the worker delivers on the main loop.
 const Probe = struct {
@@ -310,7 +310,7 @@ const Probe = struct {
                 result.destroy(testing.allocator);
             }
             if (os.monotonicNs() > until_ns) return error.Timeout;
-            if (c.g_main_context_iteration(null, 0) == 0) {
+            if (!glib.loop.iterate(false)) {
                 _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, 1);
             }
         }
@@ -321,7 +321,7 @@ const Probe = struct {
         _ = probe;
         const until_ns = os.monotonicNs() + ms * std.time.ns_per_ms;
         while (os.monotonicNs() < until_ns) {
-            if (c.g_main_context_iteration(null, 0) == 0) {
+            if (!glib.loop.iterate(false)) {
                 _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, 1);
             }
         }
