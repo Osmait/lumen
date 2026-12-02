@@ -64,10 +64,6 @@ pub const CommandLine = struct {
         }
     };
 
-    pub fn fromRaw(raw_ptr: *c.GApplicationCommandLine) CommandLine {
-        return .{ .ptr = raw_ptr };
-    }
-
     pub fn fromPtr(raw_ptr: *CommandLineRaw) CommandLine {
         return .{ .ptr = @ptrCast(raw_ptr) };
     }

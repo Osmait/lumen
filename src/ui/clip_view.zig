@@ -11,7 +11,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -229,8 +228,7 @@ pub fn onResult(result: *ClipSearch.Result, context: ?*anyopaque) void {
     if (searched_again) {
         if (ui.items.items.len > 0 and listsHits(ui, corpus, result.hits)) return;
         ui.reselect_row = ui.selected orelse state.place;
-        const adjustment = c.gtk_scrolled_window_get_vadjustment(ui.scroller);
-        ui.reselect_scroll = c.gtk_adjustment_get_value(adjustment);
+        ui.reselect_scroll = ui.scroller.vadjustment().value();
     }
     ui.refresh();
     // Latency from the keystroke that asked, not from this rebuild.

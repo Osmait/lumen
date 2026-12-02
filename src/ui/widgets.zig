@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -17,7 +17,7 @@ const layout_mod = @import("../layout.zig");
 /// A small picture of a theme: its background, two lines of text and an
 /// accent dot. Each set of colours is drawn once and cached, init.lua's
 /// themes included, until the cache is full.
-pub fn swatchTexture(background: u24, foreground: u24, accent: u24) ?*c.GdkTexture {
+pub fn swatchTexture(background: u24, foreground: u24, accent: u24) ?*gtk.gdk.Texture {
     const Cache = struct {
         var ring: TextureRing(swatch.cache_entries, u72) = .{};
     };
@@ -59,11 +59,10 @@ pub fn swatchTexture(background: u24, foreground: u24, accent: u24) ?*c.GdkTextu
         }
         pixels[offset + 3] = @intFromFloat(coverage * 255);
     };
-    const bytes = c.g_bytes_new(&pixels, pixels.len);
-    defer c.g_bytes_unref(bytes);
+    const bytes = glib.Bytes.new(&pixels);
+    defer bytes.unref();
     const stride = side_px * swatch.bytes_per_pixel;
-    const format = c.GDK_MEMORY_R8G8B8A8;
-    const texture = c.gdk_memory_texture_new(side_px, side_px, format, bytes, stride);
+    const texture = gtk.gdk.Texture.fromMemory(side_px, side_px, .r8g8b8a8, bytes, stride);
     Cache.ring.put(colors, texture);
     return texture;
 }
@@ -128,7 +127,7 @@ const grid_icon_height_px_max = 64;
 fn TextureRing(comptime capacity: usize, comptime Key: type) type {
     return struct {
         keys: [capacity]Key = undefined,
-        textures: [capacity]?*c.GdkTexture = @splat(null),
+        textures: [capacity]?*gtk.gdk.Texture = @splat(null),
         count: usize = 0,
         /// Next slot to reuse once full.
         next: usize = 0,
@@ -136,7 +135,7 @@ fn TextureRing(comptime capacity: usize, comptime Key: type) type {
         const Ring = @This();
 
         /// Null: not in the ring; null inside: known not to load.
-        fn get(ring: *const Ring, key: Key) ??*c.GdkTexture {
+        fn get(ring: *const Ring, key: Key) ??*gtk.gdk.Texture {
             for (ring.keys[0..ring.count], ring.textures[0..ring.count]) |slot_key, texture| {
                 if (slot_key == key) return texture;
             }
@@ -146,11 +145,11 @@ fn TextureRing(comptime capacity: usize, comptime Key: type) type {
         /// Takes `texture`'s reference. A key already in the ring gets the
         /// new texture in its slot: a second slot for it would only push out
         /// another key and leave a stale copy behind.
-        fn put(ring: *Ring, key: Key, texture: ?*c.GdkTexture) void {
+        fn put(ring: *Ring, key: Key, texture: ?*gtk.gdk.Texture) void {
             assert(ring.count <= capacity);
             for (ring.keys[0..ring.count], ring.textures[0..ring.count]) |slot_key, *slot_texture| {
                 if (slot_key != key) continue;
-                if (slot_texture.*) |old| c.g_object_unref(old);
+                if (slot_texture.*) |old| old.unref();
                 slot_texture.* = texture;
                 return;
             }
@@ -160,7 +159,7 @@ fn TextureRing(comptime capacity: usize, comptime Key: type) type {
             } else {
                 ring.next = (ring.next + 1) % capacity;
             }
-            if (ring.textures[slot]) |old| c.g_object_unref(old);
+            if (ring.textures[slot]) |old| old.unref();
             ring.keys[slot] = key;
             ring.textures[slot] = texture;
         }
@@ -203,7 +202,7 @@ const SlowMounts = struct {
 
     fn holds(path: []const u8) bool {
         refresh();
-        const home = std.mem.span(c.g_get_home_dir());
+        const home = glib.env.homeDir();
         for (list) |mount| {
             // The mount the home folder is on (a home on NFS, or `/`) has
             // every file looked at already: only the others are left alone.
@@ -256,13 +255,13 @@ const RowIcons = struct {
         gpa: std.mem.Allocator,
         key: u64,
         size_px: c_int,
-        holder: *c.GtkBox,
-        placeholder: *c.GtkWidget,
+        holder: *gtk.Box,
+        placeholder: *gtk.Widget,
     };
 
     /// The icon for the image at `path`: from the ring, or a placeholder in
     /// a box that the picture replaces once decoded.
-    fn widget(look: *const RowLook, path: [:0]const u8, size_px: c_int) *c.GtkWidget {
+    fn widget(look: *const RowLook, path: [:0]const u8, size_px: c_int) *gtk.Widget {
         const decode_px = size_px * 2;
         const key = fileKey(
             path.ptr,
@@ -274,7 +273,7 @@ const RowIcons = struct {
             return image(texture, size_px);
         }
         const holder = hbox(0);
-        gtk.setValign(holder, c.GTK_ALIGN_CENTER);
+        gtk.setValign(holder, .center);
         const placeholder = iconWidget(look, .none, size_px);
         gtk.append(holder, placeholder);
         const wait = look.gpa.create(Wait) catch return gtk.widget(holder);
@@ -303,38 +302,38 @@ const RowIcons = struct {
         }
         // Not in a row yet: its reference is still floating (see GridPictures).
         // Taken once asked: the callback, which releases them, comes later.
-        _ = c.g_object_ref_sink(holder);
-        _ = c.g_object_ref(placeholder);
+        _ = glib.object.refSink(holder);
+        _ = glib.object.ref(placeholder);
         return gtk.widget(holder);
     }
 
-    fn image(texture: *c.GdkTexture, size_px: c_int) *c.GtkWidget {
+    fn image(texture: *gtk.gdk.Texture, size_px: c_int) *gtk.Widget {
         const picture = gtk.imageFromPaintable(texture);
-        c.gtk_image_set_pixel_size(picture, size_px);
+        picture.setPixelSize(size_px);
         gtk.addClass(picture, "file-icon");
-        gtk.setValign(picture, c.GTK_ALIGN_CENTER);
+        gtk.setValign(picture, .center);
         return gtk.widget(picture);
     }
 
-    fn requestCallback(context: ?*anyopaque, decoded: ?*c.GdkPixbuf, current: bool) void {
+    fn requestCallback(context: ?*anyopaque, decoded: ?*gtk.gdk.Pixbuf, current: bool) void {
         const wait: *Wait = @ptrCast(@alignCast(context.?));
         defer {
-            c.g_object_unref(wait.holder);
-            c.g_object_unref(wait.placeholder);
+            glib.object.unref(wait.holder);
+            glib.object.unref(wait.placeholder);
             wait.gpa.destroy(wait);
         }
         // Dropped for a newer build before it was decoded: nothing learnt.
         if (decoded == null and !current) return;
         const texture_or_none = if (decoded) |pixbuf|
-            c.gdk_texture_new_for_pixbuf(pixbuf)
+            gtk.gdk.Texture.fromPixbuf(pixbuf)
         else
             null;
         ring.put(wait.key, texture_or_none);
         // The row may be gone (another keystroke): the next build finds the
         // picture in the ring.
         const texture = texture_or_none orelse return;
-        if (c.gtk_widget_get_parent(wait.placeholder) != gtk.widget(wait.holder)) return;
-        c.gtk_box_remove(wait.holder, wait.placeholder);
+        if (wait.placeholder.parent() != gtk.widget(wait.holder)) return;
+        wait.holder.remove(wait.placeholder);
         gtk.append(wait.holder, image(texture, wait.size_px));
     }
 };
@@ -347,9 +346,9 @@ pub fn forgetRowIcons() void {
 
 /// Icon, title over subtitle, accessory, and the hidden hint that shows
 /// the primary action while the row is selected.
-pub const RowParts = struct { hint: ?*c.GtkLabel = null, accessory: ?*c.GtkWidget = null };
+pub const RowParts = struct { hint: ?*gtk.Label = null, accessory: ?*gtk.Widget = null };
 
-pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *c.GtkListBoxRow {
+pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *gtk.ListBoxRow {
     const row = gtk.listBoxRow();
     const box = hbox(12);
     // The parts in lumen.layout's order; those left out are not made.
@@ -357,16 +356,16 @@ pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *c.GtkListBox
         .icon => if (look.show.icons) gtk.append(box, iconWidget(look, item.icon, look.icon_px)),
         .text => {
             const text = if (look.rows_inline) hbox(10) else vbox(1);
-            gtk.setValign(text, c.GTK_ALIGN_CENTER);
+            gtk.setValign(text, .center);
             gtk.setHexpand(text, true);
             const title = shortLabel(item.title, "title");
-            c.gtk_label_set_ellipsize(title, c.PANGO_ELLIPSIZE_END);
-            c.gtk_label_set_max_width_chars(title, row_text_width_chars_max);
+            title.setEllipsize(.end);
+            title.setMaxWidthChars(row_text_width_chars_max);
             gtk.append(text, title);
             if (item.subtitle.len > 0 and look.show.subtitles) {
                 const subtitle = shortLabel(item.subtitle, "subtitle");
-                c.gtk_label_set_ellipsize(subtitle, c.PANGO_ELLIPSIZE_END);
-                c.gtk_label_set_max_width_chars(subtitle, row_text_width_chars_max);
+                subtitle.setEllipsize(.end);
+                subtitle.setMaxWidthChars(row_text_width_chars_max);
                 gtk.append(text, subtitle);
             }
             gtk.append(box, text);
@@ -381,10 +380,10 @@ pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *c.GtkListBox
             gtk.append(box, parts.hint.?);
         },
     };
-    c.gtk_list_box_row_set_child(row, gtk.widget(box));
+    row.setChild(gtk.widget(box));
     if (item.action == .pick and !item.action.pick.selectable) {
-        c.gtk_list_box_row_set_selectable(row, 0);
-        c.gtk_list_box_row_set_activatable(row, 0);
+        row.setSelectable(false);
+        row.setActivatable(false);
     }
     return row;
 }
@@ -393,7 +392,7 @@ pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *c.GtkListBox
 /// a large icon, and the title under it. `width_px` is the cell's width;
 /// `scale` the monitor's (the picture is decoded with that many device
 /// pixels per pixel).
-pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int) *c.GtkWidget {
+pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int) *gtk.Widget {
     // Ui keeps a cell at least a pixel wide, however narrow the layout.
     assert(width_px > 0);
     assert(scale > 0);
@@ -416,7 +415,7 @@ pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int)
     const decode = key != null and cached == null;
     const shown = top orelse blk: {
         const icon = iconWidget(look, item.icon, gridIconSizePx(width_px));
-        gtk.setHalign(icon, c.GTK_ALIGN_CENTER);
+        gtk.setHalign(icon, .center);
         // As tall as the picture on its way, so the cell keeps its size
         // when it comes.
         const icon_height_px = if (decode)
@@ -428,9 +427,9 @@ pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int)
     };
     gtk.append(box, shown);
     const title = shortLabel(item.title, "cell-title");
-    c.gtk_label_set_ellipsize(title, c.PANGO_ELLIPSIZE_END);
-    c.gtk_label_set_xalign(title, 0.5);
-    c.gtk_label_set_max_width_chars(title, 1);
+    title.setEllipsize(.end);
+    title.setXalign(0.5);
+    title.setMaxWidthChars(1);
     gtk.setHexpand(title, true);
     gtk.append(box, title);
     gtk.setSizeRequest(box, width_px, -1);
@@ -442,11 +441,11 @@ pub fn gridCell(look: *const RowLook, item: Item, width_px: c_int, scale: c_int)
 }
 
 /// A grid cell's picture: `texture` cropped to fill the cell's width.
-fn cellPicture(texture: *c.GdkTexture, height_px: c_int) *c.GtkWidget {
+fn cellPicture(texture: *gtk.gdk.Texture, height_px: c_int) *gtk.Widget {
     const picture = gtk.pictureFromPaintable(texture);
-    c.gtk_picture_set_content_fit(picture, c.GTK_CONTENT_FIT_COVER);
+    picture.setContentFit(.cover);
     gtk.setSizeRequest(picture, -1, height_px);
-    c.gtk_widget_set_overflow(gtk.widget(picture), c.GTK_OVERFLOW_HIDDEN);
+    gtk.widget(picture).setOverflow(.hidden);
     return gtk.widget(picture);
 }
 
@@ -464,8 +463,8 @@ const GridPictures = struct {
         gpa: std.mem.Allocator,
         key: u64,
         height_px: c_int,
-        box: *c.GtkBox,
-        icon: *c.GtkWidget,
+        box: *gtk.Box,
+        icon: *gtk.Widget,
     };
 
     /// Asks for the picture at `path`, decoded at `decode_px` (device
@@ -476,8 +475,8 @@ const GridPictures = struct {
         decode_px: [2]c_int,
         height_px: c_int,
         key: u64,
-        box: *c.GtkBox,
-        icon: *c.GtkWidget,
+        box: *gtk.Box,
+        icon: *gtk.Widget,
     ) void {
         const wait = gpa.create(Wait) catch return;
         wait.* = .{
@@ -504,30 +503,30 @@ const GridPictures = struct {
         // A plain ref left it floating, so the grid's ref_sink took that one
         // and a cell never added leaked; sunk here, the grid adds its own.
         // Taken once asked: the callback, which releases them, comes later.
-        _ = c.g_object_ref_sink(box);
-        _ = c.g_object_ref(icon);
+        _ = glib.object.refSink(box);
+        _ = glib.object.ref(icon);
     }
 
-    fn requestCallback(context: ?*anyopaque, decoded: ?*c.GdkPixbuf, current: bool) void {
+    fn requestCallback(context: ?*anyopaque, decoded: ?*gtk.gdk.Pixbuf, current: bool) void {
         const wait: *Wait = @ptrCast(@alignCast(context.?));
         defer {
-            c.g_object_unref(wait.box);
-            c.g_object_unref(wait.icon);
+            glib.object.unref(wait.box);
+            glib.object.unref(wait.icon);
             wait.gpa.destroy(wait);
         }
         // Dropped for a newer build before it was decoded: nothing learnt.
         if (decoded == null and !current) return;
         const texture_or_none = if (decoded) |pixbuf|
-            c.gdk_texture_new_for_pixbuf(pixbuf)
+            gtk.gdk.Texture.fromPixbuf(pixbuf)
         else
             null;
         ring.put(wait.key, texture_or_none);
         // The cell may be gone (another keystroke): the new build's cell
         // for the same picture finds it in the ring.
         const texture = texture_or_none orelse return;
-        if (c.gtk_widget_get_parent(wait.icon) != gtk.widget(wait.box)) return;
-        c.gtk_box_remove(wait.box, wait.icon);
-        c.gtk_box_prepend(wait.box, cellPicture(texture, wait.height_px));
+        if (wait.icon.parent() != gtk.widget(wait.box)) return;
+        wait.box.remove(wait.icon);
+        wait.box.prepend(cellPicture(texture, wait.height_px));
     }
 };
 
@@ -537,11 +536,11 @@ pub fn forgetGridPictures() void {
     pictures.grid_lane.forget();
 }
 
-pub fn calcRow(item: Item) *c.GtkListBoxRow {
+pub fn calcRow(item: Item) *gtk.ListBoxRow {
     const row = gtk.listBoxRow();
     gtk.addClass(row, "calc");
     const box = hbox(0);
-    c.gtk_box_set_homogeneous(box, 1);
+    box.setHomogeneous(true);
 
     var answer_bytes: [80:0]u8 = undefined;
     const value = std.fmt.parseFloat(f64, item.detail) catch 0;
@@ -552,26 +551,26 @@ pub fn calcRow(item: Item) *c.GtkListBoxRow {
     const right_tag: [:0]const u8 = if (item.accessory.len > 0) item.accessory else "Answer";
     gtk.append(box, calcSide(item.title, left_tag));
     const arrow = label("→", "calc-arrow");
-    c.gtk_label_set_xalign(arrow, 0.5);
+    arrow.setXalign(0.5);
     gtk.append(box, arrow);
     gtk.append(box, calcSide(answer_bytes[0..answer.len :0], right_tag));
-    c.gtk_list_box_row_set_child(row, gtk.widget(box));
+    row.setChild(gtk.widget(box));
     if (item.action == .pick and !item.action.pick.selectable) {
-        c.gtk_list_box_row_set_selectable(row, 0);
-        c.gtk_list_box_row_set_activatable(row, 0);
+        row.setSelectable(false);
+        row.setActivatable(false);
     }
     return row;
 }
 
-pub fn calcSide(value: [:0]const u8, tag: [:0]const u8) *c.GtkWidget {
+pub fn calcSide(value: [:0]const u8, tag: [:0]const u8) *gtk.Widget {
     const side = vbox(10);
-    gtk.setValign(side, c.GTK_ALIGN_CENTER);
+    gtk.setValign(side, .center);
     const value_label = label(value, "calc-value");
-    c.gtk_label_set_xalign(value_label, 0.5);
-    c.gtk_label_set_ellipsize(value_label, c.PANGO_ELLIPSIZE_END);
+    value_label.setXalign(0.5);
+    value_label.setEllipsize(.end);
     gtk.append(side, value_label);
     const tag_label = label(tag, "calc-label");
-    gtk.setHalign(tag_label, c.GTK_ALIGN_CENTER);
+    gtk.setHalign(tag_label, .center);
     gtk.append(side, tag_label);
     return gtk.widget(side);
 }
@@ -585,20 +584,20 @@ fn logoPixelSizePx(size_px: c_int, on_light: bool) c_int {
     return if (on_light) @max(size_px - 6, 1) else size_px;
 }
 
-pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *c.GtkWidget {
+pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *gtk.Widget {
     assert(size_px > 0);
     switch (icon) {
         .logo => |logo| {
             const texture = logos.texture(logo.name) orelse return iconWidget(look, .none, size_px);
             const image = gtk.imageFromPaintable(texture);
-            c.gtk_image_set_pixel_size(image, logoPixelSizePx(size_px, logo.on_light));
+            image.setPixelSize(logoPixelSizePx(size_px, logo.on_light));
             gtk.addClass(image, if (logo.on_light) "logo-plate" else "logo");
-            gtk.setValign(image, c.GTK_ALIGN_CENTER);
+            gtk.setValign(image, .center);
             return gtk.widget(image);
         },
         .gicon => |gicon| {
-            const image = gtk.imageFromGicon(gicon.raw());
-            c.gtk_image_set_pixel_size(image, size_px);
+            const image = gtk.imageFromGicon(gicon);
+            image.setPixelSize(size_px);
             gtk.addClass(image, css_class.app_icon);
             return gtk.widget(image);
         },
@@ -612,7 +611,7 @@ pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *c.
         .named => |name| {
             if (look.renamed.get(name)) |path| return iconWidget(look, .{ .file = path }, size_px);
             const image = gtk.imageFromIconName(name);
-            c.gtk_image_set_pixel_size(image, size_px);
+            image.setPixelSize(size_px);
             gtk.addClass(image, css_class.app_icon);
             return gtk.widget(image);
         },
@@ -625,24 +624,24 @@ pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *c.
                 return iconWidget(look, .none, size_px);
             };
             const image = gtk.imageFromPaintable(texture);
-            c.gtk_image_set_pixel_size(image, size_px);
-            gtk.setValign(image, c.GTK_ALIGN_CENTER);
+            image.setPixelSize(size_px);
+            gtk.setValign(image, .center);
             return gtk.widget(image);
         },
         .badge => |badge| return badgeIcon(badge),
         .file => |path| return RowIcons.widget(look, path, size_px),
         .none => {
             const image = gtk.imageFromIconName("application-x-executable");
-            c.gtk_image_set_pixel_size(image, size_px);
+            image.setPixelSize(size_px);
             return gtk.widget(image);
         },
     }
 }
 
 /// A symbolic icon on a tile of the tile's colour, half the icon's size.
-fn tileIcon(tile: @FieldType(item_mod.Icon, "tile"), size_px: c_int) *c.GtkWidget {
+fn tileIcon(tile: @FieldType(item_mod.Icon, "tile"), size_px: c_int) *gtk.Widget {
     const image = gtk.imageFromIconName(tile.name);
-    c.gtk_image_set_pixel_size(image, @divTrunc(size_px, 2) + 2);
+    image.setPixelSize(@divTrunc(size_px, 2) + 2);
     gtk.addClass(image, "tile");
     var class_bytes: [24:0]u8 = undefined;
     const class = std.mem.printSentinel(
@@ -652,14 +651,14 @@ fn tileIcon(tile: @FieldType(item_mod.Icon, "tile"), size_px: c_int) *c.GtkWidge
         0,
     ) catch "tile-gray";
     gtk.addClass(image, class.ptr);
-    gtk.setValign(image, c.GTK_ALIGN_CENTER);
+    gtk.setValign(image, .center);
     return gtk.widget(image);
 }
 
 /// A file extension's text on a tile of the badge's colour.
-fn badgeIcon(badge: @FieldType(item_mod.Icon, "badge")) *c.GtkWidget {
+fn badgeIcon(badge: @FieldType(item_mod.Icon, "badge")) *gtk.Widget {
     const badge_label = label(badge.text, "badge");
-    c.gtk_label_set_xalign(badge_label, 0.5);
+    badge_label.setXalign(0.5);
     var class_bytes: [24:0]u8 = undefined;
     const class = std.mem.printSentinel(
         &class_bytes,
@@ -670,127 +669,22 @@ fn badgeIcon(badge: @FieldType(item_mod.Icon, "badge")) *c.GtkWidget {
     gtk.addClass(badge_label, class.ptr);
     // Longer extensions get a smaller font so the tile keeps its size.
     if (badge.text.len >= 4) gtk.addClass(badge_label, "badge-long");
-    gtk.setValign(badge_label, c.GTK_ALIGN_CENTER);
+    gtk.setValign(badge_label, .center);
     return gtk.widget(badge_label);
 }
 
 // -------------------------------------------------------------- helpers
 
-pub fn connect(
-    instance: anytype,
-    comptime signal: [:0]const u8,
-    handler: anytype,
-    data: ?*anyopaque,
-) void {
-    _ = connectId(instance, signal, handler, data);
-}
-
-pub fn connectId(
-    instance: anytype,
-    comptime signal: [:0]const u8,
-    handler: anytype,
-    data: ?*anyopaque,
-) c_ulong {
-    comptime assertSignalHandler(signal, @TypeOf(handler));
-    return c.g_signal_connect_data(@ptrCast(instance), signal.ptr, @ptrCast(handler), data, null, 0);
-}
-
-fn assertSignalHandler(comptime signal: [:0]const u8, comptime Handler: type) void {
-    const ptr = @typeInfo(Handler);
-    if (ptr != .pointer or ptr.pointer.size != .one) {
-        @compileError("connect handler must be a function pointer");
-    }
-    const child = @typeInfo(ptr.pointer.child);
-    if (child != .@"fn") @compileError("connect handler must point to a function");
-    const fn_info = child.@"fn";
-    if (!std.meta.eql(fn_info.attrs.@"callconv", std.builtin.CallingConvention.c)) {
-        @compileError("connect handler for signal '" ++ signal ++ "' must use callconv(.c)");
-    }
-    const params = fn_info.param_types;
-    if (params.len < 2) @compileError("connect handler must accept instance and user_data");
-    if (@typeInfo(params[0].?) != .pointer) {
-        @compileError("connect handler first parameter must be a pointer");
-    }
-    if (params[params.len - 1].? != ?*anyopaque) {
-        @compileError("connect handler last parameter must be ?*anyopaque");
-    }
-    const ret = fn_info.return_type.?;
-    if (std.mem.eql(u8, signal, "startup") or
-        std.mem.eql(u8, signal, "shutdown") or
-        std.mem.eql(u8, signal, "changed") or
-        std.mem.eql(u8, signal, "after-paint"))
-    {
-        if (params.len != 2 or ret != void) {
-            @compileError("signal '" ++ signal ++ "' requires fn(instance, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "command-line")) {
-        if (params.len != 3 or params[1].? != *c.GApplicationCommandLine or ret != c_int) {
-            @compileError("signal 'command-line' requires fn(instance, *GApplicationCommandLine, ?*anyopaque) c_int");
-        }
-    } else if (std.mem.eql(u8, signal, "row-activated")) {
-        if (params.len != 3 or params[1].? != *c.GtkListBoxRow or ret != void) {
-            @compileError("signal 'row-activated' requires fn(instance, *GtkListBoxRow, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "child-activated")) {
-        if (params.len != 3 or params[1].? != *c.GtkFlowBoxChild or ret != void) {
-            @compileError("signal 'child-activated' requires fn(instance, *GtkFlowBoxChild, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "pressed") or std.mem.eql(u8, signal, "released")) {
-        if (params.len != 5 or
-            params[1].? != c_int or
-            params[2].? != f64 or
-            params[3].? != f64 or
-            ret != void)
-        {
-            @compileError("signal '" ++ signal ++ "' requires fn(instance, c_int, f64, f64, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "key-pressed")) {
-        if (params.len != 5 or
-            params[1].? != c_uint or
-            params[2].? != c_uint or
-            params[3].? != c.GdkModifierType or
-            ret != c.gboolean)
-        {
-            @compileError("signal 'key-pressed' requires fn(instance, c_uint, c_uint, GdkModifierType, ?*anyopaque) gboolean");
-        }
-    } else if (std.mem.eql(u8, signal, "key-released")) {
-        if (params.len != 5 or
-            params[1].? != c_uint or
-            params[2].? != c_uint or
-            params[3].? != c.GdkModifierType or
-            ret != void)
-        {
-            @compileError("signal 'key-released' requires fn(instance, c_uint, c_uint, GdkModifierType, ?*anyopaque) void");
-        }
-    } else if (std.mem.startsWith(u8, signal, "changed::")) {
-        if (params.len != 3 or params[1].? != [*:0]const u8 or ret != void) {
-            @compileError("signal 'changed::*' requires fn(instance, [*:0]const u8, ?*anyopaque) void");
-        }
-    }
-}
-
-test "connect validates handler signatures at comptime" {
-    const dummy_startup = struct {
-        fn cb(_: *c.GtkApplication, _: ?*anyopaque) callconv(.c) void {}
-    }.cb;
-    const dummy_key = struct {
-        fn cb(_: *c.GtkEventControllerKey, _: c_uint, _: c_uint, _: c.GdkModifierType, _: ?*anyopaque) callconv(.c) c.gboolean {
-            return 0;
-        }
-    }.cb;
-    comptime {
-        assertSignalHandler("startup", @TypeOf(&dummy_startup));
-        assertSignalHandler("key-pressed", @TypeOf(&dummy_key));
-    }
-}
+pub const connect = gtk.connect;
+pub const connectId = gtk.connectId;
 
 pub const hbox = gtk.hbox;
 pub const vbox = gtk.vbox;
 
 /// A label aligned to the start, with the CSS class `css`.
-pub fn label(text: [*:0]const u8, css: ?[*:0]const u8) *c.GtkLabel {
+pub fn label(text: [*:0]const u8, css: ?[*:0]const u8) *gtk.Label {
     const label_widget = gtk.label(text);
-    c.gtk_label_set_xalign(label_widget, 0);
+    label_widget.setXalign(0);
     if (css) |class| gtk.addClass(label_widget, class);
     return label_widget;
 }
@@ -802,7 +696,7 @@ pub fn label(text: [*:0]const u8, css: ?[*:0]const u8) *c.GtkLabel {
 pub const row_text_bytes_max = 512;
 
 /// A label for row text, cut to `row_text_bytes_max` bytes on a character boundary.
-fn shortLabel(text: [:0]const u8, css: ?[*:0]const u8) *c.GtkLabel {
+fn shortLabel(text: [:0]const u8, css: ?[*:0]const u8) *gtk.Label {
     if (text.len <= row_text_bytes_max) return label(text, css);
     var shown: [row_text_bytes_max + 1]u8 = undefined;
     const length = core.utf8.floorBoundary(text, row_text_bytes_max);

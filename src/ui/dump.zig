@@ -7,8 +7,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const gtk = @import("gtk");
 const row_list = @import("row_list.zig");
 const search = @import("search.zig");
 const prefs_view = @import("prefs_view.zig");
@@ -83,8 +82,8 @@ fn dumpWindow(ui: *Ui, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print(" prompt={s} placeholder={s}\n", .{ layout.prompt, layout.placeholder });
     if (layout.footer) {
         try writer.print("footer: {s} | {s}\n", .{
-            c.gtk_label_get_text(ui.footer.title),
-            c.gtk_label_get_text(ui.footer.action),
+            ui.footer.title.text().ptr,
+            ui.footer.action.text().ptr,
         });
     }
 }
@@ -134,7 +133,7 @@ fn dumpRows(ui: *Ui, writer: *std.Io.Writer, arena: std.mem.Allocator) std.Io.Wr
 fn dumpDetail(ui: *Ui, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print("detail:\n", .{});
     if (ui.view == .ext) {
-        const text = std.mem.span(c.gtk_label_get_text(ui.detail.text));
+        const text = ui.detail.text.text();
         try writer.print("  text = {s}\n", .{
             text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len],
         });
@@ -144,8 +143,8 @@ fn dumpDetail(ui: *Ui, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         for (detail.meta_lines, detail.meta_keys, detail.meta_values) |line, key, value| {
             if (!gtk.isVisible(line)) continue;
             try writer.print("  {s} = {s}\n", .{
-                c.gtk_label_get_text(key),
-                c.gtk_label_get_text(value),
+                key.text().ptr,
+                value.text().ptr,
             });
         }
     }

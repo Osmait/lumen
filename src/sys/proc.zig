@@ -7,8 +7,6 @@ const os = @import("os");
 
 const log = std.log.scoped(.proc);
 
-pub const warnError = glib.warnError;
-
 /// Longest argv the spawn functions take (the program included).
 pub const argv_max = 32;
 

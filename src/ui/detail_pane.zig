@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const core = @import("core");
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
 const index = @import("index");
@@ -25,16 +25,16 @@ const meta_value_width_chars_max = 30;
 
 /// The selected row's preview, picture and "Information" block.
 pub const DetailPane = struct {
-    box: *c.GtkBox = undefined,
-    text: *c.GtkLabel = undefined,
-    picture: *c.GtkPicture = undefined,
+    box: *gtk.Box = undefined,
+    text: *gtk.Label = undefined,
+    picture: *gtk.Picture = undefined,
     /// The "Information" block under the preview (hidden for extensions).
-    meta: *c.GtkBox = undefined,
+    meta: *gtk.Box = undefined,
     /// One line per label and value pair; extensions show as many as they
     /// give.
-    meta_lines: [item_mod.metadata_max]*c.GtkBox = undefined,
-    meta_keys: [item_mod.metadata_max]*c.GtkLabel = undefined,
-    meta_values: [item_mod.metadata_max]*c.GtkLabel = undefined,
+    meta_lines: [item_mod.metadata_max]*gtk.Box = undefined,
+    meta_keys: [item_mod.metadata_max]*gtk.Label = undefined,
+    meta_values: [item_mod.metadata_max]*gtk.Label = undefined,
     /// The image the picture shows or is loading (see detail_pane.showImage).
     image_path: [std.Io.Dir.max_path_bytes]u8 = undefined,
     image_path_length: usize = 0,
@@ -48,28 +48,24 @@ pub fn buildDetail(ui: *Ui) void {
 
     // The picture shows image previews (files view).
     ui.detail.picture = gtk.picture();
-    c.gtk_picture_set_content_fit(ui.detail.picture, c.GTK_CONTENT_FIT_SCALE_DOWN);
+    ui.detail.picture.setContentFit(.scale_down);
     gtk.setVexpand(ui.detail.picture, true);
     gtk.addClass(ui.detail.picture, "preview");
     gtk.append(ui.detail.box, ui.detail.picture);
 
     const scroller = gtk.scrolledWindow();
-    c.gtk_scrolled_window_set_policy(
-        scroller,
-        c.GTK_POLICY_NEVER,
-        c.GTK_POLICY_AUTOMATIC,
-    );
+    scroller.setPolicy(.never, .automatic);
     gtk.setVexpand(scroller, true);
     ui.detail.text = widgets.label("", "detail-text");
-    c.gtk_label_set_wrap(ui.detail.text, 1);
-    c.gtk_label_set_wrap_mode(ui.detail.text, c.PANGO_WRAP_WORD_CHAR);
+    ui.detail.text.setWrap(true);
+    ui.detail.text.setWrapMode(.word_char);
     // A wrapping GtkLabel asks for its unwrapped width unless told otherwise;
     // this lets the list keep its share of the row.
-    c.gtk_label_set_max_width_chars(ui.detail.text, 1);
+    ui.detail.text.setMaxWidthChars(1);
     gtk.setHexpand(ui.detail.text, true);
-    c.gtk_label_set_yalign(ui.detail.text, 0);
-    gtk.setValign(ui.detail.text, c.GTK_ALIGN_START);
-    c.gtk_scrolled_window_set_child(scroller, gtk.widget(ui.detail.text));
+    ui.detail.text.setYalign(0);
+    gtk.setValign(ui.detail.text, .start);
+    scroller.setChild(gtk.widget(ui.detail.text));
     gtk.append(ui.detail.box, scroller);
 
     const meta = widgets.vbox(4);
@@ -87,10 +83,10 @@ pub fn buildDetail(ui: *Ui) void {
         gtk.setHexpand(spacer, true);
         gtk.append(line, spacer);
         ui.detail.meta_values[i] = widgets.label("", "meta-value");
-        c.gtk_label_set_ellipsize(ui.detail.meta_values[i], c.PANGO_ELLIPSIZE_START);
+        ui.detail.meta_values[i].setEllipsize(.start);
         // The layer surface grows to its content's natural width; a long path
         // here would widen the whole window.
-        c.gtk_label_set_max_width_chars(ui.detail.meta_values[i], meta_value_width_chars_max);
+        ui.detail.meta_values[i].setMaxWidthChars(meta_value_width_chars_max);
         gtk.append(line, ui.detail.meta_values[i]);
         gtk.append(meta, line);
     }
@@ -108,16 +104,13 @@ pub fn prepareFor(detail: *DetailPane, view: Ui.View) void {
         .contents => .{ "Kind", "Matches", "Modified", "Where" },
         else => .{ "Content type", "Characters", "Words", "Copied" },
     };
-    for (detail.meta_keys, keys) |key_label, key| c.gtk_label_set_text(key_label, key);
+    for (detail.meta_keys, keys) |key_label, key| key_label.setText(key);
     // Code previews do not wrap, they clip long lines like an editor: a
     // wrapping GtkLabel makes GTK lay its text out at several widths per frame
     // (~30 ms measured with `lumen --stats`). Clipboard text is prose: wrap.
     const wrap = view == .clipboard or view == .ext;
-    c.gtk_label_set_wrap(detail.text, @intFromBool(wrap));
-    c.gtk_label_set_ellipsize(
-        detail.text,
-        if (wrap) c.PANGO_ELLIPSIZE_NONE else c.PANGO_ELLIPSIZE_END,
-    );
+    detail.text.setWrap(wrap);
+    detail.text.setEllipsize(if (wrap) .none else .end);
     gtk.setVisible(detail.picture, false);
     forgetImage(detail);
     // Only an extension row shows markdown: `showExtDetail` sets it again.
@@ -161,15 +154,14 @@ pub fn showContentDetail(ui: *Ui, item: *const Item) void {
         },
     ) catch return;
     const first_line = if (using_snippet) line else 1;
-    c.gtk_label_set_markup(
-        ui.detail.text,
+    ui.detail.text.setMarkup(
         labels.contextMarkupFrom(arena, text, first_line, line, words, highlight_open).ptr,
     );
 
-    const guessed_type = c.g_content_type_guess(file.path, null, 0, null);
-    defer if (guessed_type) |type_name| c.g_free(type_name);
+    const guessed_type = glib.gio.guessContentType(file.path);
+    defer if (guessed_type) |type_name| type_name.deinit();
     setMeta(&ui.detail, .{
-        labels.kindLabel(arena, file.path, false, guessed_type),
+        labels.kindLabel(arena, file.path, false, if (guessed_type) |t| t.ptr else null),
         item.fact,
         if (item.time_s != 0) labels.formatWhen(arena, item.time_s) else no_value,
         item.where,
@@ -214,16 +206,16 @@ fn showImage(gpa: std.mem.Allocator, detail: *DetailPane, path: [:0]const u8, mt
 fn forgetImage(detail: *DetailPane) void {
     pictures.preview_lane.forget();
     detail.image_path_length = 0;
-    c.gtk_picture_set_paintable(detail.picture, null);
+    detail.picture.setPaintable(null);
 }
 
-fn requestPictureCallback(context: ?*anyopaque, decoded: ?*c.GdkPixbuf, current: bool) void {
+fn requestPictureCallback(context: ?*anyopaque, decoded: ?*gtk.gdk.Pixbuf, current: bool) void {
     const detail: *DetailPane = @ptrCast(@alignCast(context.?));
     if (!current) return;
     const pixbuf = decoded orelse return;
-    const texture = c.gdk_texture_new_for_pixbuf(pixbuf);
-    defer c.g_object_unref(texture);
-    c.gtk_picture_set_paintable(detail.picture, texture);
+    const texture = gtk.gdk.Texture.fromPixbuf(pixbuf);
+    defer texture.unref();
+    detail.picture.setPaintable(texture);
 }
 
 pub fn showFileDetail(ui: *Ui, item: *const Item) void {
@@ -235,13 +227,13 @@ pub fn showFileDetail(ui: *Ui, item: *const Item) void {
     const guessed_type = if (file.is_dir)
         null
     else
-        c.g_content_type_guess(file.path, null, 0, null);
-    defer if (guessed_type) |type_name| c.g_free(type_name);
-    const content_type: [*:0]const u8 = guessed_type orelse mime_directory;
+        glib.gio.guessContentType(file.path);
+    defer if (guessed_type) |type_name| type_name.deinit();
+    const content_type: [*:0]const u8 = if (guessed_type) |t| t.ptr else mime_directory;
 
     // Only regular files: a FIFO named *.png is no picture (and the decoder
     // checks again on the descriptor it reads).
-    const image_type = c.g_content_type_is_a(content_type, mime_image_any) != 0 or
+    const image_type = glib.gio.contentTypeIsA(content_type, mime_image_any) or
         std.mem.startsWith(u8, std.mem.span(content_type), mime_image_prefix);
     // A network or FUSE mount can hang a stat or a read: nothing of the
     // file is looked at, only its name.
@@ -270,10 +262,7 @@ pub fn showFileDetail(ui: *Ui, item: *const Item) void {
             std.mem.findScalar(u8, valid, 0) == null;
         if (text_like) text = labels.firstLines(valid, preview_lines);
     }
-    c.gtk_label_set_text(
-        ui.detail.text,
-        (arena.dupeSentinel(u8, text, 0) catch return).ptr,
-    );
+    ui.detail.text.setText((arena.dupeSentinel(u8, text, 0) catch return).ptr);
 
     const size_text = if (info) |file_info|
         (if (file.is_dir) no_value else labels.formatSize(arena, file_info.size))
@@ -316,17 +305,17 @@ fn showExtDetail(ui: *Ui, item: ?*const Item) void {
     var arena_instance: std.heap.ArenaAllocator = .init(ui.gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    const label: *c.GtkLabel = ui.detail.text;
+    const label: *gtk.Label = ui.detail.text;
     const markup = if (item) |shown| shown.markup else false;
     if (markup) {
         // Markup is shown whole: cutting it could leave a tag open.
-        c.gtk_label_set_markup(label, (arena.dupeSentinel(u8, item.?.detail, 0) catch return).ptr);
+        label.setMarkup((arena.dupeSentinel(u8, item.?.detail, 0) catch return).ptr);
         gtk.addClass(ui.detail.text, markdown_class);
     } else {
         const detail = if (item) |shown| shown.detail else "";
         const cut = core.utf8.floorBoundary(detail, detail_text_bytes_max);
         const clean = core.utf8.sanitizeAlloc(arena, detail[0..cut]) catch return;
-        c.gtk_label_set_text(label, clean.ptr);
+        label.setText(clean.ptr);
         gtk.setClass(ui.detail.text, markdown_class, false);
     }
     const meta = if (item) |shown| shown.meta else &.{};
@@ -335,8 +324,8 @@ fn showExtDetail(ui: *Ui, item: ?*const Item) void {
     for (detail.meta_lines, detail.meta_keys, detail.meta_values, 0..) |line, key, value, i| {
         gtk.setVisible(line, i < meta.len);
         if (i >= meta.len) continue;
-        c.gtk_label_set_text(key, meta[i].label.ptr);
-        c.gtk_label_set_text(value, meta[i].value.ptr);
+        key.setText(meta[i].label.ptr);
+        value.setText(meta[i].value.ptr);
     }
 }
 
@@ -344,7 +333,7 @@ fn showExtDetail(ui: *Ui, item: ?*const Item) void {
 /// Where for files; Content type, Characters, Words, Copied for copies).
 fn setMeta(detail: *DetailPane, values: [item_mod.metadata_max][:0]const u8) void {
     for (detail.meta_values, values) |value_label, value| {
-        c.gtk_label_set_text(value_label, value.ptr);
+        value_label.setText(value.ptr);
     }
 }
 
@@ -358,14 +347,14 @@ pub fn showDetail(ui: *Ui, item: ?*const Item) void {
         };
         gtk.setVisible(ui.detail.picture, false);
         forgetImage(&ui.detail);
-        c.gtk_label_set_text(ui.detail.text, "");
+        ui.detail.text.setText("");
         setMeta(&ui.detail, @splat(""));
         return;
     }
     if (ui.view == .ext) return showExtDetail(ui, item);
     if (ui.view != .clipboard) return;
     const shown = item orelse {
-        c.gtk_label_set_text(ui.detail.text, "");
+        ui.detail.text.setText("");
         setMeta(&ui.detail, @splat(""));
         return;
     };
@@ -379,7 +368,7 @@ pub fn showDetail(ui: *Ui, item: ?*const Item) void {
         shown.detail;
     const cut = core.utf8.floorBoundary(content, detail_text_bytes_max);
     const clean = core.utf8.sanitizeAlloc(arena, content[0..cut]) catch return;
-    c.gtk_label_set_text(ui.detail.text, clean.ptr);
+    ui.detail.text.setText(clean.ptr);
     const character_count = std.unicode.utf8CountCodepoints(content) catch content.len;
     var word_count: usize = 0;
     var words = std.mem.tokenizeAny(u8, content, " \t\r\n");

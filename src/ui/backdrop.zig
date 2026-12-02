@@ -1,36 +1,29 @@
 //! Closing on a click outside: clear full-screen layers under the window,
 //! one per monitor, and the clear part of the window itself.
 
-const c = @import("c");
-const gtk = @import("gtk.zig");
+const gtk = @import("gtk");
 const item_mod = @import("../item.zig");
 const Ui = @import("Ui.zig");
-const widgets = @import("widgets.zig");
 
 /// The backdrops' CSS class and their layer-shell namespace (compositor
 /// rules can match it).
 const backdrop_name = "lumen-backdrop";
 
-pub fn makeBackdrop(ui: *Ui) *c.GtkWindow {
+pub fn makeBackdrop(ui: *Ui) *gtk.Window {
     const window = gtk.plainWindow();
     gtk.addClass(window, backdrop_name);
-    c.gtk_window_set_decorated(window, 0);
-    c.gtk_layer_init_for_window(window);
-    c.gtk_layer_set_layer(window, c.GTK_LAYER_SHELL_LAYER_OVERLAY);
-    c.gtk_layer_set_keyboard_mode(window, c.GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    c.gtk_layer_set_namespace(window, backdrop_name);
-    const edges = [_]c_int{
-        c.GTK_LAYER_SHELL_EDGE_LEFT,
-        c.GTK_LAYER_SHELL_EDGE_RIGHT,
-        c.GTK_LAYER_SHELL_EDGE_TOP,
-        c.GTK_LAYER_SHELL_EDGE_BOTTOM,
-    };
-    for (edges) |edge| c.gtk_layer_set_anchor(window, edge, 1);
+    window.setDecorated(false);
+    gtk.layer_shell.initForWindow(window);
+    gtk.layer_shell.setLayer(window, .overlay);
+    gtk.layer_shell.setKeyboardMode(window, .none);
+    gtk.layer_shell.setNamespace(window, backdrop_name);
+    const edges = [_]gtk.layer_shell.Edge{ .left, .right, .top, .bottom };
+    for (edges) |edge| gtk.layer_shell.setAnchor(window, edge, true);
     // Over the bars too: a click on them closes Lumen as well.
-    c.gtk_layer_set_exclusive_zone(window, -1);
-    const click = c.gtk_gesture_click_new();
-    widgets.connect(click, "pressed", &onBackdropPressed, ui);
-    c.gtk_widget_add_controller(gtk.widget(window), click);
+    gtk.layer_shell.setExclusiveZone(window, -1);
+    const click = gtk.EventController.newClick();
+    gtk.connect(click, "pressed", &onBackdropPressed, ui);
+    gtk.widget(window).addController(click);
     return window;
 }
 
@@ -39,37 +32,35 @@ pub fn makeBackdrop(ui: *Ui) *c.GtkWindow {
 /// each full-screen layer (its surface and renderer) while the user waited.
 pub fn prewarmBackdrops(ui: *Ui) void {
     if (Ui.testMode()) return;
-    const monitors = c.gdk_display_get_monitors(c.gdk_display_get_default() orelse return);
-    const monitor_count = @min(c.g_list_model_get_n_items(monitors), ui.backdrops.len);
+    const display = gtk.gdk.Display.default() orelse return;
+    const monitors = display.monitors();
+    const monitor_count = @min(monitors.len(), ui.backdrops.len);
     for (ui.backdrops[0..monitor_count], 0..) |*slot, i| {
         if (slot.* != null) continue;
-        const item = c.g_list_model_get_item(monitors, @intCast(i)) orelse continue;
-        defer c.g_object_unref(item);
-        // The display's monitor list holds GdkMonitors only.
-        const monitor: *c.GdkMonitor = @ptrCast(item);
+        const monitor = monitors.itemAs(gtk.gdk.Monitor, @intCast(i)) orelse continue;
+        defer monitor.unref();
         const backdrop = makeBackdrop(ui);
         slot.* = backdrop;
-        c.gtk_layer_set_monitor(backdrop, monitor);
-        c.gtk_widget_realize(gtk.widget(backdrop));
+        gtk.layer_shell.setMonitor(backdrop, monitor);
+        gtk.widget(backdrop).realize();
     }
 }
 
 pub fn showBackdrops(ui: *Ui) void {
     if (Ui.testMode()) return;
-    const monitors = c.gdk_display_get_monitors(c.gdk_display_get_default() orelse return);
-    const monitor_count = @min(c.g_list_model_get_n_items(monitors), ui.backdrops.len);
+    const display = gtk.gdk.Display.default() orelse return;
+    const monitors = display.monitors();
+    const monitor_count = @min(monitors.len(), ui.backdrops.len);
     for (&ui.backdrops, 0..) |*slot, i| {
         if (i >= monitor_count) {
             if (slot.*) |backdrop| gtk.setVisible(backdrop, false);
             continue;
         }
-        const item = c.g_list_model_get_item(monitors, @intCast(i)) orelse continue;
-        defer c.g_object_unref(item);
-        // The display's monitor list holds GdkMonitors only.
-        const monitor: *c.GdkMonitor = @ptrCast(item);
+        const monitor = monitors.itemAs(gtk.gdk.Monitor, @intCast(i)) orelse continue;
+        defer monitor.unref();
         const backdrop = slot.* orelse makeBackdrop(ui);
         slot.* = backdrop;
-        c.gtk_layer_set_monitor(backdrop, monitor);
+        gtk.layer_shell.setMonitor(backdrop, monitor);
         gtk.setVisible(backdrop, true);
     }
 }
@@ -81,16 +72,15 @@ pub fn hideBackdrops(ui: *Ui) void {
 /// Whether the window point (x, y) falls on `piece`, when it shows.
 pub fn isOn(ui: *Ui, piece: anytype, x: f64, y: f64) bool {
     const widget = gtk.widget(piece);
-    if (!gtk.isVisible(widget)) return false;
-    var bounds: c.graphene_rect_t = undefined;
-    if (c.gtk_widget_compute_bounds(widget, gtk.widget(ui.window), &bounds) == 0) return false;
+    if (!widget.isVisible()) return false;
+    const bounds = widget.computeBounds(gtk.widget(ui.window)) orelse return false;
     const inside_x = x >= bounds.origin.x and x < bounds.origin.x + bounds.size.width;
     const inside_y = y >= bounds.origin.y and y < bounds.origin.y + bounds.size.height;
     return inside_x and inside_y;
 }
 
 pub fn onWindowPressed(
-    gesture: *c.GtkEventController,
+    gesture: *gtk.EventController,
     _: c_int,
     x: f64,
     y: f64,
@@ -110,7 +100,7 @@ pub fn onWindowPressed(
         if (on_pieces) {
             self.suppress_next_activate = true;
             self.panel.close();
-            _ = c.gtk_gesture_set_state(gesture, c.GTK_EVENT_SEQUENCE_CLAIMED);
+            _ = gesture.setGestureState(.claimed);
             return;
         }
     }
@@ -118,7 +108,7 @@ pub fn onWindowPressed(
 }
 
 pub fn onBackdropPressed(
-    _: *c.GtkEventController,
+    _: *gtk.EventController,
     _: c_int,
     _: f64,
     _: f64,
