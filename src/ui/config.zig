@@ -377,17 +377,16 @@ pub fn watchColorScheme(ui: *Ui) void {
         color_scheme_key,
     ) orelse return;
     ui.appearance.interface_settings = interface_settings;
-    const signal = "changed::" ++ color_scheme_key;
-    ui.appearance.interface_settings_handler = gtk.connectId(
+    ui.appearance.interface_settings_handler = gtk.signal.onSettingChanged(
         interface_settings,
-        signal,
-        &onColorScheme,
+        color_scheme_key,
+        Ui,
         ui,
+        onColorScheme,
     );
 }
 
-fn onColorScheme(_: *glib.Settings, _: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
-    const ui: *Ui = @ptrCast(@alignCast(data));
+fn onColorScheme(ui: *Ui) void {
     if (!std.mem.eql(u8, ui.settings.theme, themes.auto_id)) return;
     applyAppearance(ui, null);
     if (ui.view == .settings or ui.view == .themes) ui.rebuild();

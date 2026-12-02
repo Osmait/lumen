@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const glibc = @import("glibc");
 const index = @import("index");
 const os = @import("os");
 const version = @import("build_options").version;
@@ -104,20 +105,6 @@ pub fn onPainted() void {
     view_stats.rows.add(refresh.rows_ns);
 }
 
-const MallInfo2 = extern struct {
-    arena: usize,
-    ordblks: usize,
-    smblks: usize,
-    hblks: usize,
-    hblkhd: usize,
-    usmblks: usize,
-    fsmblks: usize,
-    uordblks: usize,
-    fordblks: usize,
-    keepcost: usize,
-};
-extern fn mallinfo2() MallInfo2;
-
 const percent = 100;
 const bytes_per_mib = 1 << 20;
 const kib_per_mib = 1 << 10;
@@ -175,7 +162,7 @@ const proc_status_bytes_max = 4096;
 fn reportMemory(writer: *std.Io.Writer) ReportError!void {
     var status_buffer: [proc_status_bytes_max]u8 = undefined;
     const status = os.readHead("/proc/self/status", &status_buffer);
-    const malloc_info = mallinfo2();
+    const malloc_info = glibc.heapStats();
     try writer.print("Memory\n", .{});
     try writer.print(
         "  RSS {d:.1} MB (anon {d:.1}, files {d:.1}, shmem {d:.1})   peak {d:.1} MB   threads {s}\n",
@@ -191,9 +178,9 @@ fn reportMemory(writer: *std.Io.Writer) ReportError!void {
     try writer.print(
         "  heap: in use {d:.1} MB, free but kept by malloc {d:.1} MB, mmap'd blocks {d:.1} MB\n\n",
         .{
-            mbFromBytes(malloc_info.uordblks),
-            mbFromBytes(malloc_info.fordblks),
-            mbFromBytes(malloc_info.hblkhd),
+            mbFromBytes(malloc_info.in_use_bytes),
+            mbFromBytes(malloc_info.free_kept_bytes),
+            mbFromBytes(malloc_info.mmap_bytes),
         },
     );
 }

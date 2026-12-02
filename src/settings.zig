@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const glibc = @import("glibc");
 const sys = @import("os");
 const Kind = core.file_kind.Kind;
 const assert = std.debug.assert;
@@ -1139,7 +1140,7 @@ pub const Settings = struct {
         // Written where a link points: the rename of the atomic write
         // replaced the link itself, and a settings.conf kept in a dotfiles
         // repository (stow, home-manager) silently became a copy.
-        var target_buffer: [std.c.PATH_MAX:0]u8 = undefined;
+        var target_buffer: [glibc.path_max:0]u8 = undefined;
         const target = linkTarget(path, &target_buffer) orelse path;
         try sys.writeFileAtomic(target, output.written());
     }
@@ -1147,15 +1148,14 @@ pub const Settings = struct {
     /// What `path` resolves to when it is a symbolic link to an existing
     /// file, in `buffer`; null when it is not a link (or a dangling one,
     /// written over as before).
-    fn linkTarget(path: [:0]const u8, buffer: *[std.c.PATH_MAX:0]u8) ?[:0]const u8 {
+    fn linkTarget(path: [:0]const u8, buffer: *[glibc.path_max:0]u8) ?[:0]const u8 {
         var stx: std.os.linux.Statx = undefined;
         const linux = std.os.linux;
         const no_follow = linux.AT.SYMLINK_NOFOLLOW;
         const result = linux.statx(linux.AT.FDCWD, path, no_follow, .{ .TYPE = true }, &stx);
         if (linux.errno(result) != .SUCCESS) return null;
         if (stx.mode & linux.S.IFMT != linux.S.IFLNK) return null;
-        const resolved = std.c.realpath(path, buffer) orelse return null;
-        return std.mem.span(resolved);
+        return glibc.realpath(path, buffer);
     }
 
     pub const Check = enum { ok, unknown_key, bad_value };

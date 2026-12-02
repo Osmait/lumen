@@ -10,7 +10,7 @@ const row_list = @import("row_list.zig");
 const Ui = @import("Ui.zig");
 
 /// Synthetic / test key handling (`lumen --key`).
-pub fn handleKey(ui: *Ui, keyval: c_uint, state: glib.keys.ModifierType) glib.gboolean {
+pub fn handleKey(ui: *Ui, keyval: c_uint, state: glib.keys.ModifierType) bool {
     return handleKeyEvent(ui, keyval, state, false);
 }
 
@@ -21,7 +21,7 @@ pub fn handleKeyEvent(
     keyval: c_uint,
     state: glib.keys.ModifierType,
     from_keyboard: bool,
-) glib.gboolean {
+) bool {
     ui.suppress_next_activate = false;
     const key: KeyPress = .decode(keyval, state, .{ .panel_open = ui.panel.isOpen() });
     const previous_keyval = ui.active_keyboard_keyval;
@@ -30,25 +30,25 @@ pub fn handleKeyEvent(
 
     if (ui.panel.isOpen()) {
         panelKey(ui, key);
-        return 1;
+        return true;
     }
     if (key.keyval == glib.keys.key.Escape) {
         escape(ui);
-        return 1;
+        return true;
     }
-    if (move(ui, key)) return 1;
+    if (move(ui, key)) return true;
     if (key.ctrl and key.keyval == glib.keys.key.k) {
         ui.openPanel();
-        return 1;
+        return true;
     }
     // In dmenu, Ctrl+Enter (or Enter when no row matches) answers with the
     // typed text instead of a row.
     if (key.enter and ui.view == .dmenu and (key.ctrl or ui.selectedItem() == null)) {
         Ui.dmenu.chooseTyped(ui);
-        return 1;
+        return true;
     }
     if (key.enter) {
-        const item = ui.selectedItem() orelse return 1;
+        const item = ui.selectedItem() orelse return true;
         const actions = item_mod.actionsFor(item);
         assert(actions.len > 0);
         if (key.ctrl and actions.len > 1) {
@@ -56,32 +56,32 @@ pub fn handleKeyEvent(
         } else {
             ui.performEntry(actions[0]);
         }
-        return 1;
+        return true;
     }
     // Text selected in the search bar: Ctrl+X cuts it, as in any text
     // field, instead of trashing the selected file (MYP-567).
-    if (editsSelection(ui, key)) return 0;
-    if (itemShortcut(ui, key)) return 1;
+    if (editsSelection(ui, key)) return false;
+    if (itemShortcut(ui, key)) return true;
     if (key.keyval == glib.keys.key.BackSpace) {
         const query_empty = ui.query().len == 0;
         switch (backspaceAction(ui.view, query_empty, &ui.backspace_guard, from_keyboard)) {
             .type => {},
-            .swallow => return 1,
+            .swallow => return true,
             .go_back => {
                 ui.goBack();
                 // The new view cleared the guard: the repeats of this press
                 // must neither go back again nor edit its query (MYP-535).
                 if (from_keyboard) ui.backspace_guard = .went_back;
-                return 1;
+                return true;
             },
         }
     }
     // Then the keymaps from init.lua and extensions. Not in dmenu: opening
     // another view answers the script with nothing and leaves the launcher
     // open (MYP-596).
-    if (ui.view != .dmenu and Ui.ext_view.keymap(ui, keyval, state)) return 1;
-    if (typeAltChord(ui, keyval, state)) return 1;
-    return 0;
+    if (ui.view != .dmenu and Ui.ext_view.keymap(ui, keyval, state)) return true;
+    if (typeAltChord(ui, keyval, state)) return true;
+    return false;
 }
 
 pub fn handleKeyReleased(ui: *Ui, keyval: c_uint) void {

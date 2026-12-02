@@ -14,6 +14,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
+const glibc = @import("glibc");
 const glib = @import("glib");
 const gtk = @import("gtk");
 const Db = @import("sys/Db.zig");
@@ -72,7 +73,7 @@ const ClipboardWatcher = struct {
     /// Null when no watcher runs.
     pid: ?glib.Pid = null,
     started_ns: u64 = 0,
-    backoff_ms: c_uint = backoff_ms_min,
+    backoff_ms: u32 = backoff_ms_min,
 
     /// 1, 2, 4... up to 60 s, so a permanent failure does not spin.
     const backoff_ms_min = 1000;
@@ -89,11 +90,6 @@ const ClipboardWatcher = struct {
 /// stack outlives the GTK main loop).
 const Start = struct { gpa: std.mem.Allocator, io: std.Io };
 
-extern fn mallopt(parameter: c_int, value: c_int) c_int;
-const M_MMAP_THRESHOLD: c_int = -3;
-const M_ARENA_MAX: c_int = -8;
-/// Blocks this large or larger come from mmap and go back on free (see
-/// `main`).
 const mmap_threshold_bytes = 256 << 10;
 /// glibc makes one arena per thread by default; fewer fragment less.
 const malloc_arenas_max = 4;
@@ -110,8 +106,7 @@ pub fn main(init: std.process.Init) !void {
     // heap and is never returned (measured: 133 MB free but kept). A fixed
     // threshold keeps big buffers in mmap, released on free. Fewer arenas
     // (one per thread by default, 24 threads here) fragment less.
-    _ = mallopt(M_MMAP_THRESHOLD, mmap_threshold_bytes);
-    _ = mallopt(M_ARENA_MAX, malloc_arenas_max);
+    glibc.tuneAllocator(mmap_threshold_bytes, malloc_arenas_max);
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     defer argv.deinit(init.gpa);
     var arguments_iterator = init.minimal.args.iterate();
@@ -144,13 +139,13 @@ pub fn main(init: std.process.Init) !void {
     // usage was printed, a daemon nobody asked for.
     const request = parseRequest(arg_slices) orelse {
         printToStderr(init.io, cli.usage);
-        std.process.exit(@intCast(status_usage));
+        std.process.exit(status_usage);
     };
     if (request == .now) switch (request.now) {
         .version => return printToStdout(init.io, version_line),
         .clip_store => {
             printToStderr(init.io, cli.usage);
-            std.process.exit(@intCast(status_usage));
+            std.process.exit(status_usage);
         },
         else => {},
     };
@@ -187,16 +182,12 @@ pub fn main(init: std.process.Init) !void {
     else
         std.heap.c_allocator;
     var start: Start = .{ .gpa = gpa, .io = init.io };
-    Ui.connect(gtk_app, "startup", &startupCallback, &start);
-    Ui.connect(gtk_app, "command-line", &commandLineCallback, null);
-    Ui.connect(gtk_app, "shutdown", &shutdownCallback, null);
+    gtk.signal.onStartup(gtk_app, Start, &start, startupCallback);
+    gtk.signal.onCommandLine(gtk_app, commandLineCallback);
+    gtk.signal.onShutdown(gtk_app, shutdownCallback);
 
     if (client_only and !daemonIsRunning()) std.process.fatal("lumen is not running", .{});
-    const argc = std.math.cast(c_int, argv.items.len) orelse {
-        std.process.fatal("too many arguments", .{});
-    };
-    const status = app.run(argc, @ptrCast(argv.items.ptr));
-    std.process.exit(std.math.cast(u8, status) orelse 1);
+    std.process.exit(app.run(argv.items));
 }
 
 /// Registers with the bus as a launcher: true when another instance (the
@@ -250,9 +241,8 @@ fn printToStderr(io: std.Io, text: []const u8) void {
 const test_instance_lifetime_s = 300;
 
 /// Runs once, in the primary instance.
-fn startupCallback(gtk_app: *gtk.Application, data: ?*anyopaque) callconv(.c) void {
+fn startupCallback(gtk_app: *gtk.Application, start: *Start) void {
     os.assertMainThread();
-    const start: *const Start = @ptrCast(@alignCast(data.?));
     assert(daemon.ui == null);
     // Registering on the session bus opened GDBus, which set SIGPIPE to
     // SIG_IGN: the programs started next (GLib's spawns too) would inherit
@@ -385,13 +375,8 @@ const Reply = union(enum) {
 
 /// Every invocation through GApplication (the first one, and those `lumen`
 /// hands to lumen-gtk) lands here.
-fn commandLineCallback(
-    _: *glib.Application,
-    raw_command_line: *glib.CommandLineRaw,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
+fn commandLineCallback(command_line: glib.CommandLine) u8 {
     os.assertMainThread();
-    const command_line = glib.CommandLine.fromPtr(raw_command_line);
     const args = command_line.arguments();
     defer args.deinit();
     const argv = args.slice();
@@ -419,20 +404,19 @@ fn socketCallback(
     stderr: *std.Io.Writer,
 ) u8 {
     os.assertMainThread();
-    const status = run(
+    return run(
         arguments,
         &.{ .socket = .{ .stdout = stdout, .stderr = stderr, .payload = payload } },
     );
-    return std.math.cast(u8, status) orelse 1;
 }
 
-const status_ok: c_int = 0;
-const status_failed: c_int = 1;
-const status_usage: c_int = 2;
+const status_ok: u8 = 0;
+const status_failed: u8 = 1;
+const status_usage: u8 = 2;
 /// --dmenu and extension jobs answer when they finish, through the
 /// GApplicationCommandLine that lumen-gtk holds open; its exit status is
 /// set then.
-const status_answered_later: c_int = 1;
+const status_answered_later: u8 = 1;
 
 /// What one invocation asks for, parsed and checked before anything runs.
 const Request = union(enum) {
@@ -543,7 +527,7 @@ fn parseRequest(arguments: []const [:0]const u8) ?Request {
     return .{ .window = window };
 }
 
-fn run(arguments: []const [:0]const u8, reply: *const Reply) c_int {
+fn run(arguments: []const [:0]const u8, reply: *const Reply) u8 {
     const request = parseRequest(arguments) orelse return usage(reply);
     return switch (request) {
         .now => |now| runNow(now, reply),
@@ -551,7 +535,7 @@ fn run(arguments: []const [:0]const u8, reply: *const Reply) c_int {
     };
 }
 
-fn runNow(now: Request.Now, reply: *const Reply) c_int {
+fn runNow(now: Request.Now, reply: *const Reply) u8 {
     switch (now) {
         .help => return printed(reply.print(cli.usage)),
         .version => return printed(reply.print(version_line)),
@@ -593,11 +577,11 @@ fn runNow(now: Request.Now, reply: *const Reply) c_int {
     }
 }
 
-fn printed(ok: bool) c_int {
+fn printed(ok: bool) u8 {
     return if (ok) status_ok else status_failed;
 }
 
-fn runWindow(window: Request.Window, reply: *const Reply) c_int {
+fn runWindow(window: Request.Window, reply: *const Reply) u8 {
     const ui = readyUi() orelse return status_failed;
     if (window.extension_job != null or window.dmenu) {
         const command_line = reply.commandLine() orelse {
@@ -651,12 +635,12 @@ fn runWindow(window: Request.Window, reply: *const Reply) c_int {
     return status_ok;
 }
 
-fn usage(reply: *const Reply) c_int {
+fn usage(reply: *const Reply) u8 {
     reply.printErr(cli.usage);
     return status_usage;
 }
 
-fn shutdownCallback(_: *gtk.Application, _: ?*anyopaque) callconv(.c) void {
+fn shutdownCallback() void {
     os.assertMainThread();
     daemon.shutting_down.store(true, .release);
     // The socket, and the clients still connected to it.
@@ -784,10 +768,10 @@ fn startClipboardWatcher() void {
     // The child checks it is still ours once the death signal is armed.
     const parent_pid: usize = @intCast(std.os.linux.getpid());
     const pid = glib.spawn.spawnAsyncWithSetup(
-        @ptrCast(&argv),
+        &argv,
         .{ .search_path = true, .do_not_reap_child = true },
-        &dieWithParent,
-        @ptrFromInt(parent_pid),
+        dieWithParent,
+        parent_pid,
         .main,
         "clipboard watcher",
     ) orelse return;
@@ -806,7 +790,7 @@ fn clipboardClientPath(path_buffer: []u8, self_exe: [*:0]const u8) [*:0]const u8
     return client.ptr;
 }
 
-fn clipboardWatcherExitCallback(pid: glib.Pid, status: c_int) void {
+fn clipboardWatcherExitCallback(pid: glib.Pid, status: i32) void {
     glib.spawn.closePid(pid);
     const watcher = &daemon.clipboard_watcher;
     if (watcher.pid == pid) watcher.pid = null;
@@ -858,9 +842,9 @@ fn settingsChangedCallback() void {
 /// after prctl: a daemon that died before it left the watcher an orphan,
 /// next to the one the following daemon starts (MYP-464). Its parent is
 /// then another process, and the child goes instead.
-fn dieWithParent(parent_pid: ?*anyopaque) callconv(.c) void {
+fn dieWithParent(expected_parent_pid: usize) void {
     glib.spawn.setParentDeathSignalTerm();
-    const expected: std.os.linux.pid_t = @intCast(@intFromPtr(parent_pid));
+    const expected: std.os.linux.pid_t = @intCast(expected_parent_pid);
     if (std.os.linux.getppid() != expected) std.os.linux.exit_group(1);
 }
 
@@ -1049,14 +1033,14 @@ test "the views the usage lists open" {
 
 /// The wait status of `/bin/sh -c "exit 0"` run with `dieWithParent`
 /// expecting `parent_pid`.
-fn spawnStatusExpecting(parent_pid: usize) !c_int {
+fn spawnStatusExpecting(parent_pid: usize) !i32 {
     var argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "exit 0" };
-    return glib.spawn.spawnSync(@ptrCast(&argv), &dieWithParent, @ptrFromInt(parent_pid));
+    return glib.spawn.spawnSync(&argv, dieWithParent, parent_pid);
 }
 
 test "a watcher whose parent is not the daemon that started it goes (MYP-464)" {
     const ours: usize = @intCast(std.os.linux.getpid());
-    try std.testing.expectEqual(@as(c_int, 0), try spawnStatusExpecting(ours));
+    try std.testing.expectEqual(@as(i32, 0), try spawnStatusExpecting(ours));
     // As if the daemon had died before prctl: the child exits before exec.
     try std.testing.expect(try spawnStatusExpecting(ours + 1) != 0);
 }

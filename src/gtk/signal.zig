@@ -1,128 +1,251 @@
-//! Comptime-checked GObject/GTK4 signal connection helpers.
+//! Typed GTK4/GObject signal connectors that hide C ABI callbacks (`callconv(.c)`
+//! and opaque user-data pointers) behind comptime-generated trampolines.
 
 const std = @import("std");
 const glib = @import("glib");
 const gdk = @import("gdk.zig");
 const widgets = @import("widgets.zig");
 
-pub fn connect(
-    instance: anytype,
-    comptime signal: [:0]const u8,
-    handler: anytype,
-    data: ?*anyopaque,
+pub fn onStartup(
+    app: *widgets.Application,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*widgets.Application, *T) void,
 ) void {
-    _ = connectId(instance, signal, handler, data);
+    const Trampoline = struct {
+        fn call(raw_app: *widgets.Application, data: ?*anyopaque) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(raw_app, typed);
+        }
+    };
+    _ = glib.object.connectData(app, "startup", &Trampoline.call, ctx);
 }
 
-pub fn connectId(
+pub fn onShutdown(
+    app: *widgets.Application,
+    comptime handler: fn () void,
+) void {
+    const Trampoline = struct {
+        fn call(_: *widgets.Application, _: ?*anyopaque) callconv(.c) void {
+            handler();
+        }
+    };
+    _ = glib.object.connectData(app, "shutdown", &Trampoline.call, null);
+}
+
+pub fn onCommandLine(
+    app: *widgets.Application,
+    comptime handler: fn (glib.CommandLine) u8,
+) void {
+    const Trampoline = struct {
+        fn call(
+            _: *glib.Application,
+            raw_cmd: *glib.CommandLineRaw,
+            _: ?*anyopaque,
+        ) callconv(.c) c_int {
+            return handler(glib.CommandLine.fromPtr(raw_cmd));
+        }
+    };
+    _ = glib.object.connectData(app, "command-line", &Trampoline.call, null);
+}
+
+pub fn onChanged(
     instance: anytype,
-    comptime signal: [:0]const u8,
-    handler: anytype,
-    data: ?*anyopaque,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*T) void,
 ) glib.SignalId {
-    comptime assertSignalHandler(signal, @TypeOf(handler));
-    return glib.object.connectData(instance, signal.ptr, @ptrCast(handler), data);
+    const Trampoline = struct {
+        fn call(_: *anyopaque, data: ?*anyopaque) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(typed);
+        }
+    };
+    return glib.object.connectData(instance, "changed", &Trampoline.call, ctx);
 }
 
-fn assertSignalHandler(comptime signal: [:0]const u8, comptime Handler: type) void {
-    const ptr = @typeInfo(Handler);
-    if (ptr != .pointer or ptr.pointer.size != .one) {
-        @compileError("connect handler must be a function pointer");
-    }
-    const child = @typeInfo(ptr.pointer.child);
-    if (child != .@"fn") @compileError("connect handler must point to a function");
-    const fn_info = child.@"fn";
-    if (!std.meta.eql(fn_info.attrs.@"callconv", std.builtin.CallingConvention.c)) {
-        @compileError("connect handler for signal '" ++ signal ++ "' must use callconv(.c)");
-    }
-    const params = fn_info.param_types;
-    if (params.len < 2) @compileError("connect handler must accept instance and user_data");
-    if (@typeInfo(params[0].?) != .pointer) {
-        @compileError("connect handler first parameter must be a pointer");
-    }
-    if (params[params.len - 1].? != ?*anyopaque) {
-        @compileError("connect handler last parameter must be ?*anyopaque");
-    }
-    const ret = fn_info.return_type.?;
-    if (std.mem.eql(u8, signal, "startup") or
-        std.mem.eql(u8, signal, "shutdown") or
-        std.mem.eql(u8, signal, "changed") or
-        std.mem.eql(u8, signal, "after-paint"))
-    {
-        if (params.len != 2 or ret != void) {
-            @compileError("signal '" ++ signal ++ "' requires fn(instance, ?*anyopaque) void");
+pub fn onSettingChanged(
+    settings: *glib.Settings,
+    comptime key: [:0]const u8,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*T) void,
+) glib.SignalId {
+    const Trampoline = struct {
+        fn call(_: *glib.Settings, _: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(typed);
         }
-    } else if (std.mem.eql(u8, signal, "command-line")) {
-        if (params.len != 3 or params[1].? != *glib.CommandLineRaw or ret != c_int) {
-            @compileError("signal 'command-line' requires fn(instance, *glib.CommandLineRaw, ?*anyopaque) c_int");
-        }
-    } else if (std.mem.eql(u8, signal, "row-activated")) {
-        if (params.len != 3 or params[1].? != *widgets.ListBoxRow or ret != void) {
-            @compileError("signal 'row-activated' requires fn(instance, *gtk.ListBoxRow, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "child-activated")) {
-        if (params.len != 3 or params[1].? != *widgets.FlowBoxChild or ret != void) {
-            @compileError("signal 'child-activated' requires fn(instance, *gtk.FlowBoxChild, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "pressed") or std.mem.eql(u8, signal, "released")) {
-        if (params.len != 5 or
-            params[1].? != c_int or
-            params[2].? != f64 or
-            params[3].? != f64 or
-            ret != void)
-        {
-            @compileError("signal '" ++ signal ++ "' requires fn(instance, c_int, f64, f64, ?*anyopaque) void");
-        }
-    } else if (std.mem.eql(u8, signal, "key-pressed")) {
-        if (params.len != 5 or
-            params[1].? != c_uint or
-            params[2].? != c_uint or
-            params[3].? != gdk.ModifierType or
-            ret != glib.gboolean)
-        {
-            @compileError("signal 'key-pressed' requires fn(instance, c_uint, c_uint, gdk.ModifierType, ?*anyopaque) glib.gboolean");
-        }
-    } else if (std.mem.eql(u8, signal, "key-released")) {
-        if (params.len != 5 or
-            params[1].? != c_uint or
-            params[2].? != c_uint or
-            params[3].? != gdk.ModifierType or
-            ret != void)
-        {
-            @compileError("signal 'key-released' requires fn(instance, c_uint, c_uint, gdk.ModifierType, ?*anyopaque) void");
-        }
-    } else if (std.mem.startsWith(u8, signal, "changed::")) {
-        if (params.len != 3 or params[1].? != [*:0]const u8 or ret != void) {
-            @compileError("signal 'changed::*' requires fn(instance, [*:0]const u8, ?*anyopaque) void");
-        }
-    }
+    };
+    return glib.object.connectData(settings, ("changed::" ++ key).ptr, &Trampoline.call, ctx);
 }
 
-test "connect validates handler signatures at comptime" {
-    const dummy_startup = struct {
-        fn cb(_: *widgets.Application, _: ?*anyopaque) callconv(.c) void {}
-    }.cb;
-    const dummy_key = struct {
-        fn cb(_: *widgets.EventControllerKey, _: c_uint, _: c_uint, _: gdk.ModifierType, _: ?*anyopaque) callconv(.c) glib.gboolean {
+pub fn onAfterPaint(
+    clock: *gdk.FrameClock,
+    comptime handler: fn () void,
+) void {
+    const Trampoline = struct {
+        fn call(_: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) void {
+            handler();
+        }
+    };
+    _ = glib.object.connectData(clock, "after-paint", &Trampoline.call, null);
+}
+
+pub fn onRowActivated(
+    list: *widgets.ListBox,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*widgets.ListBoxRow, *T) void,
+) void {
+    const Trampoline = struct {
+        fn call(_: *widgets.ListBox, row: *widgets.ListBoxRow, data: ?*anyopaque) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(row, typed);
+        }
+    };
+    _ = glib.object.connectData(list, "row-activated", &Trampoline.call, ctx);
+}
+
+pub fn onChildActivated(
+    grid: *widgets.FlowBox,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*widgets.FlowBoxChild, *T) void,
+) void {
+    const Trampoline = struct {
+        fn call(_: *widgets.FlowBox, child: *widgets.FlowBoxChild, data: ?*anyopaque) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(child, typed);
+        }
+    };
+    _ = glib.object.connectData(grid, "child-activated", &Trampoline.call, ctx);
+}
+
+pub fn onPressed(
+    gesture: *widgets.EventController,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*widgets.EventController, f64, f64, *T) void,
+) void {
+    const Trampoline = struct {
+        fn call(
+            ctrl: *widgets.EventController,
+            _: c_int,
+            x: f64,
+            y: f64,
+            data: ?*anyopaque,
+        ) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(ctrl, x, y, typed);
+        }
+    };
+    _ = glib.object.connectData(gesture, "pressed", &Trampoline.call, ctx);
+}
+
+pub fn onReleased(
+    gesture: *widgets.EventController,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (*widgets.EventController, f64, f64, *T) void,
+) void {
+    const Trampoline = struct {
+        fn call(
+            ctrl: *widgets.EventController,
+            _: c_int,
+            x: f64,
+            y: f64,
+            data: ?*anyopaque,
+        ) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(ctrl, x, y, typed);
+        }
+    };
+    _ = glib.object.connectData(gesture, "released", &Trampoline.call, ctx);
+}
+
+pub fn onKeyPressed(
+    keys: *widgets.EventController,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (c_uint, c_uint, gdk.ModifierType, *T) bool,
+) void {
+    const Trampoline = struct {
+        fn call(
+            _: *widgets.EventControllerKey,
+            keyval: c_uint,
+            keycode: c_uint,
+            state: gdk.ModifierType,
+            data: ?*anyopaque,
+        ) callconv(.c) glib.gboolean {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            return @intFromBool(handler(keyval, keycode, state, typed));
+        }
+    };
+    _ = glib.object.connectData(keys, "key-pressed", &Trampoline.call, ctx);
+}
+
+pub fn onKeyReleased(
+    keys: *widgets.EventController,
+    comptime T: type,
+    ctx: *T,
+    comptime handler: fn (c_uint, c_uint, gdk.ModifierType, *T) void,
+) void {
+    const Trampoline = struct {
+        fn call(
+            _: *widgets.EventControllerKey,
+            keyval: c_uint,
+            keycode: c_uint,
+            state: gdk.ModifierType,
+            data: ?*anyopaque,
+        ) callconv(.c) void {
+            const typed: *T = @ptrCast(@alignCast(data.?));
+            handler(keyval, keycode, state, typed);
+        }
+    };
+    _ = glib.object.connectData(keys, "key-released", &Trampoline.call, ctx);
+}
+
+test "signal connectors compile with pure Zig handlers" {
+    const State = struct {
+        fn startup(_: *widgets.Application, _: *@This()) void {}
+        fn shutdown() void {}
+        fn cmd(_: glib.CommandLine) u8 {
             return 0;
         }
-    }.cb;
-    const dummy_cmd = struct {
-        fn cb(_: *glib.Application, _: *glib.CommandLineRaw, _: ?*anyopaque) callconv(.c) c_int {
-            return 0;
+        fn changed(_: *@This()) void {}
+        fn afterPaint() void {}
+        fn rowActivated(_: *widgets.ListBoxRow, _: *@This()) void {}
+        fn childActivated(_: *widgets.FlowBoxChild, _: *@This()) void {}
+        fn click(_: *widgets.EventController, _: f64, _: f64, _: *@This()) void {}
+        fn keyPressed(_: c_uint, _: c_uint, _: gdk.ModifierType, _: *@This()) bool {
+            return false;
         }
-    }.cb;
-    const dummy_row = struct {
-        fn cb(_: *widgets.ListBox, _: *widgets.ListBoxRow, _: ?*anyopaque) callconv(.c) void {}
-    }.cb;
-    const dummy_changed_key = struct {
-        fn cb(_: *glib.Settings, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {}
-    }.cb;
+        fn keyReleased(_: c_uint, _: c_uint, _: gdk.ModifierType, _: *@This()) void {}
+    };
+    const T = State;
+    _ = @TypeOf(&onStartup);
+    _ = @TypeOf(&onShutdown);
+    _ = @TypeOf(&onCommandLine);
+    _ = @TypeOf(&onChanged);
+    _ = @TypeOf(&onSettingChanged);
+    _ = @TypeOf(&onAfterPaint);
+    _ = @TypeOf(&onRowActivated);
+    _ = @TypeOf(&onChildActivated);
+    _ = @TypeOf(&onPressed);
+    _ = @TypeOf(&onReleased);
+    _ = @TypeOf(&onKeyPressed);
+    _ = @TypeOf(&onKeyReleased);
     comptime {
-        assertSignalHandler("startup", @TypeOf(&dummy_startup));
-        assertSignalHandler("key-pressed", @TypeOf(&dummy_key));
-        assertSignalHandler("command-line", @TypeOf(&dummy_cmd));
-        assertSignalHandler("row-activated", @TypeOf(&dummy_row));
-        assertSignalHandler("changed::color-scheme", @TypeOf(&dummy_changed_key));
+        std.debug.assert(@TypeOf(T.startup) == fn (*widgets.Application, *T) void);
+        std.debug.assert(@TypeOf(T.shutdown) == fn () void);
+        std.debug.assert(@TypeOf(T.cmd) == fn (glib.CommandLine) u8);
+        std.debug.assert(@TypeOf(T.changed) == fn (*T) void);
+        std.debug.assert(@TypeOf(T.afterPaint) == fn () void);
+        std.debug.assert(@TypeOf(T.rowActivated) == fn (*widgets.ListBoxRow, *T) void);
+        std.debug.assert(@TypeOf(T.childActivated) == fn (*widgets.FlowBoxChild, *T) void);
+        std.debug.assert(@TypeOf(T.click) == fn (*widgets.EventController, f64, f64, *T) void);
+        std.debug.assert(@TypeOf(T.keyPressed) == fn (c_uint, c_uint, gdk.ModifierType, *T) bool);
+        std.debug.assert(@TypeOf(T.keyReleased) == fn (c_uint, c_uint, gdk.ModifierType, *T) void);
     }
 }

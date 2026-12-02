@@ -167,11 +167,11 @@ pub fn addUnixSignal(signal: Signal, comptime callback: fn () Control) Source {
 
 pub fn addChildWatch(
     pid: spawn.Pid,
-    comptime callback: fn (spawn.Pid, c_int) void,
+    comptime callback: fn (spawn.Pid, i32) void,
 ) Source {
     const Trampoline = struct {
         fn call(child_pid: spawn.Pid, status: c_int, _: ?*anyopaque) callconv(.c) void {
-            callback(child_pid, status);
+            callback(child_pid, @intCast(status));
         }
     };
     return .{ .id = c.g_child_watch_add(pid, &Trampoline.call, null) };
