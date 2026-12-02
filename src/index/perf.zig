@@ -539,7 +539,7 @@ fn luaPatterns(gpa: std.mem.Allocator) !void {
     std.debug.print("lua (extensions)\n", .{});
     var budget: lua.Budget = .{ .bytes_max = 64 << 20 };
     const L = lua.newState(&budget) orelse return error.OutOfMemory;
-    defer lua.c.lua_close(L);
+    defer lua.close(L);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const Run = struct {
@@ -552,10 +552,7 @@ fn luaPatterns(gpa: std.mem.Allocator) !void {
         }
 
         fn call(state: *lua.State, run: *@This()) void {
-            if (lua.c.luaL_loadstring(state, run.code.ptr) != lua.c.LUA_OK) {
-                _ = lua.c.lua_error(state);
-            }
-            lua.c.lua_callk(state, 0, 0, 0, null);
+            lua.runString(state, run.code);
         }
 
         fn timed(run: *@This()) !void {

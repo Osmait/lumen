@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const lua = @import("lua.zig");
-const c = lua.c;
+const c = @import("lua");
 
 const depth_max = 200;
 

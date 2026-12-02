@@ -250,21 +250,12 @@ pub const LoadContext = struct {
         switch (context.code) {
             // Read in blocks that check the deadline: the parser runs in C.
             .file => |path| lua.loadFile(L, path),
-            .built_in => |built_in| {
-                const loaded = lua.c.luaL_loadbufferx(
-                    L,
-                    built_in.lua.ptr,
-                    built_in.lua.len,
-                    built_in.name.ptr,
-                    "t",
-                );
-                if (loaded != lua.c.LUA_OK) _ = lua.c.lua_error(L);
-            },
+            .built_in => |built_in| lua.loadText(L, built_in.lua, built_in.name),
         }
-        lua.c.lua_callk(L, 0, 1, 0, null);
-        switch (lua.c.lua_type(L, -1)) {
-            lua.c.LUA_TNIL => {},
-            lua.c.LUA_TTABLE => spec.parseExtension(L, context, lua.absIndex(L, -1)),
+        lua.call(L, 0, 1);
+        switch (lua.typeOf(L, -1)) {
+            .nil => {},
+            .table => spec.parseExtension(L, context, lua.absIndex(L, -1)),
             else => {
                 const type_name = lua.typeName(L, -1);
                 lua.raise(

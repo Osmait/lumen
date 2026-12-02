@@ -25,7 +25,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-pub const c = @import("lua");
+const c = @import("lua");
 const os = @import("os");
 const assert = std.debug.assert;
 
@@ -34,6 +34,21 @@ comptime {
 }
 
 pub const State = c.lua_State;
+
+pub const Type = enum(c_int) {
+    none = c.LUA_TNONE,
+    nil = c.LUA_TNIL,
+    boolean = c.LUA_TBOOLEAN,
+    lightuserdata = c.LUA_TLIGHTUSERDATA,
+    number = c.LUA_TNUMBER,
+    string = c.LUA_TSTRING,
+    table = c.LUA_TTABLE,
+    function = c.LUA_TFUNCTION,
+    userdata = c.LUA_TUSERDATA,
+    thread = c.LUA_TTHREAD,
+};
+
+pub const registry_index: c_int = c.LUA_REGISTRYINDEX;
 
 /// A state's limits; it is the state's allocator data, so it outlives it.
 pub const Budget = struct {
@@ -82,13 +97,42 @@ const hook_instruction_count = 10_000;
 
 /// A new state with the standard libraries minus what could take the
 /// daemon down, or null when out of memory. `budget` must outlive it.
-/// Main use is through `protect`; close it with `c.lua_close`.
+/// Main use is through `protect`; close it with `close`.
 pub fn newState(budget: *Budget) ?*State {
     const L = c.lua_newstate(&alloc, budget) orelse return null;
     _ = c.lua_atpanic(L, &panic);
     // Every 10k instructions: a few µs apart, cheap next to the work.
     c.lua_sethook(L, &hook, c.LUA_MASKCOUNT, hook_instruction_count);
     return L;
+}
+
+pub fn close(L: *State) void {
+    c.lua_close(L);
+}
+
+/// Compiles `source` as a text Lua chunk ("t") on top of the stack, raising on
+/// syntax error. Call inside `protect`.
+pub fn loadText(L: *State, source: []const u8, chunk_name: [:0]const u8) void {
+    if (c.luaL_loadbufferx(L, source.ptr, source.len, chunk_name.ptr, "t") != c.LUA_OK) {
+        _ = c.lua_error(L);
+    }
+}
+
+/// Compiles NUL-terminated Lua source `code` on top of the stack, raising on
+/// syntax error. Call inside `protect`.
+pub fn loadString(L: *State, code: [:0]const u8) void {
+    if (c.luaL_loadstring(L, code.ptr) != c.LUA_OK) {
+        _ = c.lua_error(L);
+    }
+}
+
+pub fn call(L: *State, arguments_count: c_int, results_count: c_int) void {
+    c.lua_callk(L, arguments_count, results_count, 0, null);
+}
+
+pub fn runString(L: *State, code: [:0]const u8) void {
+    loadString(L, code);
+    call(L, 0, 0);
 }
 
 /// Opens the libraries, then removes what an extension must not reach:
@@ -1334,6 +1378,89 @@ pub fn pushString(L: *State, text: []const u8) void {
     _ = c.lua_pushlstring(L, text.ptr, text.len);
 }
 
+pub fn getTop(L: *State) c_int {
+    return c.lua_gettop(L);
+}
+
+pub fn setTop(L: *State, index: c_int) void {
+    c.lua_settop(L, index);
+}
+
+pub fn checkStack(L: *State, extra: c_int) bool {
+    return c.lua_checkstack(L, extra) != 0;
+}
+
+pub fn pushValue(L: *State, index: c_int) void {
+    c.lua_pushvalue(L, index);
+}
+
+pub fn rotate(L: *State, index: c_int, count: c_int) void {
+    c.lua_rotate(L, index, count);
+}
+
+pub fn typeOf(L: *State, index: c_int) Type {
+    return @fromBackingInt(@intCast(c.lua_type(L, index)));
+}
+
+pub fn pushNil(L: *State) void {
+    c.lua_pushnil(L);
+}
+
+pub fn pushBool(L: *State, value: bool) void {
+    c.lua_pushboolean(L, @intFromBool(value));
+}
+
+pub fn pushInteger(L: *State, value: i64) void {
+    c.lua_pushinteger(L, @intCast(value));
+}
+
+pub fn pushFn(L: *State, comptime function: fn (*State) Error!c_int) void {
+    c.lua_pushcclosure(L, wrap(function), 0);
+}
+
+pub fn createTable(L: *State, narr: c_int, nrec: c_int) void {
+    c.lua_createtable(L, narr, nrec);
+}
+
+pub fn toBool(L: *State, index: c_int) bool {
+    return c.lua_toboolean(L, index) != 0;
+}
+
+pub fn toNumber(L: *State, index: c_int) f64 {
+    return c.lua_tonumberx(L, index, null);
+}
+
+pub fn toInteger(L: *State, index: c_int) ?i64 {
+    var is_integer: c_int = 0;
+    const integer = c.lua_tointegerx(L, index, &is_integer);
+    return if (is_integer != 0) @intCast(integer) else null;
+}
+
+/// Converts the value at `index` (strings and numbers) without checking type
+/// strictly; returns null if not convertible. Callers must keep the value
+/// reachable on the stack.
+pub fn toString(L: *State, index: c_int) ?[]const u8 {
+    var length: usize = 0;
+    const bytes = c.lua_tolstring(L, index, &length) orelse return null;
+    return bytes[0..length];
+}
+
+/// Pushes the Lua string representation (`luaL_tolstring`) onto the stack and
+/// returns its slice. Caller must pop the pushed string when done.
+pub fn toDisplayString(L: *State, index: c_int) []const u8 {
+    var length: usize = 0;
+    const bytes = c.luaL_tolstring(L, index, &length);
+    return bytes[0..length];
+}
+
+pub fn getGlobal(L: *State, name: [:0]const u8) Type {
+    return @fromBackingInt(@intCast(c.lua_getglobal(L, name.ptr)));
+}
+
+pub fn setGlobal(L: *State, name: [:0]const u8) void {
+    c.lua_setglobal(L, name.ptr);
+}
+
 // ------------------------------------------------- reading Lua tables
 // For `protect` handlers: these raise on a value of the wrong type, with
 // `where` ("items[3]") in the message. Each one's doc comment says what it
@@ -1382,16 +1509,36 @@ pub fn pop(L: *State, count: c_int) void {
 }
 
 /// Pushes `table[name]` and returns its type.
-pub fn getField(L: *State, table: c_int, name: [:0]const u8) c_int {
-    return c.lua_getfield(L, table, name.ptr);
+pub fn getField(L: *State, table: c_int, name: [:0]const u8) Type {
+    return @fromBackingInt(@intCast(c.lua_getfield(L, table, name.ptr)));
+}
+
+pub fn setField(L: *State, table: c_int, name: [:0]const u8) void {
+    c.lua_setfield(L, table, name.ptr);
+}
+
+pub fn rawLen(L: *State, index: c_int) usize {
+    return @intCast(c.lua_rawlen(L, index));
+}
+
+pub fn rawGetI(L: *State, table: c_int, n: i64) Type {
+    return @fromBackingInt(@intCast(c.lua_rawgeti(L, table, @intCast(n))));
+}
+
+pub fn rawSet(L: *State, table: c_int) void {
+    c.lua_rawset(L, table);
+}
+
+pub fn next(L: *State, table: c_int) bool {
+    return c.lua_next(L, table) != 0;
 }
 
 /// Pushes `table[name]` when it is a table and returns its absolute index;
 /// null, with nothing pushed, when it is nil. Raises on any other type.
 pub fn fieldList(L: *State, table: c_int, name: [:0]const u8, where: []const u8) ?c_int {
     switch (getField(L, table, name)) {
-        c.LUA_TTABLE => return c.lua_gettop(L),
-        c.LUA_TNIL => {
+        .table => return c.lua_gettop(L),
+        .nil => {
             pop(L, 1);
             return null;
         },
@@ -1423,9 +1570,9 @@ pub fn fieldStringMax(
     const mark: StackMark = .init(L);
     defer mark.restore(L);
     switch (getField(L, table, name)) {
-        c.LUA_TNIL => return null,
+        .nil => return null,
         // A number reads as text: `subtitle = 42` is fine.
-        c.LUA_TSTRING, c.LUA_TNUMBER => {},
+        .string, .number => {},
         else => raise(L, "{s}.{s}: string expected, got {s}", .{ where, name, typeName(L, -1) }),
     }
     var length: usize = 0;
@@ -1453,8 +1600,8 @@ pub fn fieldBool(
     const mark: StackMark = .init(L);
     defer mark.restore(L);
     return switch (getField(L, table, name)) {
-        c.LUA_TNIL => default,
-        c.LUA_TBOOLEAN => c.lua_toboolean(L, -1) != 0,
+        .nil => default,
+        .boolean => c.lua_toboolean(L, -1) != 0,
         else => raise(L, "{s}.{s}: boolean expected, got {s}", .{ where, name, typeName(L, -1) }),
     };
 }
@@ -1464,8 +1611,8 @@ pub fn fieldNumber(L: *State, table: c_int, name: [:0]const u8, where: []const u
     const mark: StackMark = .init(L);
     defer mark.restore(L);
     return switch (getField(L, table, name)) {
-        c.LUA_TNIL => null,
-        c.LUA_TNUMBER => c.lua_tonumberx(L, -1, null),
+        .nil => null,
+        .number => c.lua_tonumberx(L, -1, null),
         else => raise(L, "{s}.{s}: number expected, got {s}", .{ where, name, typeName(L, -1) }),
     };
 }
@@ -1508,8 +1655,8 @@ pub fn unref(L: *State, reference: c_int) void {
 }
 
 /// Pushes the value `reference` names and returns its type.
-pub fn pushRef(L: *State, reference: c_int) c_int {
-    return c.lua_rawgeti(L, c.LUA_REGISTRYINDEX, reference);
+pub fn pushRef(L: *State, reference: c_int) Type {
+    return @fromBackingInt(@intCast(c.lua_rawgeti(L, c.LUA_REGISTRYINDEX, reference)));
 }
 
 // ---------------------------------------------------------------- tests
@@ -2333,10 +2480,10 @@ test "loading a huge file stops at the deadline: loadfile and loadFile" {
     , .{path}, 0);
     try testing.expect(runCode(L, arena, make) == null);
 
-    const call = try std.fmt.allocPrintSentinel(arena, "pcall(loadfile, '{s}')", .{path}, 0);
+    const script = try std.fmt.allocPrintSentinel(arena, "pcall(loadfile, '{s}')", .{path}, 0);
     budget.deadline_ns = os.monotonicNs() + 50 * std.time.ns_per_ms;
     var start_ns = os.monotonicNs();
-    const message = runCode(L, arena, call) orelse return error.TestUnexpectedResult;
+    const message = runCode(L, arena, script) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, message, "timed out") != null);
     try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
 
@@ -2479,4 +2626,54 @@ test "pure-C loops in table.concat and load(reader) stop at deadline" {
     const load_msg = runCode(L2, arena, load_call) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, load_msg, "timed out") != null);
     try testing.expect(os.monotonicNs() - start_ns < 500 * std.time.ns_per_ms);
+}
+
+test "high-level stack and table helpers encapsulate C API operations" {
+    var budget: Budget = .{ .bytes_max = 8 << 20 };
+    const L = try testState(&budget);
+    defer close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const Check = struct {
+        fn run(state: *State, _: *@This()) void {
+            createTable(state, 2, 2);
+            const tbl = absIndex(state, -1);
+
+            pushBool(state, true);
+            setField(state, tbl, "flag");
+            pushInteger(state, 42);
+            setField(state, tbl, "count");
+            pushString(state, "hello");
+            pushInteger(state, 1);
+            rotate(state, -2, 1);
+            rawSet(state, tbl);
+
+            std.debug.assert(getField(state, tbl, "flag") == .boolean);
+            std.debug.assert(toBool(state, -1));
+            pop(state, 1);
+
+            std.debug.assert(getField(state, tbl, "count") == .number);
+            std.debug.assert(toInteger(state, -1).? == 42);
+            std.debug.assert(toNumber(state, -1) == 42.0);
+            std.debug.assert(std.mem.eql(u8, toString(state, -1).?, "42"));
+            pop(state, 1);
+
+            std.debug.assert(rawLen(state, tbl) == 1);
+            std.debug.assert(rawGetI(state, tbl, 1) == .string);
+            std.debug.assert(std.mem.eql(u8, toSlice(state, -1).?, "hello"));
+            pop(state, 1);
+
+            var entries: usize = 0;
+            pushNil(state);
+            while (next(state, tbl)) {
+                entries += 1;
+                pop(state, 1);
+            }
+            std.debug.assert(entries == 3);
+            std.debug.assert(typeOf(state, tbl) == .table);
+        }
+    };
+    var check: Check = .{};
+    try testing.expect(protect(L, arena_state.allocator(), Check, &check, Check.run) == null);
 }

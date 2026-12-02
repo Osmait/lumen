@@ -96,7 +96,7 @@ pub const KeptRing = struct {
             // `ref` below may raise: no reference to a freed slot is left.
             ring.entries[ring.next] = null;
         }
-        lua.c.lua_pushvalue(L, rows);
+        lua.pushValue(L, rows);
         ring.entries[ring.next] = .{
             .reference = lua.ref(L),
             .list_generation = list_generation,
@@ -355,19 +355,19 @@ const ListContext = struct {
             .list => {
                 // `items` is a function to call, or the list itself.
                 const items_type = lua.getField(L, spec, "items");
-                if (items_type == lua.c.LUA_TFUNCTION) lua.c.lua_callk(L, 0, 1, 0, null);
+                if (items_type == .function) lua.call(L, 0, 1);
             },
             .search => {
                 _ = lua.getField(L, spec, "search");
                 lua.pushString(L, context.request.query.slice());
-                lua.c.lua_callk(L, 1, 1, 0, null);
+                lua.call(L, 1, 1);
             },
             .run, .provider, .form => lua.raise(L, "this command has no list", .{}),
         }
         const rows = lua.absIndex(L, -1);
-        switch (lua.c.lua_type(L, rows)) {
-            lua.c.LUA_TNIL => return,
-            lua.c.LUA_TTABLE => {},
+        switch (lua.typeOf(L, rows)) {
+            .nil => return,
+            .table => {},
             else => lua.raise(L, "items: a list expected, got {s}", .{lua.typeName(L, rows)}),
         }
         context.result.items = rows_mod.parseItems(L, context.rows_arena, rows, .{
@@ -491,11 +491,11 @@ const RootSearchContext = struct {
         _ = lua.pushRef(L, context.worker_command.spec_reference);
         _ = lua.getField(L, -1, "root");
         lua.pushString(L, context.request.query.slice());
-        lua.c.lua_callk(L, 1, 1, 0, null);
+        lua.call(L, 1, 1);
         const rows = lua.absIndex(L, -1);
-        switch (lua.c.lua_type(L, rows)) {
-            lua.c.LUA_TNIL => return,
-            lua.c.LUA_TTABLE => {},
+        switch (lua.typeOf(L, rows)) {
+            .nil => return,
+            .table => {},
             else => lua.raise(L, "root: a list expected, got {s}", .{lua.typeName(L, rows)}),
         }
         context.items = rows_mod.parseItems(L, context.rows_arena, rows, .{
@@ -544,33 +544,33 @@ const SubmitContext = struct {
 
     fn run(L: *lua.State, context: *SubmitContext) void {
         _ = lua.pushRef(L, context.worker_command.spec_reference);
-        if (lua.getField(L, -1, "submit") != lua.c.LUA_TFUNCTION) {
+        if (lua.getField(L, -1, "submit") != .function) {
             lua.raise(L, "this command has no submit function", .{});
         }
         const values = context.request.values;
-        lua.c.lua_createtable(L, 0, @intCast(values.len));
+        lua.createTable(L, 0, @intCast(values.len));
         for (values) |value| {
             if (value.toggle) {
                 const is_on = registry_mod.toggleIsOn(value.value);
-                lua.c.lua_pushboolean(L, @intFromBool(is_on));
+                lua.pushBool(L, is_on);
             } else {
                 lua.pushString(L, value.value);
             }
             lua.pushString(L, value.name);
             // The name under its value: table[name] = value.
-            lua.c.lua_rotate(L, -2, 1);
-            lua.c.lua_rawset(L, -3);
+            lua.rotate(L, -2, 1);
+            lua.rawSet(L, -3);
         }
-        lua.c.lua_callk(L, 1, 1, 0, null);
+        lua.call(L, 1, 1);
         context.result.outcome = outcomeOf(L);
     }
 };
 
 /// What a run, an action or a submit returned.
 fn outcomeOf(L: *lua.State) Outcome {
-    switch (lua.c.lua_type(L, -1)) {
-        lua.c.LUA_TNIL => return .close,
-        lua.c.LUA_TSTRING => {
+    switch (lua.typeOf(L, -1)) {
+        .nil => return .close,
+        .string => {
             const text = lua.toSlice(L, -1).?;
             return std.meta.stringToEnum(Outcome, text) orelse lua.raise(
                 L,
@@ -621,11 +621,11 @@ const ActContext = struct {
         switch (context.request.target) {
             .command_run => {
                 pushCommandRun(L, context.worker_command);
-                lua.c.lua_callk(L, 0, 1, 0, null);
+                lua.call(L, 0, 1);
             },
             .row_action => |row_action| {
                 pushRowAction(L, context.worker_command, row_action);
-                lua.c.lua_callk(L, 1, 1, 0, null);
+                lua.call(L, 1, 1);
             },
         }
         context.result.outcome = outcomeOf(L);
@@ -635,7 +635,7 @@ const ActContext = struct {
 /// Pushes the command's `run` function.
 fn pushCommandRun(L: *lua.State, worker_command: *const WorkerCommand) void {
     _ = lua.pushRef(L, worker_command.spec_reference);
-    if (lua.getField(L, -1, "run") != lua.c.LUA_TFUNCTION) {
+    if (lua.getField(L, -1, "run") != .function) {
         lua.raise(L, "this command has no run function", .{});
     }
 }
@@ -655,22 +655,22 @@ fn pushRowAction(
     const kept = ring.find(row_action.list_generation) orelse lua.raise(L, list_changed, .{});
     _ = lua.pushRef(L, kept.reference);
     const rows = lua.absIndex(L, -1);
-    if (lua.c.lua_rawgeti(L, rows, @intCast(row_action.row_index + 1)) != lua.c.LUA_TTABLE) {
+    if (lua.rawGetI(L, rows, @intCast(row_action.row_index + 1)) != .table) {
         lua.raise(L, "that row has no actions", .{});
     }
     const row = lua.absIndex(L, -1);
     // The row is a live table the extension may have changed since:
     // rawgeti on a non-table reads garbage (no API checks in distribution
     // builds of Lua).
-    if (lua.getField(L, row, "actions") != lua.c.LUA_TTABLE) {
+    if (lua.getField(L, row, "actions") != .table) {
         lua.raise(L, "that row has no actions", .{});
     }
-    const action_number = @as(c_int, row_action.action_index) + 1;
-    if (lua.c.lua_rawgeti(L, -1, action_number) != lua.c.LUA_TTABLE) {
+    const action_number = @as(i64, row_action.action_index) + 1;
+    if (lua.rawGetI(L, -1, action_number) != .table) {
         lua.raise(L, "that action is not a Lua function", .{});
     }
-    if (lua.getField(L, -1, "run") != lua.c.LUA_TFUNCTION) {
+    if (lua.getField(L, -1, "run") != .function) {
         lua.raise(L, "that action is not a Lua function", .{});
     }
-    lua.c.lua_pushvalue(L, row);
+    lua.pushValue(L, row);
 }

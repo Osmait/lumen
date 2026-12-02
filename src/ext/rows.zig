@@ -84,14 +84,14 @@ pub fn parseItems(
     rows_max: usize,
 ) []Item {
     assert(rows_max <= items_max);
-    const rows_count = @min(lua.c.lua_rawlen(L, rows), rows_max);
+    const rows_count = @min(lua.rawLen(L, rows), rows_max);
     const items = arena.alloc(Item, rows_count) catch lua.oom(L);
     for (items, 0..) |*item, row_index| {
         const mark: lua.StackMark = .init(L);
         defer mark.restore(L);
         var where_buffer: [24]u8 = undefined;
         const where = std.mem.print(&where_buffer, "items[{d}]", .{row_index + 1}) catch "items";
-        _ = lua.c.lua_rawgeti(L, rows, @intCast(row_index + 1));
+        _ = lua.rawGetI(L, rows, @intCast(row_index + 1));
         item.* = parseItem(L, arena, lua.absIndex(L, -1), .{
             .origin = origin,
             .row_index = @intCast(row_index),
@@ -113,7 +113,7 @@ fn parseItem(L: *lua.State, arena: std.mem.Allocator, row: c_int, source: RowSou
             .action = .{ .ext_item = defaultActions(L, arena, source, title) },
         };
     }
-    if (lua.c.lua_type(L, row) != lua.c.LUA_TTABLE) {
+    if (lua.typeOf(L, row) != .table) {
         const type_name = lua.typeName(L, row);
         lua.raise(L, "{s}: table or string expected, got {s}", .{ where, type_name });
     }
@@ -168,7 +168,7 @@ fn rowActions(
     defer mark.restore(L);
     const action_list = lua.fieldList(L, row, "actions", source.where) orelse
         return defaultActions(L, arena, source, title);
-    const actions_count = @min(lua.c.lua_rawlen(L, action_list), actions_max);
+    const actions_count = @min(lua.rawLen(L, action_list), actions_max);
     if (actions_count == 0) lua.raise(L, "{s}.actions is empty", .{source.where});
     const actions = arena.alloc(item_mod.ExtAction, actions_count) catch lua.oom(L);
     const entries = arena.alloc(item_mod.Entry, actions_count) catch lua.oom(L);
@@ -239,7 +239,7 @@ fn metadata(
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     const pairs = lua.fieldList(L, row, "metadata", where) orelse return &.{};
-    const pairs_count = @min(lua.c.lua_rawlen(L, pairs), metadata_max);
+    const pairs_count = @min(lua.rawLen(L, pairs), metadata_max);
     const metas = arena.alloc(item_mod.Metadata, pairs_count) catch lua.oom(L);
     for (metas, 1..) |*meta, pair_number| {
         const pair_mark: lua.StackMark = .init(L);
@@ -272,11 +272,9 @@ fn pairPart(
 ) [:0]const u8 {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
-    switch (lua.c.lua_rawgeti(L, pair, part_number)) {
-        lua.c.LUA_TSTRING, lua.c.LUA_TNUMBER => {
-            var length: usize = 0;
-            const bytes = lua.c.lua_tolstring(L, -1, &length);
-            const text = lua.cut(bytes[0..length], line_bytes_max);
+    switch (lua.rawGetI(L, pair, part_number)) {
+        .string, .number => {
+            const text = lua.cut(lua.toString(L, -1).?, line_bytes_max);
             return arena.dupeSentinel(u8, text, 0) catch lua.oom(L);
         },
         else => lua.raise(L, "{s}: {{ label, value }} expected", .{where}),
@@ -344,15 +342,13 @@ fn actionKind(L: *lua.State, action_table: c_int, where: []const u8) ActionKind 
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     switch (lua.getField(L, action_table, "kind")) {
-        lua.c.LUA_TNIL => {
+        .nil => {
             lua.raise(L, "{s}: give it a run function, or make it with lumen.action.*", .{where});
         },
-        lua.c.LUA_TSTRING, lua.c.LUA_TNUMBER => {},
+        .string, .number => {},
         else => lua.raise(L, "{s}.kind: string expected, got {s}", .{ where, lua.typeName(L, -1) }),
     }
-    var length: usize = 0;
-    const bytes = lua.c.lua_tolstring(L, -1, &length);
-    const kind_name = bytes[0..length];
+    const kind_name = lua.toString(L, -1).?;
     return std.meta.stringToEnum(ActionKind, kind_name) orelse
         lua.raise(L, "{s}.kind: unknown \"{s}\"", .{ where, kind_name });
 }
@@ -362,8 +358,8 @@ fn actionHasRun(L: *lua.State, action_table: c_int, where: []const u8) bool {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     const run_type = lua.getField(L, action_table, "run");
-    if (run_type == lua.c.LUA_TFUNCTION) return true;
-    if (run_type != lua.c.LUA_TNIL) {
+    if (run_type == .function) return true;
+    if (run_type != .nil) {
         lua.raise(L, "{s}.run: function expected, got {s}", .{ where, lua.typeName(L, -1) });
     }
     return false;
@@ -388,11 +384,11 @@ fn actionArgv(
 ) []const [:0]const u8 {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
-    if (lua.getField(L, action_table, "argv") != lua.c.LUA_TTABLE) {
+    if (lua.getField(L, action_table, "argv") != .table) {
         lua.raise(L, "{s}.argv: a list of strings expected", .{where});
     }
     const words = lua.absIndex(L, -1);
-    const words_count = lua.c.lua_rawlen(L, words);
+    const words_count = lua.rawLen(L, words);
     if (words_count == 0 or words_count > api.action_argv_max) {
         lua.raise(L, "{s}.argv: 1 to {d} strings expected", .{ where, api.action_argv_max });
     }
@@ -400,7 +396,7 @@ fn actionArgv(
     for (argv, 1..) |*word, word_number| {
         const word_mark: lua.StackMark = .init(L);
         defer word_mark.restore(L);
-        _ = lua.c.lua_rawgeti(L, words, @intCast(word_number));
+        _ = lua.rawGetI(L, words, @intCast(word_number));
         const text = lua.toSlice(L, -1) orelse
             lua.raise(L, "{s}.argv[{d}]: string expected", .{ where, word_number });
         word.* = arena.dupeSentinel(u8, text, 0) catch lua.oom(L);
@@ -419,12 +415,12 @@ pub fn keywords(
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     switch (lua.getField(L, table, "keywords")) {
-        lua.c.LUA_TNIL => return "",
-        lua.c.LUA_TSTRING => {
+        .nil => return "",
+        .string => {
             const text = lua.cut(lua.toSlice(L, -1).?, keywords_bytes_max);
             return arena.dupe(u8, text) catch lua.oom(L);
         },
-        lua.c.LUA_TTABLE => return keywordsJoined(L, arena, lua.absIndex(L, -1), where),
+        .table => return keywordsJoined(L, arena, lua.absIndex(L, -1), where),
         else => {
             const type_name = lua.typeName(L, -1);
             lua.raise(L, "{s}.keywords: string or list expected, got {s}", .{ where, type_name });
@@ -441,14 +437,14 @@ fn keywordsJoined(
     where: []const u8,
 ) []const u8 {
     var joined: std.ArrayList(u8) = .empty;
-    const keywords_count = lua.c.lua_rawlen(L, keyword_list);
+    const keywords_count = lua.rawLen(L, keyword_list);
     for (1..keywords_count + 1) |keyword_number| {
         if (keyword_number % 1024 == 0 and lua.pastDeadline(L)) {
             lua.raise(L, "timed out", .{});
         }
         const mark: lua.StackMark = .init(L);
         defer mark.restore(L);
-        _ = lua.c.lua_rawgeti(L, keyword_list, @intCast(keyword_number));
+        _ = lua.rawGetI(L, keyword_list, @intCast(keyword_number));
         const keyword = lua.toSlice(L, -1) orelse
             lua.raise(L, "{s}.keywords[{d}]: string expected", .{ where, keyword_number });
         if (keyword.len == 0) continue;
@@ -486,9 +482,9 @@ pub fn parseIcon(
     const mark: lua.StackMark = .init(L);
     defer mark.expectPushed(L, 0);
     const icon = lua.absIndex(L, index);
-    switch (lua.c.lua_type(L, icon)) {
-        lua.c.LUA_TNIL => return null,
-        lua.c.LUA_TSTRING => {
+    switch (lua.typeOf(L, icon)) {
+        .nil => return null,
+        .string => {
             const text = lua.toSlice(L, icon).?;
             // "~/icons/x.svg": a file in the home folder.
             const home_prefix = "~/";
@@ -509,7 +505,7 @@ pub fn parseIcon(
             if (is_emoji) return .{ .emoji = name };
             return .byName(name);
         },
-        lua.c.LUA_TTABLE => {
+        .table => {
             const name = line(L, arena, icon, "name", where) orelse
                 lua.raise(L, "{s}.icon.name is missing", .{where});
             const color = iconColor(L, icon, where);
@@ -526,15 +522,13 @@ fn iconColor(L: *lua.State, icon: c_int, where: []const u8) item_mod.Color {
     const color_mark: lua.StackMark = .init(L);
     defer color_mark.restore(L);
     switch (lua.getField(L, icon, "color")) {
-        lua.c.LUA_TNIL => return .gray,
-        lua.c.LUA_TSTRING, lua.c.LUA_TNUMBER => {},
+        .nil => return .gray,
+        .string, .number => {},
         else => {
             lua.raise(L, "{s}.icon.color: string expected, got {s}", .{ where, lua.typeName(L, -1) });
         },
     }
-    var length: usize = 0;
-    const bytes = lua.c.lua_tolstring(L, -1, &length);
-    const color_name = bytes[0..length];
+    const color_name = lua.toString(L, -1).?;
     return std.meta.stringToEnum(item_mod.Color, color_name) orelse lua.raise(
         L,
         "{s}.icon.color: one of red, orange, yellow, green, blue, purple, pink, gray (got \"{s}\")",
