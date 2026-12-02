@@ -7,6 +7,8 @@ const io = @import("io.zig");
 
 pub const Pid = c.GPid;
 
+pub const AsyncFlags = Flags;
+
 pub const Flags = struct {
     search_path: bool = false,
     do_not_reap_child: bool = false,
@@ -94,6 +96,67 @@ pub fn addChildWatch(pid: Pid, comptime callback: fn (Pid) void) void {
 
 pub fn closePid(pid: Pid) void {
     c.g_spawn_close_pid(pid);
+}
+
+pub fn spawnAsyncWithSetup(
+    argv: [*]const ?[*:0]const u8,
+    flags: Flags,
+    child_setup: ?*const fn (?*anyopaque) callconv(.c) void,
+    user_data: ?*anyopaque,
+    comptime log_scope: @TypeOf(.enum_literal),
+    label: []const u8,
+) ?Pid {
+    var pid: Pid = 0;
+    var err: ?*c.GError = null;
+    const spawned = c.g_spawn_async(
+        null,
+        argv,
+        null,
+        flags.toRaw(),
+        child_setup,
+        user_data,
+        &pid,
+        &err,
+    );
+    if (spawned == 0) {
+        errors.warnError(log_scope, err, "{s}", .{label});
+        return null;
+    }
+    return pid;
+}
+
+pub fn spawnSync(
+    argv: [*]const ?[*:0]const u8,
+    child_setup: ?*const fn (?*anyopaque) callconv(.c) void,
+    user_data: ?*anyopaque,
+) error{SpawnFailed}!c_int {
+    var wait_status: c_int = -1;
+    var err: ?*c.GError = null;
+    const spawned = c.g_spawn_sync(
+        null,
+        argv,
+        null,
+        0,
+        child_setup,
+        user_data,
+        null,
+        null,
+        &wait_status,
+        &err,
+    );
+    if (spawned == 0) {
+        if (err) |spawn_error| c.g_error_free(spawn_error);
+        return error.SpawnFailed;
+    }
+    return wait_status;
+}
+
+pub fn setParentDeathSignalTerm() void {
+    _ = c.prctl(c.PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM));
+}
+
+pub fn terminatePid(pid: Pid) void {
+    _ = c.kill(pid, c.SIGTERM);
 }
 
 pub const Subprocess = struct {

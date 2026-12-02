@@ -176,9 +176,47 @@ pub fn guessContentType(path: [:0]const u8) ?OwnedString {
     return .{ .ptr = c.g_content_type_guess(path.ptr, null, 0, null) orelse return null };
 }
 
+pub fn guessContentTypeBytes(data: []const u8) ?OwnedString {
+    return .{ .ptr = c.g_content_type_guess(null, data.ptr, data.len, null) orelse return null };
+}
+
 pub fn contentTypeDescription(content_type: [*:0]const u8) ?OwnedString {
     return .{ .ptr = c.g_content_type_get_description(content_type) orelse return null };
 }
+
+pub fn contentTypeIsA(content_type: [*:0]const u8, supertype: [*:0]const u8) bool {
+    return c.g_content_type_is_a(content_type, supertype) != 0;
+}
+
+pub fn readLink(path: [*:0]const u8) ?OwnedString {
+    return .{ .ptr = c.g_file_read_link(path, null) orelse return null };
+}
+
+pub fn mkdirWithParents(path: [*:0]const u8, mode: c_int) bool {
+    return c.g_mkdir_with_parents(path, mode) == 0;
+}
+
+pub fn buildFilename2(first: [*:0]const u8, second: [*:0]const u8) OwnedString {
+    const end: ?*const anyopaque = null;
+    return .{ .ptr = c.g_build_filename(first, second, end) };
+}
+
+pub const Dir = struct {
+    ptr: *c.GDir,
+
+    pub fn open(path: [*:0]const u8) ?Dir {
+        return .{ .ptr = c.g_dir_open(path, 0, null) orelse return null };
+    }
+
+    pub fn nextName(self: Dir) ?[:0]const u8 {
+        const name = c.g_dir_read_name(self.ptr) orelse return null;
+        return std.mem.span(name);
+    }
+
+    pub fn close(self: Dir) void {
+        c.g_dir_close(self.ptr);
+    }
+};
 
 pub fn filenameToUri(path: [:0]const u8) ?OwnedString {
     return .{ .ptr = c.g_filename_to_uri(path.ptr, null, null) orelse return null };
