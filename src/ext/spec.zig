@@ -82,7 +82,7 @@ fn parsePreferences(
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     const preferences = lua.fieldList(L, spec, "preferences", "extension") orelse return;
-    const preferences_count = lua.c.lua_rawlen(L, preferences);
+    const preferences_count = lua.rawLen(L, preferences);
     if (preferences_count > preferences_per_ext_max) {
         lua.raise(L, "extension.preferences: at most {d} preferences", .{preferences_per_ext_max});
     }
@@ -131,12 +131,12 @@ fn parseCommands(
 ) void {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
-    if (lua.getField(L, spec, "commands") != lua.c.LUA_TTABLE) {
+    if (lua.getField(L, spec, "commands") != .table) {
         const type_name = lua.typeName(L, -1);
         lua.raise(L, "extension.commands: a list of commands expected, got {s}", .{type_name});
     }
     const commands = lua.absIndex(L, -1);
-    const commands_count = lua.c.lua_rawlen(L, commands);
+    const commands_count = lua.rawLen(L, commands);
     if (commands_count > commands_per_ext_max) {
         lua.raise(L, "extension.commands: at most {d} commands", .{commands_per_ext_max});
     }
@@ -161,13 +161,11 @@ fn fieldName(
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     switch (lua.getField(L, table, "name")) {
-        lua.c.LUA_TNIL => lua.raise(L, "{s}.name is missing", .{where}),
-        lua.c.LUA_TSTRING, lua.c.LUA_TNUMBER => {},
+        .nil => lua.raise(L, "{s}.name is missing", .{where}),
+        .string, .number => {},
         else => lua.raise(L, "{s}.name: string expected, got {s}", .{ where, lua.typeName(L, -1) }),
     }
-    var length: usize = 0;
-    const bytes = lua.c.lua_tolstring(L, -1, &length);
-    const raw = bytes[0..length];
+    const raw = lua.toString(L, -1).?;
     if (!Host.validId(raw)) {
         lua.raise(L, "{s}.name: use only a-z, 0-9, - and _ (got \"{s}\")", .{ where, raw });
     }
@@ -185,7 +183,7 @@ fn prefChoices(
     defer mark.restore(L);
     const choice_list = lua.fieldList(L, field_table, "choices", where) orelse
         lua.raise(L, "{s}.choices: a list expected for a choice", .{where});
-    const choices_count = lua.c.lua_rawlen(L, choice_list);
+    const choices_count = lua.rawLen(L, choice_list);
     if (choices_count == 0) lua.raise(L, "{s}.choices is empty", .{where});
     if (choices_count > choices_max) {
         lua.raise(L, "{s}.choices: at most {d} choices", .{ where, choices_max });
@@ -194,12 +192,12 @@ fn prefChoices(
     for (choices, 1..) |*choice, choice_number| {
         const choice_mark: lua.StackMark = .init(L);
         defer choice_mark.restore(L);
-        _ = lua.c.lua_rawgeti(L, choice_list, @intCast(choice_number));
+        _ = lua.rawGetI(L, choice_list, @intCast(choice_number));
         if (lua.toSlice(L, -1)) |text| {
             const value = arena.dupeSentinel(u8, lua.cut(text, spec_text_bytes_max), 0) catch
                 lua.oom(L);
             choice.* = .{ .value = value, .label = value };
-        } else if (lua.c.lua_type(L, -1) == lua.c.LUA_TTABLE) {
+        } else if (lua.typeOf(L, -1) == .table) {
             const value = lua.fieldStringMax(
                 L,
                 arena,
@@ -308,13 +306,11 @@ fn fieldPreferenceKind(L: *lua.State, field_table: c_int, where: []const u8) Pre
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     switch (lua.getField(L, field_table, "type")) {
-        lua.c.LUA_TNIL => return .text,
-        lua.c.LUA_TSTRING, lua.c.LUA_TNUMBER => {},
+        .nil => return .text,
+        .string, .number => {},
         else => lua.raise(L, "{s}.type: string expected, got {s}", .{ where, lua.typeName(L, -1) }),
     }
-    var length: usize = 0;
-    const bytes = lua.c.lua_tolstring(L, -1, &length);
-    const raw = bytes[0..length];
+    const raw = lua.toString(L, -1).?;
     return std.meta.stringToEnum(PreferenceKind, raw) orelse lua.raise(
         L,
         "{s}.type: toggle, choice, text or password (got \"{s}\")",
@@ -345,9 +341,9 @@ fn commandMode(L: *lua.State, command_table: c_int, where: []const u8) ?Mode {
         const mark: lua.StackMark = .init(L);
         defer mark.restore(L);
         const value_type = lua.getField(L, command_table, mode_field.name);
-        if (value_type == lua.c.LUA_TNIL) continue;
-        const is_function = value_type == lua.c.LUA_TFUNCTION;
-        const is_list = mode_field.table_allowed and value_type == lua.c.LUA_TTABLE;
+        if (value_type == .nil) continue;
+        const is_function = value_type == .function;
+        const is_list = mode_field.table_allowed and value_type == .table;
         if (!is_function and !is_list) {
             const expected = if (mode_field.table_allowed) "function or table" else "function";
             const type_name = lua.typeName(L, -1);
@@ -380,16 +376,16 @@ fn formFields(
     defer mark.restore(L);
     const field_list_type = lua.getField(L, command_table, "fields");
     if (!is_form) {
-        if (field_list_type != lua.c.LUA_TNIL) {
+        if (field_list_type != .nil) {
             lua.raise(L, "{s}.fields: a form needs submit too", .{where});
         }
         return &.{};
     }
-    if (field_list_type != lua.c.LUA_TTABLE) {
+    if (field_list_type != .table) {
         lua.raise(L, "{s}.fields: a list of fields expected for a form", .{where});
     }
     const field_list = lua.absIndex(L, -1);
-    const fields_count = lua.c.lua_rawlen(L, field_list);
+    const fields_count = lua.rawLen(L, field_list);
     if (fields_count == 0 or fields_count > Host.form_fields_max) {
         lua.raise(L, "{s}.fields: 1 to {d} fields", .{ where, Host.form_fields_max });
     }
@@ -437,8 +433,8 @@ fn commandAnswersRootSearch(L: *lua.State, command_table: c_int, where: []const 
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
     const root_type = lua.getField(L, command_table, "root");
-    if (root_type == lua.c.LUA_TNIL) return false;
-    if (root_type != lua.c.LUA_TFUNCTION) {
+    if (root_type == .nil) return false;
+    if (root_type != .function) {
         lua.raise(L, "{s}.root: function expected, got {s}", .{ where, lua.typeName(L, -1) });
     }
     return true;
@@ -523,7 +519,7 @@ fn parseCommand(
     if (context.load.commands.items.len >= std.math.maxInt(u16)) {
         lua.raise(L, "too many commands", .{});
     }
-    lua.c.lua_pushvalue(L, command_table);
+    lua.pushValue(L, command_table);
     const spec_reference = lua.ref(L);
     context.load.worker_commands.append(arena, .{
         .extension_index = context.extension_index,

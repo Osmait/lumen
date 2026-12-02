@@ -70,7 +70,7 @@ pub fn create(host: *Host, id: []const u8, folder: []const u8) ?*Extension {
 /// cannot set any (lua.openLibs), and lumen.exec gets a deadline anyway.
 pub fn destroy(extension: *Extension) void {
     extension.budget.deadline_ns = os.monotonicNs() + close_budget_ns;
-    lua.c.lua_close(extension.L);
+    lua.close(extension.L);
     extension.host.gpa.destroy(extension);
 }
 

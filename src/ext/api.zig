@@ -1,7 +1,5 @@
 //! The `lumen` module extensions see (`local lumen = require("lumen")`).
 //! EXTENSIONS.md documents it; keep the two in step.
-//!
-//! `lua.c` is Lua's C API.
 
 const std = @import("std");
 const lua = @import("luart").lua;
@@ -84,7 +82,7 @@ pub fn install(L: *lua.State, extension: *Extension) void {
     defer mark.expectPushed(L, 0);
     setRequirePath(L, extension.folder);
 
-    lua.c.lua_createtable(L, 0, 16);
+    lua.createTable(L, 0, 16);
     const lumen = lua.absIndex(L, -1);
     lua.setFuncs(L, &.{
         .{ "exec", lumenExec },
@@ -100,29 +98,29 @@ pub fn install(L: *lua.State, extension: *Extension) void {
     setStringField(L, lumen, "dir", extension.folder);
     setStringField(L, lumen, "id", extension.id);
 
-    lua.c.lua_createtable(L, 0, 4);
+    lua.createTable(L, 0, 4);
     lua.setFuncs(L, &.{
         .{ "open", actionOpen },
         .{ "copy", actionCopy },
         .{ "paste", actionPaste },
         .{ "exec", actionExec },
     });
-    lua.c.lua_setfield(L, lumen, "action");
+    lua.setField(L, lumen, "action");
 
-    lua.c.lua_createtable(L, 0, 2);
+    lua.createTable(L, 0, 2);
     lua.setFuncs(L, &.{ .{ "decode", jsonDecode }, .{ "encode", jsonEncode } });
-    lua.c.lua_setfield(L, lumen, "json");
+    lua.setField(L, lumen, "json");
 
     // require("lumen") finds the same table as the global.
-    _ = lua.c.lua_getglobal(L, "package");
-    _ = lua.c.lua_getfield(L, -1, "loaded");
-    lua.c.lua_pushvalue(L, lumen);
-    lua.c.lua_setfield(L, -2, "lumen");
-    lua.c.lua_settop(L, lumen);
-    lua.c.lua_setglobal(L, "lumen");
+    _ = lua.getGlobal(L, "package");
+    _ = lua.getField(L, -1, "loaded");
+    lua.pushValue(L, lumen);
+    lua.setField(L, -2, "lumen");
+    lua.setTop(L, lumen);
+    lua.setGlobal(L, "lumen");
 
-    lua.c.lua_pushcclosure(L, lua.wrap(lumenLog), 0);
-    lua.c.lua_setglobal(L, "print");
+    lua.pushFn(L, lumenLog);
+    lua.setGlobal(L, "print");
 
     runPrelude(L);
 }
@@ -131,7 +129,7 @@ pub fn install(L: *lua.State, extension: *Extension) void {
 fn setRequirePath(L: *lua.State, folder: [:0]const u8) void {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
-    _ = lua.c.lua_getglobal(L, "package");
+    _ = lua.getGlobal(L, "package");
     // A folder path twice, and the pattern around it.
     var path_buffer: [2 * std.Io.Dir.max_path_bytes + 32]u8 = undefined;
     const path = std.mem.printSentinel(
@@ -140,25 +138,24 @@ fn setRequirePath(L: *lua.State, folder: [:0]const u8) void {
         .{ folder, folder },
         0,
     ) catch lua.raise(L, "extension path too long", .{});
-    _ = lua.c.lua_pushstring(L, path.ptr);
-    lua.c.lua_setfield(L, -2, "path");
+    lua.pushString(L, path);
+    lua.setField(L, -2, "path");
 }
 
 fn setStringField(L: *lua.State, table: c_int, name: [:0]const u8, value: [:0]const u8) void {
-    _ = lua.c.lua_pushstring(L, value.ptr);
-    lua.c.lua_setfield(L, table, name.ptr);
+    lua.pushString(L, value);
+    lua.setField(L, table, name);
 }
 
 const pref_defaults_registry_key = "lumen_pref_defaults";
 
 /// Runs `prelude` with the `lumen` table and the native `writeStorage` helper.
 fn runPrelude(L: *lua.State) void {
-    const loaded = lua.c.luaL_loadbufferx(L, prelude.ptr, prelude.len, "=lumen", "t");
-    if (loaded != lua.c.LUA_OK) _ = lua.c.lua_error(L);
-    _ = lua.c.lua_getglobal(L, "lumen");
-    lua.c.lua_pushcclosure(L, lua.wrap(writeStorage), 0);
-    lua.c.lua_callk(L, 2, 1, 0, null);
-    lua.c.lua_setfield(L, lua.c.LUA_REGISTRYINDEX, pref_defaults_registry_key);
+    lua.loadText(L, prelude, "=lumen");
+    _ = lua.getGlobal(L, "lumen");
+    lua.pushFn(L, writeStorage);
+    lua.call(L, 2, 1);
+    lua.setField(L, lua.registry_index, pref_defaults_registry_key);
 }
 
 /// Syncs parsed preference defaults from Zig into `lumen.preferences` so
@@ -167,17 +164,17 @@ fn runPrelude(L: *lua.State) void {
 pub fn setPreferenceDefaults(L: *lua.State, preferences: []const registry_mod.Preference) void {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
-    if (lua.c.lua_getfield(L, lua.c.LUA_REGISTRYINDEX, pref_defaults_registry_key) != lua.c.LUA_TTABLE) {
+    if (lua.getField(L, lua.registry_index, pref_defaults_registry_key) != .table) {
         return;
     }
     const defaults_table = lua.absIndex(L, -1);
     for (preferences) |pref| {
         if (pref.kind == .toggle) {
-            lua.c.lua_pushboolean(L, @intFromBool(std.mem.eql(u8, pref.default, "true")));
+            lua.pushBool(L, std.mem.eql(u8, pref.default, "true"));
         } else {
-            _ = lua.c.lua_pushlstring(L, pref.default.ptr, pref.default.len);
+            lua.pushString(L, pref.default);
         }
-        lua.c.lua_setfield(L, defaults_table, pref.name.ptr);
+        lua.setField(L, defaults_table, pref.name);
     }
 }
 
@@ -188,16 +185,16 @@ fn writeStorage(L: *lua.State) lua.Error!c_int {
     const extension = extensionOf(L);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = std.mem.printSentinel(&path_buffer, "{s}/storage.json", .{extension.data}, 0) catch {
-        lua.c.lua_pushboolean(L, 0);
-        _ = lua.c.lua_pushstring(L, "storage path too long");
+        lua.pushBool(L, false);
+        lua.pushString(L, "storage path too long");
         return 2;
     };
     os.writeFileAtomic(path, text) catch |err| {
-        lua.c.lua_pushboolean(L, 0);
+        lua.pushBool(L, false);
         lua.pushFmt(L, "{t}", .{err});
         return 2;
     };
-    lua.c.lua_pushboolean(L, 1);
+    lua.pushBool(L, true);
     return 1;
 }
 
@@ -351,17 +348,17 @@ const ExecArguments = struct { words_count: usize, stdin: []const u8, timeout_ns
 /// returns: reading the options can run Lua code (an `__index`), which may
 /// empty the argv table and let the collector free strings still in use.
 fn execArguments(L: *lua.State, argv: *[argv_max][]const u8) lua.Error!ExecArguments {
-    const words_count = lua.c.lua_rawlen(L, 1);
+    const words_count = lua.rawLen(L, 1);
     if (words_count == 0 or words_count > argv.len) {
         return lua.fail(L, "lumen.exec: argv needs 1 to {d} strings", .{argv.len});
     }
-    if (lua.c.lua_checkstack(L, @intCast(words_count + 4)) == 0) {
+    if (!lua.checkStack(L, @intCast(words_count + 4))) {
         return lua.fail(L, "Lua stack overflow", .{});
     }
     // The options at 2 (nil when not given), the strings from 3 on.
-    lua.c.lua_settop(L, 2);
+    lua.setTop(L, 2);
     for (argv[0..words_count], 1..) |*word, word_number| {
-        _ = lua.c.lua_rawgeti(L, 1, @intCast(word_number));
+        _ = lua.rawGetI(L, 1, @intCast(word_number));
         word.* = lua.toSlice(L, -1) orelse {
             const type_name = lua.typeName(L, -1);
             return lua.fail(
@@ -373,16 +370,16 @@ fn execArguments(L: *lua.State, argv: *[argv_max][]const u8) lua.Error!ExecArgum
     }
     var stdin: []const u8 = "";
     var timeout_ns: u64 = std.math.maxInt(u64);
-    switch (lua.c.lua_type(L, 2)) {
-        lua.c.LUA_TNONE, lua.c.LUA_TNIL => {},
-        lua.c.LUA_TTABLE => {
+    switch (lua.typeOf(L, 2)) {
+        .none, .nil => {},
+        .table => {
             // Left on the stack, like argv's strings.
-            if (lua.c.lua_getfield(L, 2, "stdin") != lua.c.LUA_TNIL) {
+            if (lua.getField(L, 2, "stdin") != .nil) {
                 stdin = lua.toSlice(L, -1) orelse
                     return lua.fail(L, "lumen.exec: stdin must be a string", .{});
             }
-            if (lua.c.lua_getfield(L, 2, "timeout") != lua.c.LUA_TNIL) {
-                const timeout_s = lua.c.lua_tonumberx(L, -1, null);
+            if (lua.getField(L, 2, "timeout") != .nil) {
+                const timeout_s = lua.toNumber(L, -1);
                 // Written so that NaN is refused too (lua.inRange).
                 if (!(timeout_s > 0)) {
                     return lua.fail(
@@ -428,7 +425,7 @@ fn lumenExec(L: *lua.State) lua.Error!c_int {
             error.AccessDenied => "permission denied",
             else => @errorName(err),
         };
-        lua.c.lua_pushnil(L);
+        lua.pushNil(L);
         lua.pushFmt(L, "lumen.exec: {s}: {s}", .{ argv[0], why });
         return 2;
     };
@@ -443,13 +440,13 @@ fn lumenExec(L: *lua.State) lua.Error!c_int {
             lua.armTimeoutHook(L);
             return lua.fail(L, "timed out", .{});
         }
-        lua.c.lua_pushnil(L);
+        lua.pushNil(L);
         lua.pushFmt(L, "lumen.exec: {s} timed out", .{argv[0]});
         return 2;
     }
     if (result.capped) {
         result.deinit(extension.gpa());
-        lua.c.lua_pushnil(L);
+        lua.pushNil(L);
         lua.pushFmt(L, "lumen.exec: {s}: output past 16 MB", .{argv[0]});
         return 2;
     }
@@ -464,7 +461,7 @@ fn lumenExec(L: *lua.State) lua.Error!c_int {
 
 fn pushExec(L: *lua.State, result: *child.Result) void {
     lua.pushString(L, result.stdout);
-    if (result.code) |code| lua.c.lua_pushinteger(L, code) else lua.c.lua_pushnil(L);
+    if (result.code) |code| lua.pushInteger(L, code) else lua.pushNil(L);
     lua.pushString(L, result.stderr);
 }
 
@@ -498,7 +495,7 @@ fn notifyArgv(title: [:0]const u8, body: [:0]const u8) [6][:0]const u8 {
 fn lumenLog(L: *lua.State) lua.Error!c_int {
     var line_buffer: [log_line_bytes_max]u8 = undefined;
     var line: std.Io.Writer = .fixed(&line_buffer);
-    const arguments_count = lua.c.lua_gettop(L);
+    const arguments_count = lua.getTop(L);
     var argument: c_int = 1;
     var truncated = false;
     while (argument <= arguments_count and !truncated) : (argument += 1) {
@@ -506,9 +503,8 @@ fn lumenLog(L: *lua.State) lua.Error!c_int {
             truncated = true;
             break;
         }
-        var length: usize = 0;
-        const text = lua.c.luaL_tolstring(L, argument, &length);
-        if (!writeCut(&line, text[0..length])) truncated = true;
+        const text = lua.toDisplayString(L, argument);
+        if (!writeCut(&line, text)) truncated = true;
         lua.pop(L, 1);
     }
     log.info("[{s}] {s}", .{ extensionOf(L).id, line.buffered() });
@@ -578,12 +574,12 @@ fn color(
     // `wrap` to raise (a `defer` popped it, and the theme table was raised).
     const mark: lua.StackMark = .init(L);
     switch (lua.getField(L, 1, field)) {
-        lua.c.LUA_TNIL => {
+        .nil => {
             mark.restore(L);
             if (default) |default_color| return default_color;
             return lua.fail(L, "theme.{s} is missing", .{field});
         },
-        lua.c.LUA_TSTRING => {},
+        .string => {},
         else => {
             const type_name = lua.typeName(L, -1);
             return lua.fail(L, "theme.{s}: string expected, got {s}", .{ field, type_name });
@@ -659,28 +655,26 @@ fn set(L: *lua.State) lua.Error!c_int {
         &load.settings;
     // All checked before any is applied: a call that fails changes nothing.
     var checked: std.ArrayList(registry_mod.SettingOverride) = .empty;
-    lua.c.lua_pushnil(L);
-    while (lua.c.lua_next(L, 1) != 0) {
+    lua.pushNil(L);
+    while (lua.next(L, 1)) {
         const key = lua.toSlice(L, -2) orelse {
             const type_name = lua.typeName(L, -2);
             return lua.fail(L, "lumen.set: keys are setting names, not {s}", .{type_name});
         };
         var number_buffer: [64]u8 = undefined;
-        const value: []const u8 = switch (lua.c.lua_type(L, -1)) {
-            lua.c.LUA_TBOOLEAN => Host.toggleText(lua.c.lua_toboolean(L, -1) != 0),
-            lua.c.LUA_TSTRING => lua.toSlice(L, -1).?,
-            lua.c.LUA_TNUMBER => blk: {
-                var is_integer: c_int = 0;
-                const integer = lua.c.lua_tointegerx(L, -1, &is_integer);
+        const value: []const u8 = switch (lua.typeOf(L, -1)) {
+            .boolean => Host.toggleText(lua.toBool(L, -1)),
+            .string => lua.toSlice(L, -1).?,
+            .number => blk: {
                 // 97.5 read as 0, and "0 is not a value" misled.
-                if (is_integer == 0) {
-                    const number = lua.c.lua_tonumberx(L, -1, null);
+                const integer = lua.toInteger(L, -1) orelse {
+                    const number = lua.toNumber(L, -1);
                     return lua.fail(
                         L,
                         "lumen.set: {s} takes a whole number, not {d}",
                         .{ key, number },
                     );
-                }
+                };
                 // 64 bytes hold any integer.
                 break :blk std.mem.print(&number_buffer, "{d}", .{integer}) catch unreachable;
             },
@@ -725,8 +719,8 @@ fn layout(L: *lua.State) lua.Error!c_int {
     try lua.argTable(L, 1, "lumen.layout");
     const load = try loadOfConfig(L, "lumen.layout", .init_lua_or_style);
     var layout_new = load.layout;
-    lua.c.lua_pushnil(L);
-    while (lua.c.lua_next(L, 1) != 0) {
+    lua.pushNil(L);
+    while (lua.next(L, 1)) {
         const key = lua.toSlice(L, -2) orelse
             return lua.fail(L, "lumen.layout: keys are names ({s})", .{layout_mod.keys});
         if (std.meta.stringToEnum(LayoutKey, key)) |layout_key| switch (layout_key) {
@@ -763,17 +757,17 @@ fn layoutParts(
     parts: *layout_mod.Parts(Part),
     key: []const u8,
 ) lua.Error!void {
-    if (lua.c.lua_type(L, -1) != lua.c.LUA_TTABLE) {
+    if (lua.typeOf(L, -1) != .table) {
         return lua.fail(L, "lumen.layout: {s} is a list of part names", .{key});
     }
     const part_names = @typeInfo(Part).@"enum".field_names;
     var names: [part_names.len][]const u8 = undefined;
-    const names_count = lua.c.lua_rawlen(L, -1);
+    const names_count = lua.rawLen(L, -1);
     if (names_count == 0 or names_count > names.len) {
         return lua.fail(L, "lumen.layout: {s} lists 1 to {d} parts", .{ key, names.len });
     }
     for (names[0..names_count], 1..) |*name, name_number| {
-        _ = lua.c.lua_rawgeti(L, -1, @intCast(name_number));
+        _ = lua.rawGetI(L, -1, @intCast(name_number));
         name.* = lua.toSlice(L, -1) orelse
             return lua.fail(L, "lumen.layout: {s}[{d}] is a part name", .{ key, name_number });
         lua.pop(L, 1);
@@ -800,18 +794,18 @@ fn partNames(comptime Part: type) []const u8 {
 
 /// `show` (on top of the stack): which parts of the window show.
 fn layoutShow(L: *lua.State, show: *layout_mod.Show) lua.Error!void {
-    if (lua.c.lua_type(L, -1) != lua.c.LUA_TTABLE) {
+    if (lua.typeOf(L, -1) != .table) {
         return lua.fail(L, "lumen.layout: show is a table of true/false", .{});
     }
     const show_table = lua.absIndex(L, -1);
-    lua.c.lua_pushnil(L);
-    while (lua.c.lua_next(L, show_table) != 0) {
+    lua.pushNil(L);
+    while (lua.next(L, show_table)) {
         const show_key = lua.toSlice(L, -2) orelse
             return lua.fail(L, "lumen.layout: show's keys are {s}", .{layout_mod.show_keys});
-        if (lua.c.lua_type(L, -1) != lua.c.LUA_TBOOLEAN) {
+        if (lua.typeOf(L, -1) != .boolean) {
             return lua.fail(L, "lumen.layout: show.{s} is true or false", .{show_key});
         }
-        const shown = lua.c.lua_toboolean(L, -1) != 0;
+        const shown = lua.toBool(L, -1);
         layout_mod.setShow(show, show_key, shown) catch return lua.fail(
             L,
             "lumen.layout: show has no \"{s}\" (it has {s})",
@@ -824,10 +818,10 @@ fn layoutShow(L: *lua.State, show: *layout_mod.Show) lua.Error!void {
 
 /// Any other key: a number, string or boolean setting.
 fn layoutValue(L: *lua.State, layout_new: *layout_mod.Layout, key: []const u8) lua.Error!void {
-    const value: layout_mod.Value = switch (lua.c.lua_type(L, -1)) {
-        lua.c.LUA_TNUMBER => .{ .number = lua.c.lua_tonumberx(L, -1, null) },
-        lua.c.LUA_TSTRING => .{ .string = lua.toSlice(L, -1).? },
-        lua.c.LUA_TBOOLEAN => .{ .boolean = lua.c.lua_toboolean(L, -1) != 0 },
+    const value: layout_mod.Value = switch (lua.typeOf(L, -1)) {
+        .number => .{ .number = lua.toNumber(L, -1) },
+        .string => .{ .string = lua.toSlice(L, -1).? },
+        .boolean => .{ .boolean = lua.toBool(L, -1) },
         else => .{},
     };
     layout_mod.set(layout_new, key, value) catch |err| return switch (err) {
@@ -853,8 +847,8 @@ fn icons(L: *lua.State) lua.Error!c_int {
     const arena = load.arena;
     // All checked before any is added: a call that fails changes nothing.
     var checked: std.ArrayList(registry_mod.IconOverride) = .empty;
-    lua.c.lua_pushnil(L);
-    while (lua.c.lua_next(L, 1) != 0) {
+    lua.pushNil(L);
+    while (lua.next(L, 1)) {
         if (load.icons.items.len + checked.items.len >= icons_max) {
             return lua.fail(L, "lumen.icons: at most {d} overrides", .{icons_max});
         }
@@ -908,14 +902,14 @@ fn actionOf(
     }
     const has_title = !lua.isNoneOrNil(L, 2);
     if (has_title) _ = try lua.argString(L, 2, function_name);
-    lua.c.lua_createtable(L, 0, 3);
-    _ = lua.c.lua_pushstring(L, kind.ptr);
-    lua.c.lua_setfield(L, -2, "kind");
-    lua.c.lua_pushvalue(L, 1);
-    lua.c.lua_setfield(L, -2, field.ptr);
+    lua.createTable(L, 0, 3);
+    lua.pushString(L, kind);
+    lua.setField(L, -2, "kind");
+    lua.pushValue(L, 1);
+    lua.setField(L, -2, field);
     if (has_title) {
-        lua.c.lua_pushvalue(L, 2);
-        lua.c.lua_setfield(L, -2, "title");
+        lua.pushValue(L, 2);
+        lua.setField(L, -2, "title");
     }
     return 1;
 }
@@ -940,7 +934,7 @@ fn jsonDecode(L: *lua.State) lua.Error!c_int {
 }
 
 fn jsonEncode(L: *lua.State) lua.Error!c_int {
-    if (lua.c.lua_type(L, 1) == lua.c.LUA_TNONE) {
+    if (lua.typeOf(L, 1) == .none) {
         return lua.fail(L, "bad argument #1 to 'lumen.json.encode' (value expected)", .{});
     }
     try json.encode(L, extensionOf(L).gpa(), 1);
@@ -1015,7 +1009,7 @@ const TestExtension = struct {
     }
 
     fn deinit(test_extension: *TestExtension) void {
-        lua.c.lua_close(test_extension.extension.L);
+        lua.close(test_extension.extension.L);
         test_extension.arena_state.deinit();
     }
 
@@ -1024,9 +1018,7 @@ const TestExtension = struct {
         const Code = struct {
             text: [:0]const u8,
             fn run(L: *lua.State, context: *@This()) void {
-                const loaded = lua.c.luaL_loadstring(L, context.text.ptr);
-                if (loaded != lua.c.LUA_OK) _ = lua.c.lua_error(L);
-                lua.c.lua_callk(L, 0, 0, 0, null);
+                lua.runString(L, context.text);
             }
         };
         var context: Code = .{ .text = code };

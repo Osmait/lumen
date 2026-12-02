@@ -1905,8 +1905,7 @@ test "lumen.exec stops at extension deadline without continuing child spawns" {
                 \\  lumen.exec({ "sleep", "1" }, { timeout = 0.02 })
                 \\end
             ;
-            if (lua.c.luaL_loadstring(L, code.ptr) != lua.c.LUA_OK) _ = lua.c.lua_error(L);
-            lua.c.lua_callk(L, 0, 0, 0, null);
+            lua.runString(L, code);
         }
     };
     var handler: Handler = .{ .extension = extension };
