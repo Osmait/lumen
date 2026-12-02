@@ -2,10 +2,12 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const c = @import("c");
+const glib = @import("glib");
 const os = @import("os");
 
 const log = std.log.scoped(.proc);
+
+pub const warnError = glib.warnError;
 
 /// Longest argv the spawn functions take (the program included).
 pub const argv_max = 32;
@@ -20,42 +22,34 @@ pub fn spawn(argv: []const [:0]const u8) bool {
 pub fn spawnInDir(argv: []const [:0]const u8, cwd: ?[*:0]const u8) bool {
     var argv_buffer: Argv = undefined;
     const argv_z = argv_buffer.of(argv) orelse return false;
-    var err: ?*c.GError = null;
     // Reaped here rather than by an intermediate child: GLib otherwise forks
     // the daemon twice (a ~200 MB process) for every command it starts.
-    var pid: c.GPid = 0;
-    const spawned = c.g_spawn_async(
+    const pid = glib.spawn.spawnAsync(
         cwd,
         argv_z,
-        null,
-        c.G_SPAWN_SEARCH_PATH | c.G_SPAWN_DO_NOT_REAP_CHILD,
-        null,
-        null,
-        &pid,
-        &err,
-    );
-    if (spawned == 0) {
-        logError("spawn", argv[0], err);
-        return false;
-    }
-    _ = c.g_child_watch_add(pid, &reapCallback, null);
+        .{ .search_path = true, .do_not_reap_child = true },
+        .proc,
+        "spawn",
+        argv[0],
+    ) orelse return false;
+    glib.spawn.addChildWatch(pid, reapCallback);
     return true;
 }
 
-/// Synchronously reaps a killed child before closing its GPid handle.
-fn reapSync(pid: c.GPid) void {
+/// Synchronously reaps a killed child before closing its Pid handle.
+fn reapSync(pid: glib.spawn.Pid) void {
     var status: i32 = 0;
     while (true) {
         const res = linux.waitpid(pid, &status, 0);
         if (linux.errno(res) == .INTR) continue;
         break;
     }
-    c.g_spawn_close_pid(pid);
+    glib.spawn.closePid(pid);
 }
 
 /// Reaps a child spawned without GLib's intermediate one, when it exits.
-fn reapCallback(pid: c.GPid, _: c_int, _: ?*anyopaque) callconv(.c) void {
-    c.g_spawn_close_pid(pid);
+fn reapCallback(pid: glib.spawn.Pid) void {
+    glib.spawn.closePid(pid);
 }
 
 /// `sh -c <command>`, fire and forget.
@@ -92,26 +86,15 @@ fn outputWithin(
 ) ?[:0]u8 {
     var argv_buffer: Argv = undefined;
     const argv_z = argv_buffer.of(argv) orelse return null;
-    var pid: c.GPid = 0;
-    var stdout_fd: c_int = -1;
-    var err: ?*c.GError = null;
-    const spawned = c.g_spawn_async_with_pipes(
-        null,
+    const child = glib.spawn.spawnAsyncWithStdout(
         argv_z,
-        null,
-        c.G_SPAWN_SEARCH_PATH | c.G_SPAWN_STDERR_TO_DEV_NULL | c.G_SPAWN_DO_NOT_REAP_CHILD,
-        null,
-        null,
-        &pid,
-        null,
-        &stdout_fd,
-        null,
-        &err,
-    );
-    if (spawned == 0) {
-        logError("run", argv[0], err);
-        return null;
-    }
+        .{ .search_path = true, .stderr_to_dev_null = true, .do_not_reap_child = true },
+        .proc,
+        "run",
+        argv[0],
+    ) orelse return null;
+    const pid = child.pid;
+    const stdout_fd = child.stdout_fd;
     defer _ = linux.close(stdout_fd);
     // Any way out but the end of its output (deadline, failed read, cap, no
     // memory) kills it synchronously and reaps it before the pid can be recycled.
@@ -127,11 +110,11 @@ fn outputWithin(
                 switch (linux.errno(reaped)) {
                     .INTR => continue,
                     .SUCCESS => if (reaped == @as(usize, @intCast(pid))) {
-                        c.g_spawn_close_pid(pid);
+                        glib.spawn.closePid(pid);
                     } else {
-                        _ = c.g_child_watch_add(pid, &reapCallback, null);
+                        glib.spawn.addChildWatch(pid, reapCallback);
                     },
-                    else => c.g_spawn_close_pid(pid),
+                    else => glib.spawn.closePid(pid),
                 }
                 break;
             }
@@ -174,15 +157,7 @@ pub fn free(gpa: std.mem.Allocator, text: [:0]u8) void {
 pub fn pipeTo(argv: []const [:0]const u8, input: []const u8) void {
     var argv_buffer: Argv = undefined;
     const argv_z = argv_buffer.of(argv) orelse return;
-    var err: ?*c.GError = null;
-    const flags = c.G_SUBPROCESS_FLAGS_STDIN_PIPE;
-    const subprocess = c.g_subprocess_newv(argv_z, flags, &err) orelse {
-        logError("pipe", argv[0], err);
-        return;
-    };
-    const bytes = c.g_bytes_new(input.ptr, input.len);
-    defer c.g_bytes_unref(bytes);
-    c.g_subprocess_communicate_async(subprocess, bytes, null, &pipeToCallback, null);
+    _ = glib.Subprocess.pipeStdinAsync(argv_z, input, .proc, argv[0]);
 }
 
 /// Called once a `pipeToThen` program has taken all its input and exited
@@ -210,58 +185,40 @@ pub fn pipeToThen(
         if (then) |done| done.callback(done.context, false);
         return;
     };
-    // Reserve the completion box before spawning so OOM notifies without
-    // launching a child whose outcome would otherwise be dropped or misreported.
-    const then_owned: ?*ThenOwned = if (then) |done| blk: {
-        const owned = gpa.create(ThenOwned) catch {
-            done.callback(done.context, false);
-            return;
-        };
-        owned.* = .{ .gpa = gpa, .then = done };
-        break :blk owned;
-    } else null;
-    var err: ?*c.GError = null;
-    const flags = c.G_SUBPROCESS_FLAGS_STDIN_PIPE;
-    const subprocess = c.g_subprocess_newv(argv_z, flags, &err) orelse {
-        if (then_owned) |owned| {
-            const done = owned.then;
-            owned.gpa.destroy(owned);
-            logError("pipe", argv[0], err);
-            done.callback(done.context, false);
-            return;
-        }
-        logError("pipe", argv[0], err);
+    const done = then orelse {
+        _ = glib.Subprocess.pipeStdinAsync(argv_z, input, .proc, argv[0]);
         return;
     };
-    // A copy: `input` is the caller's only until this returns.
-    const bytes = c.g_bytes_new(input.ptr, input.len);
-    defer c.g_bytes_unref(bytes);
-    // `subprocess` is released once the program has its input and exited.
-    c.g_subprocess_communicate_async(subprocess, bytes, null, &pipeToCallback, then_owned);
+    // Reserve the completion box before spawning so OOM notifies without
+    // launching a child whose outcome would otherwise be dropped or misreported.
+    const owned = gpa.create(ThenOwned) catch {
+        done.callback(done.context, false);
+        return;
+    };
+    owned.* = .{ .gpa = gpa, .then = done };
+    if (!glib.Subprocess.pipeStdinAsyncWithCallback(
+        argv_z,
+        input,
+        ThenOwned,
+        owned,
+        onPipeDone,
+        .proc,
+        argv[0],
+    )) {
+        gpa.destroy(owned);
+        done.callback(done.context, false);
+    }
 }
 
-fn pipeToCallback(
-    source: ?*c.GObject,
-    result: *c.GAsyncResult,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const subprocess: *c.GSubprocess = @ptrCast(source.?);
-    defer c.g_object_unref(subprocess);
-    var err: ?*c.GError = null;
-    const finished = c.g_subprocess_communicate_finish(subprocess, result, null, null, &err) != 0;
-    if (!finished) warnError(.proc, err, "write to a program", .{});
-    const owned: *ThenOwned = @ptrCast(@alignCast(data orelse return));
-    const then = owned.then;
+fn onPipeDone(owned: *ThenOwned, ok: bool) void {
+    const done = owned.then;
     owned.gpa.destroy(owned);
-    const ok = finished and c.g_subprocess_get_successful(subprocess) != 0;
-    then.callback(then.context, ok);
+    done.callback(done.context, ok);
 }
 
 /// Whether `name` is on PATH.
 pub fn have(name: [:0]const u8) bool {
-    const program_path = c.g_find_program_in_path(name.ptr) orelse return false;
-    c.g_free(program_path);
-    return true;
+    return glib.env.findProgramInPath(name);
 }
 
 /// A NULL-terminated argv for GLib, on the caller's stack.
@@ -279,30 +236,6 @@ const Argv = struct {
         return &buffer.pointers;
     }
 };
-
-fn logError(what: []const u8, program: []const u8, err: ?*c.GError) void {
-    warnError(.proc, err, "{s} {s}", .{ what, program });
-}
-
-/// Logs a GError, if there is one, as a warning under `scope` ("<what>:
-/// <its message>"), and frees it.
-pub fn warnError(
-    comptime scope: @TypeOf(.enum_literal),
-    err: ?*c.GError,
-    comptime what: []const u8,
-    args: anytype,
-) void {
-    const gerror = err orelse return;
-    defer c.g_error_free(gerror);
-    std.log.scoped(scope).warn(what ++ ": {s}", args ++ .{gerror.message});
-}
-
-/// The display's context for launching apps (startup notification, the
-/// right screen); null without a display. The caller unrefs it.
-pub fn launchContext() ?*c.GAppLaunchContext {
-    const display = c.gdk_display_get_default() orelse return null;
-    return @ptrCast(c.gdk_display_get_app_launch_context(display));
-}
 
 test "argv longer than the buffer is refused, not overflowed" {
     var long: [argv_max + 1][:0]const u8 = @splat("x");
@@ -352,7 +285,7 @@ test "pipeToThen calls back once the program has its input and exited" {
         pipeToThen(std.testing.allocator, case.argv, "hello", then);
         const deadline_ns = os.monotonicNs() + 5 * std.time.ns_per_s;
         while (Seen.calls < calls_expected and os.monotonicNs() < deadline_ns) {
-            _ = c.g_main_context_iteration(null, 1);
+            _ = glib.loop.iterate(true);
         }
         try std.testing.expectEqual(calls_expected, Seen.calls);
         try std.testing.expectEqual(case.ok, Seen.ok_last);

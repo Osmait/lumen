@@ -4,7 +4,7 @@
 //! field (`items[3].actions[2].argv`).
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 const lua = @import("luart").lua;
 const core = @import("core");
 const api = @import("api.zig");
@@ -495,7 +495,7 @@ pub fn parseIcon(
             const in_home = std.mem.startsWith(u8, text, home_prefix);
             const is_path = in_home or std.mem.startsWith(u8, text, "/");
             const capped = lua.cut(text, if (is_path) path_bytes_max else line_bytes_max);
-            const home = std.mem.span(c.g_get_home_dir());
+            const home = glib.env.homeDir();
             const copy = if (in_home)
                 arena.printSentinel(
                     "{s}/{s}",

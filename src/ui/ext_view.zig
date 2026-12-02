@@ -12,6 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("c");
+const glib = @import("glib");
 const gtk = @import("gtk.zig");
 const core = @import("core");
 const item_mod = @import("../item.zig");
@@ -859,14 +860,7 @@ fn open(ui: *Ui, target: [:0]const u8) bool {
     const is_url = std.mem.find(u8, target, url_scheme_separator) != null or
         std.mem.startsWith(u8, target, mailto_scheme);
     if (is_url) {
-        const launch_context = proc.launchContext() orelse return false;
-        defer c.g_object_unref(launch_context);
-        var err: ?*c.GError = null;
-        if (c.g_app_info_launch_default_for_uri(target.ptr, launch_context, &err) == 0) {
-            proc.warnError(.ext, err, "open {s}", .{target});
-            return false;
-        }
-        return true;
+        return glib.gio.launchDefaultForUri(target, .ext, target);
     }
     var path_bytes: [4096]u8 = undefined;
     const path = if (std.mem.startsWith(u8, target, home_prefix))

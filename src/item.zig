@@ -3,7 +3,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const indexes = @import("ext/indexes.zig");
-const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const settings = @import("settings.zig");
 
@@ -12,7 +12,7 @@ pub const Color = enum { red, orange, yellow, green, blue, purple, pink, gray };
 pub const Icon = union(enum) {
     none,
     /// App icon from its .desktop file.
-    gicon: *c.GIcon,
+    gicon: glib.Icon,
     /// Symbolic icon on a coloured tile (built-in commands).
     tile: struct { name: [:0]const u8, color: Color },
     /// A full-colour icon from the icon theme ("firefox"), at full size.
@@ -89,7 +89,7 @@ pub const WindowOperation = enum {
 };
 
 pub const Action = union(enum) {
-    app: *c.GAppInfo,
+    app: glib.AppInfo,
     view: View,
     system: System,
     layout: core.geometry.Layout,

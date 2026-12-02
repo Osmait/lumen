@@ -2,7 +2,7 @@
 //! window afterwards from the returned `Outcome`.
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 const item_mod = @import("item.zig");
 const Item = item_mod.Item;
 const Db = @import("sys/Db.zig");
@@ -10,7 +10,6 @@ const proc = @import("sys/proc.zig");
 const hypr = @import("sys/hypr.zig");
 const core = @import("core");
 const os = @import("os");
-const Apps = @import("providers/Apps.zig");
 const settings_mod = @import("settings.zig");
 const Settings = settings_mod.Settings;
 
@@ -106,9 +105,9 @@ fn settingOf(item: *const Item) item_mod.Setting {
 fn copyPath(item: *const Item) void {
     switch (item.action) {
         .app => |app_info| {
-            const desktop_app_info = Apps.asDesktop(app_info) orelse return;
-            const filename = c.g_desktop_app_info_get_filename(desktop_app_info) orelse return;
-            copy(std.mem.span(filename));
+            const desktop_app_info = app_info.asDesktop() orelse return;
+            const filename = desktop_app_info.filename() orelse return;
+            copy(filename);
         },
         .file => |file| copy(file.path),
         // `item.actionsFor` offers Copy Path on apps and files only.
@@ -167,11 +166,9 @@ fn touchClip(context: Context, item: *const Item) void {
 }
 
 fn trash(path: [:0]const u8) Outcome {
-    const file = c.g_file_new_for_path(path);
-    defer c.g_object_unref(file);
-    var err: ?*c.GError = null;
-    if (c.g_file_trash(file, null, &err) == 0) {
-        proc.warnError(.actions, err, "trash {s}", .{path});
+    const file = glib.File.forPath(path);
+    defer file.deinit();
+    if (!file.trash(.actions, path)) {
         return .{ .failed = "Could not move it to the trash" };
     }
     return .refresh_view;
@@ -182,9 +179,9 @@ fn trash(path: [:0]const u8) Outcome {
 /// the file manager).
 pub fn openFile(context: Context, path: [:0]const u8, entry: core.file_kind.Entry) bool {
     const name = baseName(path);
-    const mime = if (entry == .folder) null else c.g_content_type_guess(path, null, 0, null);
-    defer if (mime) |mime_type| c.g_free(mime_type);
-    const mime_text = if (mime) |mime_type| std.mem.span(mime_type) else "";
+    const mime = if (entry == .folder) null else glib.gio.guessContentType(path);
+    defer if (mime) |mime_type| mime_type.deinit();
+    const mime_text = if (mime) |mime_type| mime_type.slice() else "";
     const kind = core.file_kind.of(mime_text, name, entry);
     const chosen = switch (entry) {
         .folder => context.settings.appFor("", kind),
@@ -197,36 +194,21 @@ pub fn openFile(context: Context, path: [:0]const u8, entry: core.file_kind.Entr
         // Uninstalled since it was chosen: the system default still works.
         log.warn("open with {s}: app not found, using the default", .{app});
     }
-    const uri = c.g_filename_to_uri(path, null, null) orelse return false;
-    defer c.g_free(uri);
-    const launch_context = proc.launchContext() orelse return false;
-    defer c.g_object_unref(launch_context);
-    var err: ?*c.GError = null;
-    if (c.g_app_info_launch_default_for_uri(uri, launch_context, &err) == 0) {
-        proc.warnError(.actions, err, "open {s}", .{path});
-        return false;
-    }
-    return true;
+    const uri = glib.gio.filenameToUri(path) orelse return false;
+    defer uri.deinit();
+    return glib.gio.launchDefaultForUri(uri.slice(), .actions, path);
 }
 
 /// Opens `path` with the app whose desktop file id is `app_id`; false when
 /// there is no such app or launching it failed.
 pub fn openWith(path: [:0]const u8, app_id: [:0]const u8) bool {
-    const desktop_app_info = c.g_desktop_app_info_new(app_id) orelse return false;
-    defer c.g_object_unref(desktop_app_info);
-    const uri = c.g_filename_to_uri(path, null, null) orelse return false;
-    defer c.g_free(uri);
-    const uris = c.g_list_append(null, uri);
-    defer c.g_list_free(uris);
-    const launch_context = proc.launchContext() orelse return false;
-    defer c.g_object_unref(launch_context);
-    const app_info: *c.GAppInfo = @ptrCast(desktop_app_info);
-    var err: ?*c.GError = null;
-    if (c.g_app_info_launch_uris(app_info, uris, launch_context, &err) == 0) {
-        proc.warnError(.actions, err, "open with {s}", .{app_id});
-        return false;
-    }
-    return true;
+    const desktop_app_info = glib.DesktopAppInfo.byId(app_id) orelse return false;
+    defer desktop_app_info.unref();
+    const uri = glib.gio.filenameToUri(path) orelse return false;
+    defer uri.deinit();
+    const launch_context = glib.LaunchContext.forDefaultDisplay() orelse return false;
+    defer launch_context.unref();
+    return desktop_app_info.asAppInfo().launchUri(uri.ptr, launch_context, .actions, app_id);
 }
 
 /// The editor from Settings (else $VISUAL/$EDITOR, else nvim) at `line`:
@@ -265,18 +247,8 @@ pub fn words(
     arena: std.mem.Allocator,
     command: []const u8,
 ) std.mem.Allocator.Error![]const [:0]const u8 {
-    const command_terminated = try arena.dupeSentinel(u8, command, 0);
-    var argv: ?[*]?[*:0]u8 = null;
-    if (c.g_shell_parse_argv(command_terminated, null, &argv, null) == 0) {
-        return arena.dupe([:0]const u8, &.{command_terminated});
-    }
-    defer c.g_strfreev(argv);
-    var list: std.ArrayList([:0]const u8) = .empty;
-    var word_index: usize = 0;
-    while (argv.?[word_index]) |word| : (word_index += 1) {
-        try list.append(arena, try arena.dupeSentinel(u8, std.mem.span(word), 0));
-    }
-    return list.items;
+    return (try glib.env.shellParseArgv(arena, command)) orelse
+        arena.dupe([:0]const u8, &.{try arena.dupeSentinel(u8, command, 0)});
 }
 
 fn resolveEditor(settings: *const Settings) []const u8 {
@@ -291,8 +263,7 @@ pub fn autoEditor() [:0]const u8 {
 /// The environment variable `name`, or null when it is unset or empty (an
 /// empty $VISUAL names no editor: the next choice is taken).
 fn envNamed(name: [*:0]const u8) ?[:0]const u8 {
-    const value = std.mem.span(c.g_getenv(name) orelse return null);
-    return if (value.len > 0) value else null;
+    return glib.env.getNonEmpty(name);
 }
 
 /// What runs when no terminal or editor is set, none of the known ones is
@@ -438,73 +409,26 @@ fn baseName(program: []const u8) []const u8 {
 /// spoken by Dolphin, Nautilus, Thunar...). The URI goes as a D-Bus value,
 /// never through text a parser reads (a quote in a file name broke that).
 fn showInFolder(path: [:0]const u8) void {
-    const uri = c.g_filename_to_uri(path, null, null) orelse return;
-    defer c.g_free(uri);
-    const uris = [_][*:0]const u8{uri};
-    const arguments = [_]*c.GVariant{ c.g_variant_new_strv(&uris, 1), c.g_variant_new_string("") };
-    // Kept until the bus is there: the call takes it then.
-    const parameters = c.g_variant_ref_sink(c.g_variant_new_tuple(&arguments, arguments.len));
-    c.g_bus_get(c.G_BUS_TYPE_SESSION, null, &showInFolderBusCallback, parameters);
-}
-
-fn showInFolderBusCallback(
-    _: ?*c.GObject,
-    result: *c.GAsyncResult,
-    data: ?*anyopaque,
-) callconv(.c) void {
-    const parameters: *c.GVariant = @ptrCast(data.?);
-    defer c.g_variant_unref(parameters);
-    var err: ?*c.GError = null;
-    const bus = c.g_bus_get_finish(result, &err) orelse
-        return proc.warnError(.actions, err, "show in folder", .{});
-    defer c.g_object_unref(bus);
-    c.g_dbus_connection_call(
-        bus,
-        "org.freedesktop.FileManager1",
-        "/org/freedesktop/FileManager1",
-        "org.freedesktop.FileManager1",
-        "ShowItems",
-        parameters,
-        null,
-        c.G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        null,
-        &showItemsCallback,
-        null,
-    );
-}
-
-fn showItemsCallback(
-    source: ?*c.GObject,
-    result: *c.GAsyncResult,
-    _: ?*anyopaque,
-) callconv(.c) void {
-    var err: ?*c.GError = null;
-    const reply = c.g_dbus_connection_call_finish(@ptrCast(source.?), result, &err) orelse
-        return proc.warnError(.actions, err, "show in folder", .{});
-    c.g_variant_unref(reply);
+    const uri = glib.gio.filenameToUri(path) orelse return;
+    defer uri.deinit();
+    glib.dbus.showItemsInFileManager(uri.ptr, .actions);
 }
 
 /// Puts the file itself on the clipboard (paste it in a file manager or a
 /// chat), as a text/uri-list.
 fn copyFile(context: Context, path: [:0]const u8) void {
-    const uri = c.g_filename_to_uri(path, null, null) orelse return;
-    defer c.g_free(uri);
-    const list = context.gpa.print("{s}\r\n", .{uri}) catch return;
+    const uri = glib.gio.filenameToUri(path) orelse return;
+    defer uri.deinit();
+    const list = context.gpa.print("{s}\r\n", .{uri.slice()}) catch return;
     defer context.gpa.free(list);
     proc.pipeTo(&.{ "wl-copy", "--type", "text/uri-list" }, list);
 }
 
-fn launch(app_info: *c.GAppInfo) Outcome {
+fn launch(app_info: glib.AppInfo) Outcome {
     const failed: Outcome = .{ .failed = "Could not launch it" };
-    const launch_context = proc.launchContext() orelse return failed;
-    defer c.g_object_unref(launch_context);
-    var err: ?*c.GError = null;
-    if (c.g_app_info_launch(app_info, null, launch_context, &err) == 0) {
-        proc.warnError(.actions, err, "launch", .{});
-        return failed;
-    }
-    return .hide;
+    const launch_context = glib.LaunchContext.forDefaultDisplay() orelse return failed;
+    defer launch_context.unref();
+    return if (app_info.launch(launch_context, .actions)) .hide else failed;
 }
 
 fn focusWindow(context: Context, item: *const Item) void {

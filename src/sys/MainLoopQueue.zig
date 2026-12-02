@@ -3,7 +3,7 @@
 //! shutdown drains any remaining idle sources and destroys pending payloads.
 
 const std = @import("std");
-const c = @import("c");
+const glib = @import("glib");
 
 pub fn MainLoopQueue(comptime T: type) type {
     return struct {
@@ -12,7 +12,7 @@ pub fn MainLoopQueue(comptime T: type) type {
         const Node = struct {
             queue: *Queue,
             value: T,
-            source_id: c_uint = 0,
+            source: glib.loop.Source = .{},
             prev: ?*Node = null,
             next: ?*Node = null,
         };
@@ -46,9 +46,8 @@ pub fn MainLoopQueue(comptime T: type) type {
             node.next = queue.head;
             if (queue.head) |head| head.prev = node;
             queue.head = node;
-            const source_id = c.g_idle_add(&idleCallback, node);
-            node.source_id = source_id;
-            if (source_id == 0) {
+            node.source = glib.loop.addIdle(Node, node, idleCallback);
+            if (!node.source.active()) {
                 queue.unlink(node);
                 queue.lock.unlock(queue.io);
                 queue.destroy_fn(queue.gpa, value);
@@ -66,7 +65,7 @@ pub fn MainLoopQueue(comptime T: type) type {
             queue.lock.unlock(queue.io);
             while (cursor) |node| {
                 const next = node.next;
-                if (node.source_id != 0) _ = c.g_source_remove(node.source_id);
+                node.source.cancel();
                 queue.destroy_fn(queue.gpa, node.value);
                 queue.gpa.destroy(node);
                 cursor = next;
@@ -84,7 +83,7 @@ pub fn MainLoopQueue(comptime T: type) type {
                 const next = node.next;
                 if (matchFn(node.value)) {
                     queue.unlink(node);
-                    if (node.source_id != 0) _ = c.g_source_remove(node.source_id);
+                    node.source.cancel();
                     if (found == null) {
                         found = node.value;
                     } else {
@@ -108,8 +107,7 @@ pub fn MainLoopQueue(comptime T: type) type {
             node.next = null;
         }
 
-        fn idleCallback(data: ?*anyopaque) callconv(.c) c.gboolean {
-            const node: *Node = @ptrCast(@alignCast(data.?));
+        fn idleCallback(node: *Node) glib.loop.Control {
             const queue = node.queue;
             queue.lock.lockUncancelable(queue.io);
             queue.unlink(node);
@@ -119,10 +117,10 @@ pub fn MainLoopQueue(comptime T: type) type {
             queue.gpa.destroy(node);
             if (stopped) {
                 queue.destroy_fn(queue.gpa, value);
-                return 0;
+                return .stop;
             }
             queue.deliver_fn(queue.context, value);
-            return 0;
+            return .stop;
         }
     };
 }

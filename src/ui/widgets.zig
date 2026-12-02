@@ -597,7 +597,7 @@ pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *c.
             return gtk.widget(image);
         },
         .gicon => |gicon| {
-            const image = gtk.imageFromGicon(gicon);
+            const image = gtk.imageFromGicon(gicon.raw());
             c.gtk_image_set_pixel_size(image, size_px);
             gtk.addClass(image, css_class.app_icon);
             return gtk.widget(image);

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
@@ -197,15 +197,18 @@ pub fn fileIcon(ui: *Ui, path: [:0]const u8, is_directory: bool) item_mod.Icon {
             const key_lower = std.ascii.lowerString(key_bytes[0..key.len], key);
             if (config.keyIcon(ui, key_lower)) |icon| return icon;
         }
-        const guessed_type = c.g_content_type_guess(path, null, 0, null);
-        defer if (guessed_type) |type_name| c.g_free(type_name);
-        const content_type: [*:0]const u8 = guessed_type orelse labels.mime_unknown;
+        const guessed_type = glib.gio.guessContentType(path);
+        defer if (guessed_type) |type_name| type_name.deinit();
+        const content_type: [:0]const u8 = if (guessed_type) |type_name|
+            type_name.slice()
+        else
+            labels.mime_unknown;
         // Pictures, sounds and videos by their type, whatever the extension:
         // a list of extensions left most with a grey badge (MYP-583).
-        if (!core.file_badge.isMedia(std.mem.span(content_type), name)) {
+        if (!core.file_badge.isMedia(content_type, name)) {
             if (fileBadge(ui, name)) |icon| return icon;
         }
-        return .{ .gicon = typeIcon(content_type) orelse return .none };
+        return .{ .gicon = typeIcon(content_type.ptr) orelse return .none };
     }
     return .{ .gicon = typeIcon("inode/directory") orelse return .none };
 }
@@ -221,20 +224,20 @@ fn fileBadge(ui: *Ui, name: []const u8) ?item_mod.Icon {
 
 /// One GIcon per content type, kept for good (a few dozen): the files view
 /// made a new one for every row of every keystroke.
-var type_icons: std.StringHashMapUnmanaged(*c.GIcon) = .empty;
+var type_icons: std.StringHashMapUnmanaged(glib.Icon) = .empty;
 
-fn typeIcon(content_type: [*:0]const u8) ?*c.GIcon {
+fn typeIcon(content_type: [*:0]const u8) ?glib.Icon {
     const key = std.mem.span(content_type);
     if (type_icons.get(key)) |icon| return icon;
-    const icon = c.g_content_type_get_icon(content_type);
+    const icon = glib.Icon.forContentType(content_type);
     const gpa = std.heap.c_allocator;
     const owned = gpa.dupe(u8, key) catch {
-        c.g_object_unref(icon);
+        icon.unref();
         return null;
     };
     type_icons.put(gpa, owned, icon) catch {
         gpa.free(owned);
-        c.g_object_unref(icon);
+        icon.unref();
         return null;
     };
     return icon;

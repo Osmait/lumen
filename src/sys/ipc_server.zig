@@ -10,7 +10,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
-const c = @import("c");
+const glib = @import("glib");
 const ipc = @import("../ipc.zig");
 const os = @import("os");
 const failed = os.unix.failed;
@@ -48,9 +48,9 @@ const Server = struct {
         /// `connections_max` until a connection ends (`Connection.close`).
         paused,
         /// Watched for connections: the GLib source.
-        watching: c_uint,
+        watching: glib.loop.Source,
         /// Out of descriptors: the GLib timer that watches it again.
-        backing_off: c_uint,
+        backing_off: glib.loop.Source,
     };
 
     fn listening(listener: *const Server) bool {
@@ -83,8 +83,7 @@ pub const ListenError = error{
 /// logged here, and the daemon runs on.
 pub fn start(allocator: std.mem.Allocator, app_id: []const u8, handler: Handler) void {
     os.assertMainThread();
-    const runtime_dir_z = c.g_getenv(ipc.env.runtime_dir);
-    const runtime_dir = if (runtime_dir_z) |value| std.mem.span(value) else "";
+    const runtime_dir = glib.env.get(ipc.env.runtime_dir) orelse "";
     listenIn(allocator, runtime_dir, app_id, handler) catch |err| {
         log.warn("no socket ({t}): `lumen` goes through lumen-gtk, slower", .{err});
     };
@@ -190,7 +189,7 @@ pub fn stop() void {
     if (!server.listening()) return;
     switch (server.accepting) {
         .paused => {},
-        .watching, .backing_off => |source| _ = c.g_source_remove(source),
+        .watching, .backing_off => |*source| source.cancel(),
     }
     server.accepting = .paused;
     _ = linux.close(server.listen_fd);
@@ -232,11 +231,11 @@ const backoff_ms = 500;
 fn watchSocket() void {
     assert(server.listening());
     assert(server.accepting == .paused);
-    const source = c.g_unix_fd_add(server.listen_fd, c.G_IO_IN, &acceptCallback, null);
+    const source = glib.loop.addUnixFdVoid(server.listen_fd, .{ .in = true }, acceptCallback);
     server.accepting = .{ .watching = source };
 }
 
-fn acceptCallback(fd: c_int, _: c_uint, _: ?*anyopaque) callconv(.c) c.gboolean {
+fn acceptCallback(fd: i32, _: glib.loop.IoMask) glib.loop.Control {
     assert(server.accepting == .watching);
     for (0..accepts_max) |_| {
         if (server.connections_open == connections_max) return pauseUntilRoom();
@@ -252,29 +251,31 @@ fn acceptCallback(fd: c_int, _: c_uint, _: ?*anyopaque) callconv(.c) c.gboolean 
         };
         Connection.open(@intCast(accepted));
     }
-    return 1;
+    return .keep;
 }
 
 /// Stops watching the socket until a connection ends. Returns what removes
 /// the socket's current watch.
-fn pauseUntilRoom() c.gboolean {
+fn pauseUntilRoom() glib.loop.Control {
     server.accepting = .paused;
-    return 0;
+    return .stop;
 }
 
 /// Stops watching the socket for `backoff_ms`. Returns what removes the
 /// socket's current watch.
-fn backOff() c.gboolean {
-    server.accepting = .{ .backing_off = c.g_timeout_add(backoff_ms, &backOffCallback, null) };
-    return 0;
+fn backOff() glib.loop.Control {
+    server.accepting = .{
+        .backing_off = glib.loop.addTimeoutVoid(backoff_ms, backOffCallback),
+    };
+    return .stop;
 }
 
-fn backOffCallback(_: ?*anyopaque) callconv(.c) c.gboolean {
+fn backOffCallback() glib.loop.Control {
     assert(server.accepting == .backing_off);
     // The source ends with this call: watchSocket must see it gone.
     server.accepting = .paused;
     watchSocket();
-    return 0;
+    return .stop;
 }
 
 /// One client: its request as it arrives, then the answer as it leaves.
@@ -284,8 +285,8 @@ const Connection = struct {
     /// The request, then the answer.
     bytes: std.ArrayList(u8) = .empty,
     sent: usize = 0,
-    watch: c_uint = 0,
-    timer: c_uint = 0,
+    watch: glib.loop.Source = .{},
+    timer: glib.loop.Source = .{},
 
     fn open(fd: linux.fd_t) void {
         // Only our own user (the folder is owner-only already).
@@ -307,15 +308,15 @@ const Connection = struct {
         slot.* = self;
         server.connections_open += 1;
         assert(server.connections_open <= connections_max);
-        self.watch = c.g_unix_fd_add(fd, c.G_IO_IN, &readableCallback, self);
-        self.timer = c.g_timeout_add(client_timeout_ms, &timeoutCallback, self);
+        self.watch = glib.loop.addUnixFd(fd, .{ .in = true }, Connection, self, readableCallback);
+        self.timer = glib.loop.addTimeout(client_timeout_ms, Connection, self, timeoutCallback);
     }
 
     /// Ends the connection, from anywhere, its own callbacks included (a
     /// source removed while it runs is safe in GLib).
     fn close(self: *Connection) void {
-        if (self.watch != 0) _ = c.g_source_remove(self.watch);
-        if (self.timer != 0) _ = c.g_source_remove(self.timer);
+        self.watch.cancel();
+        self.timer.cancel();
         _ = linux.close(self.fd);
         self.bytes.deinit(server.gpa.?);
         for (&server.connections) |*slot| {
@@ -328,30 +329,28 @@ const Connection = struct {
         if (server.listening() and server.accepting == .paused) watchSocket();
     }
 
-    fn readableCallback(_: c_int, _: c_uint, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self: *Connection = @ptrCast(@alignCast(data));
+    fn readableCallback(_: i32, _: glib.loop.IoMask, self: *Connection) glib.loop.Control {
         switch (self.read()) {
-            .more => return 1,
+            .more => return .keep,
             .failed => self.close(),
             .done => self.answer(),
         }
-        return 0;
+        return .stop;
     }
 
-    fn writableCallback(_: c_int, _: c_uint, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self: *Connection = @ptrCast(@alignCast(data));
+    fn writableCallback(_: i32, _: glib.loop.IoMask, self: *Connection) glib.loop.Control {
         self.flush();
-        return 1;
+        return .keep;
     }
 
-    fn timeoutCallback(data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self: *Connection = @ptrCast(@alignCast(data));
+    fn timeoutCallback(self: *Connection) glib.loop.Control {
         log.warn("dropped a client too slow to {s}", .{switch (self.phase) {
             .request => "send its request",
             .answer => "take the answer",
         }});
+        self.timer.clear();
         self.close();
-        return 0;
+        return .stop;
     }
 
     /// Reads what the client has sent so far; done at the end of its input
@@ -397,10 +396,8 @@ const Connection = struct {
 
     /// Runs the request and starts sending the answer.
     fn answer(self: *Connection) void {
-        _ = c.g_source_remove(self.watch);
-        _ = c.g_source_remove(self.timer);
-        self.watch = 0;
-        self.timer = 0;
+        self.watch.cancel();
+        self.timer.cancel();
         self.phase = .answer;
         const request = ipc.parse(self.bytes.items) orelse {
             log.warn("dropped a malformed request", .{});
@@ -468,9 +465,9 @@ const Connection = struct {
     /// first time only; the deadline covers the whole answer.
     fn watchWritable(self: *Connection) void {
         assert(self.phase == .answer);
-        if (self.watch != 0) return;
-        self.watch = c.g_unix_fd_add(self.fd, c.G_IO_OUT, &writableCallback, self);
-        self.timer = c.g_timeout_add(client_timeout_ms, &timeoutCallback, self);
+        if (self.watch.active()) return;
+        self.watch = glib.loop.addUnixFd(self.fd, .{ .out = true }, Connection, self, writableCallback);
+        self.timer = glib.loop.addTimeout(client_timeout_ms, Connection, self, timeoutCallback);
     }
 };
 
@@ -574,7 +571,7 @@ fn iterateUntil(done: *const fn () bool) u64 {
     var longest_ns: u64 = 0;
     while (!done() and os.monotonicNs() - start_ns < 5 * std.time.ns_per_s) {
         const turn_ns = os.monotonicNs();
-        const busy = c.g_main_context_iteration(null, 0) != 0;
+        const busy = glib.loop.iterate(false);
         longest_ns = @max(longest_ns, os.monotonicNs() - turn_ns);
         if (!busy) os.sleepUs(500);
     }
@@ -703,7 +700,7 @@ test "shutdown ends the connections still open" {
     defer _ = linux.close(silent);
     const deadline_ns = os.monotonicNs() + 2 * std.time.ns_per_s;
     while (server.connections_open == 0 and os.monotonicNs() < deadline_ns) {
-        _ = c.g_main_context_iteration(null, 0);
+        _ = glib.loop.iterate(false);
     }
     try testing.expectEqual(@as(usize, 1), server.connections_open);
     shutdown();
