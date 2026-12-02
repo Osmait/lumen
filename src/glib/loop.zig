@@ -2,6 +2,15 @@
 
 const std = @import("std");
 const c = @import("c");
+const spawn = @import("spawn.zig");
+
+pub const priority_low: c_int = c.G_PRIORITY_LOW;
+
+pub const Signal = enum(c_int) {
+    hup = c.SIGHUP,
+    int = c.SIGINT,
+    term = c.SIGTERM,
+};
 
 pub const Control = enum {
     keep,
@@ -84,6 +93,21 @@ pub fn addIdleVoid(comptime callback: fn () Control) Source {
     return .{ .id = c.g_idle_add(&Trampoline.call, null) };
 }
 
+pub fn addIdleFull(
+    priority: c_int,
+    comptime T: type,
+    context: *T,
+    comptime callback: fn (*T) Control,
+) Source {
+    const Trampoline = struct {
+        fn call(data: ?*anyopaque) callconv(.c) c.gboolean {
+            const ctx: *T = @ptrCast(@alignCast(data.?));
+            return callback(ctx).toRaw();
+        }
+    };
+    return .{ .id = c.g_idle_add_full(priority, &Trampoline.call, context, null) };
+}
+
 pub fn addTimeout(
     ms: u32,
     comptime T: type,
@@ -121,6 +145,36 @@ pub fn addTimeoutSeconds(
         }
     };
     return .{ .id = c.g_timeout_add_seconds(seconds, &Trampoline.call, context) };
+}
+
+pub fn addTimeoutSecondsVoid(seconds: u32, comptime callback: fn () Control) Source {
+    const Trampoline = struct {
+        fn call(_: ?*anyopaque) callconv(.c) c.gboolean {
+            return callback().toRaw();
+        }
+    };
+    return .{ .id = c.g_timeout_add_seconds(seconds, &Trampoline.call, null) };
+}
+
+pub fn addUnixSignal(signal: Signal, comptime callback: fn () Control) Source {
+    const Trampoline = struct {
+        fn call(_: ?*anyopaque) callconv(.c) c.gboolean {
+            return callback().toRaw();
+        }
+    };
+    return .{ .id = c.g_unix_signal_add(@backingInt(signal), &Trampoline.call, null) };
+}
+
+pub fn addChildWatch(
+    pid: spawn.Pid,
+    comptime callback: fn (spawn.Pid, c_int) void,
+) Source {
+    const Trampoline = struct {
+        fn call(child_pid: spawn.Pid, status: c_int, _: ?*anyopaque) callconv(.c) void {
+            callback(child_pid, status);
+        }
+    };
+    return .{ .id = c.g_child_watch_add(pid, &Trampoline.call, null) };
 }
 
 pub fn addUnixFd(

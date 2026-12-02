@@ -11,7 +11,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const glib = @import("glib");
 const gtk = @import("gtk.zig");
 const core = @import("core");
@@ -32,7 +31,7 @@ const form_view = @import("form_view.zig");
 const log = std.log.scoped(.ext);
 
 pub const PendingCommand = struct {
-    caller: *c.GApplicationCommandLine,
+    caller: glib.CommandLine,
     target: [:0]u8,
     query: ?[:0]u8,
 };
@@ -80,17 +79,13 @@ pub fn commandFailureMessage(
     ) catch "lumen: no such command\n";
 }
 
-fn refCommandLine(caller: *c.GApplicationCommandLine) *c.GApplicationCommandLine {
-    return @ptrCast(c.g_object_ref(caller));
-}
-
 fn appendPendingCommand(
     gpa: std.mem.Allocator,
     pending: *std.ArrayList(PendingCommand),
-    caller: *c.GApplicationCommandLine,
+    caller: glib.CommandLine,
     target: []const u8,
     query: ?[*:0]const u8,
-    comptime refFn: fn (*c.GApplicationCommandLine) *c.GApplicationCommandLine,
+    comptime refFn: fn (glib.CommandLine) glib.CommandLine,
 ) std.mem.Allocator.Error!void {
     const target_copy = try gpa.dupeSentinel(u8, target, 0);
     errdefer gpa.free(target_copy);
@@ -110,7 +105,7 @@ fn appendPendingCommand(
 /// Queues a `--command` invocation while the initial extension registry is still loading.
 pub fn deferCommand(
     ui: *Ui,
-    caller: *c.GApplicationCommandLine,
+    caller: glib.CommandLine,
     target: []const u8,
     query: ?[*:0]const u8,
 ) bool {
@@ -120,13 +115,13 @@ pub fn deferCommand(
         caller,
         target,
         query,
-        refCommandLine,
+        glib.CommandLine.ref,
     ) catch return false;
     return true;
 }
 
 fn freePendingCommand(ui: *Ui, entry: PendingCommand) void {
-    c.g_object_unref(entry.caller);
+    entry.caller.unref();
     ui.gpa.free(entry.target);
     if (entry.query) |q| ui.gpa.free(q);
 }
@@ -138,12 +133,12 @@ fn resolvePendingCommands(ui: *Ui) void {
         defer freePendingCommand(ui, entry);
         const query_ptr: ?[*:0]const u8 = if (entry.query) |q| q.ptr else null;
         if (openTarget(ui, entry.target, query_ptr)) {
-            c.g_application_command_line_set_exit_status(entry.caller, 0);
+            entry.caller.setExitStatus(0);
         } else {
             var buf: [256]u8 = undefined;
             const msg = commandFailureMessage(ui.ext_registry, entry.target, &buf);
-            c.g_application_command_line_printerr(entry.caller, "%s", msg.ptr);
-            c.g_application_command_line_set_exit_status(entry.caller, 1);
+            entry.caller.printErr(msg);
+            entry.caller.setExitStatus(1);
         }
     }
     ui.pending_commands.clearRetainingCapacity();
@@ -152,11 +147,8 @@ fn resolvePendingCommands(ui: *Ui) void {
 /// Cancels any deferred `--command` callers at daemon shutdown.
 pub fn cancelPendingCommands(ui: *Ui) void {
     for (ui.pending_commands.items) |entry| {
-        c.g_application_command_line_printerr(
-            entry.caller,
-            "lumen: daemon stopped before extensions loaded\n",
-        );
-        c.g_application_command_line_set_exit_status(entry.caller, 1);
+        entry.caller.printErr("lumen: daemon stopped before extensions loaded\n");
+        entry.caller.setExitStatus(1);
         freePendingCommand(ui, entry);
     }
     ui.pending_commands.deinit(ui.gpa);
@@ -178,7 +170,7 @@ pub fn ensureInitialRegistry(ui: *Ui) void {
 pub fn start(ui: *Ui) void {
     var data_dir_bytes: [4096]u8 = undefined;
     const data_dir = std.mem.print(&data_dir_bytes, "{s}/lumen", .{
-        std.mem.span(c.g_get_user_data_dir()),
+        glib.env.userDataDir(),
     }) catch return;
     ui.ext_host = Host.start(ui.gpa, ui.io, ui.config_dir, data_dir, .{
         .context = ui,
@@ -867,7 +859,7 @@ fn open(ui: *Ui, target: [:0]const u8) bool {
         std.mem.printSentinel(
             &path_bytes,
             "{s}/{s}",
-            .{ std.mem.span(c.g_get_home_dir()), target[home_prefix.len..] },
+            .{ glib.env.homeDir(), target[home_prefix.len..] },
             0,
         ) catch return false
     else
@@ -882,10 +874,10 @@ fn open(ui: *Ui, target: [:0]const u8) bool {
 // --------------------------------------------------------------- keymaps
 
 /// A keymap from init.lua or an extension: opens its command or view.
-pub fn keymap(ui: *Ui, keyval: c_uint, state: c.GdkModifierType) bool {
+pub fn keymap(ui: *Ui, keyval: c_uint, state: glib.keys.ModifierType) bool {
     const registry = ui.ext_registry orelse return false;
-    const mask = c.GDK_CONTROL_MASK | c.GDK_ALT_MASK | c.GDK_SHIFT_MASK | c.GDK_SUPER_MASK;
-    const key = c.gdk_keyval_to_lower(keyval);
+    const mask = glib.keys.ctrl_mask | glib.keys.alt_mask | glib.keys.shift_mask | glib.keys.super_mask;
+    const key = glib.keys.toLower(keyval);
     for (registry.keymaps) |binding| {
         if (binding.keyval != key or binding.modifiers != state & mask) continue;
         if (!openTarget(ui, binding.target, null)) {
@@ -1146,12 +1138,12 @@ test "keepsShownRowsForSearch rejects stale rows when switching commands" {
 test "appendPendingCommand frees copies and avoids caller ref on any OOM" {
     const MockRef = struct {
         var count: usize = 0;
-        fn ref(caller: *c.GApplicationCommandLine) *c.GApplicationCommandLine {
+        fn ref(caller: glib.CommandLine) glib.CommandLine {
             count += 1;
             return caller;
         }
     };
-    const dummy: *c.GApplicationCommandLine = @ptrFromInt(@alignOf(usize));
+    const dummy = comptime glib.CommandLine.fromAddressForTest(@alignOf(usize));
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn check(gpa: std.mem.Allocator) !void {
             MockRef.count = 0;

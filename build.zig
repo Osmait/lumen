@@ -7,6 +7,7 @@
 //!          -> core, os
 //!   c      hand-written GLib/GIO/GTK4/gtk4-layer-shell bindings
 //!   glib   idiomatic Zig wrappers over GLib/GIO/GDK-keys -> c
+//!   gtk    idiomatic Zig wrappers over GTK4/GDK/Pango/layer-shell -> c, glib
 //!   sqlite SQLite through translate-c
 //!   lua    Lua 5.4 through translate-c
 //!   luart  Lua for extensions: the C API with longjmp-safe rules, JSON
@@ -50,12 +51,14 @@ pub fn build(b: *std.Build) void {
     const luart = luartModule(b, target, optimize, libraries.lua, base.os);
     const c_module = cModule(b, target, optimize);
     const glib = glibModule(b, target, optimize, c_module);
+    const gtk = gtkModule(b, target, optimize, c_module, glib);
     const daemon = daemonModule(b, .{
         .target = target,
         .optimize = optimize,
         .base = base,
         .c = c_module,
         .glib = glib,
+        .gtk = gtk,
         .sqlite = libraries.sqlite,
         .luart = luart,
         .build_options = build_options,
@@ -71,7 +74,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run unit tests");
-    const tested = [_]*std.Build.Module{ base.core, base.os, base.index, luart, glib, daemon, client };
+    const tested = [_]*std.Build.Module{ base.core, base.os, base.index, luart, glib, gtk, daemon, client };
     for (tested) |module| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
@@ -285,6 +288,25 @@ fn glibModule(
     return glib;
 }
 
+/// Idiomatic Zig wrappers over GTK4/GDK/Pango/gtk4-layer-shell (src/gtk), over `c` and `glib`.
+fn gtkModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    c_module: *std.Build.Module,
+    glib: *std.Build.Module,
+) *std.Build.Module {
+    const gtk = b.createModule(.{
+        .root_source_file = b.path("src/gtk/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gtk.addImport("c", c_module);
+    gtk.addImport("glib", glib);
+    return gtk;
+}
+
 /// The daemon's root module (src/main.zig) with everything it imports.
 fn daemonModule(b: *std.Build, options: struct {
     target: std.Build.ResolvedTarget,
@@ -292,6 +314,7 @@ fn daemonModule(b: *std.Build, options: struct {
     base: BaseModules,
     c: *std.Build.Module,
     glib: *std.Build.Module,
+    gtk: *std.Build.Module,
     sqlite: *std.Build.Module,
     luart: *std.Build.Module,
     build_options: *std.Build.Step.Options,
@@ -307,6 +330,7 @@ fn daemonModule(b: *std.Build, options: struct {
     daemon.addImport("index", options.base.index);
     daemon.addImport("c", options.c);
     daemon.addImport("glib", options.glib);
+    daemon.addImport("gtk", options.gtk);
     daemon.addImport("sqlite", options.sqlite);
     daemon.addImport("luart", options.luart);
     daemon.addOptions("build_options", options.build_options);

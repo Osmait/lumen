@@ -27,6 +27,16 @@ pub const InputStream = struct {
         err: ?errors.Error,
     };
 
+    pub fn raw(self: InputStream) *c.GInputStream {
+        return self.ptr;
+    }
+
+    pub fn memoryInputStreamFromData(data: []const u8) InputStream {
+        return .{
+            .ptr = c.g_memory_input_stream_new_from_data(data.ptr, @intCast(data.len), null),
+        };
+    }
+
     pub fn close(self: InputStream) void {
         _ = c.g_input_stream_close(self.ptr, null, null);
     }

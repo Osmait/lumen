@@ -623,7 +623,7 @@ fn runWindow(window: Request.Window, reply: *const Reply) c_int {
         if (Ui.ext_view.openTarget(ui, command_id, window.query)) return status_ok;
         if (ui.ext_registry == null and ui.ext_host != null) {
             if (reply.commandLine()) |command_line| {
-                if (Ui.ext_view.deferCommand(ui, command_line, command_id, window.query)) {
+                if (Ui.ext_view.deferCommand(ui, glib.CommandLine.fromRaw(command_line), command_id, window.query)) {
                     return status_answered_later;
                 }
             } else {

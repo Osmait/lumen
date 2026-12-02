@@ -10,7 +10,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
+const glib = @import("glib");
+const gtk = @import("gtk");
 const item_mod = @import("../item.zig");
 const os = @import("os");
 const styles = @import("styles");
@@ -18,7 +19,6 @@ const settings_mod = @import("../settings.zig");
 const Settings = settings_mod.Settings;
 const ext_view = @import("ext_view.zig");
 const themes = @import("themes.zig");
-const widgets = @import("widgets.zig");
 const window_layout = @import("window_layout.zig");
 const Ui = @import("Ui.zig");
 
@@ -26,7 +26,7 @@ const log = std.log.scoped(.ui);
 
 /// Lumen's CSS and what it was built from.
 pub const Appearance = struct {
-    css: ?*c.GtkCssProvider = null,
+    css: ?*gtk.CssProvider = null,
     css_hash: u64 = 0,
     /// The user's style.css as last read (it is applied after Lumen's).
     user_css_stamp: settings_mod.Stamp = .none,
@@ -36,8 +36,8 @@ pub const Appearance = struct {
     highlight_foreground: [8]u8 = "#ffffff\x00".*,
     highlight_background: [8]u8 = "#ff6363\x00".*,
     /// org.gnome.desktop.interface, for the "Automatic" theme.
-    interface_settings: ?*c.GSettings = null,
-    interface_settings_handler: c_ulong = 0,
+    interface_settings: ?*glib.Settings = null,
+    interface_settings_handler: glib.SignalId = 0,
 };
 
 /// The settings lumen.layout can fix with its own pixels and place.
@@ -66,14 +66,10 @@ const color_scheme_key = "color-scheme";
 
 pub fn loadCss(ui: *Ui) void {
     renderFontsUnhinted();
-    const css = c.gtk_css_provider_new();
+    const css = gtk.CssProvider.new();
     ui.appearance.css = css;
-    const display = c.gdk_display_get_default() orelse return;
-    c.gtk_style_context_add_provider_for_display(
-        display,
-        @ptrCast(css),
-        c.GTK_STYLE_PROVIDER_PRIORITY_USER,
-    );
+    const display = gtk.gdk.Display.default() orelse return;
+    display.addStyleProvider(css, gtk.style_provider_priority_user);
 }
 
 /// Reads the settings file again and applies it, init.lua's settings over it.
@@ -163,9 +159,6 @@ pub fn overridden(ui: *const Ui, key: []const u8) bool {
     return false;
 }
 
-/// GtkFontRendering's MANUAL: the gtk-xft-* settings are used as set.
-const font_rendering_manual: c_int = 1;
-
 /// Glyphs drawn without hinting, for Lumen's process only. GTK's automatic
 /// rendering hints them slightly at scale 1, and at the calculator's 26 px
 /// that lifts the top row of the digits half a pixel past the bounds GTK
@@ -174,27 +167,20 @@ const font_rendering_manual: c_int = 1;
 /// over the digits of an earlier keystroke). Unhinted, the outlines stay
 /// within their bounds; the rows' small text looks the same.
 fn renderFontsUnhinted() void {
-    const gtk_settings = c.gtk_settings_get_default() orelse return;
-    c.g_object_set(
-        gtk_settings,
-        "gtk-font-rendering",
-        font_rendering_manual,
-        "gtk-xft-hintstyle",
-        "hintnone",
-        @as(?*anyopaque, null),
-    );
+    const gtk_settings = gtk.Settings.default() orelse return;
+    gtk_settings.setFontRenderingUnhinted();
 }
 
 /// The Icon Theme setting, for Lumen's process only.
 fn applyIconTheme(ui: *Ui) void {
-    const gtk_settings = c.gtk_settings_get_default() orelse return;
+    const gtk_settings = gtk.Settings.default() orelse return;
     if (ui.settings.icon_theme.len == 0) {
-        return c.gtk_settings_reset_property(gtk_settings, gtk_icon_theme_property);
+        return gtk_settings.resetProperty(gtk_icon_theme_property);
     }
     var name_bytes: [icon_theme_name_bytes_max]u8 = undefined;
     const theme_name = ui.settings.icon_theme;
     const name = std.mem.printSentinel(&name_bytes, "{s}", .{theme_name}, 0) catch return;
-    c.g_object_set(gtk_settings, gtk_icon_theme_property, name.ptr, @as(?*anyopaque, null));
+    gtk_settings.setStringProperty(gtk_icon_theme_property, name.ptr);
 }
 
 fn currentTheme(ui: *Ui) *const themes.Theme {
@@ -221,7 +207,7 @@ pub fn applyAppearance(ui: *Ui, preview: ?*const themes.Theme) void {
     const hash = std.hash.Wyhash.hash(0, text);
     if (hash == ui.appearance.css_hash) return;
     ui.appearance.css_hash = hash;
-    c.gtk_css_provider_load_from_string(css, @ptrCast(text.ptr));
+    css.loadFromString(@ptrCast(text.ptr));
 }
 
 /// The style's CSS, between Lumen's and the user's: styles/<name>/style.css,
@@ -303,20 +289,20 @@ pub fn shutdown(ui: *Ui) void {
     os.assertMainThread();
     if (ui.appearance.interface_settings) |interface_settings| {
         if (ui.appearance.interface_settings_handler != 0) {
-            c.g_signal_handler_disconnect(
-                @ptrCast(interface_settings),
+            glib.object.disconnect(
+                interface_settings,
                 ui.appearance.interface_settings_handler,
             );
             ui.appearance.interface_settings_handler = 0;
         }
-        c.g_object_unref(interface_settings);
+        interface_settings.unref();
         ui.appearance.interface_settings = null;
     }
     if (ui.appearance.css) |css| {
-        if (c.gdk_display_get_default()) |display| {
-            c.gtk_style_context_remove_provider_for_display(display, @ptrCast(css));
+        if (gtk.gdk.Display.default()) |display| {
+            display.removeStyleProvider(css);
         }
-        c.g_object_unref(css);
+        css.unref();
         ui.appearance.css = null;
         ui.appearance.css_hash = 0;
     }
@@ -373,9 +359,9 @@ pub fn customThemes(ui: *const Ui) []const themes.Theme {
 /// says something new).
 pub fn preferDark(ui: *Ui) bool {
     const interface_settings = ui.appearance.interface_settings orelse return true;
-    const value = c.g_settings_get_string(interface_settings, color_scheme_key);
-    defer c.g_free(value);
-    const color_scheme = std.meta.stringToEnum(ColorScheme, std.mem.span(value)) orelse {
+    const value = interface_settings.getString(color_scheme_key);
+    defer value.deinit();
+    const color_scheme = std.meta.stringToEnum(ColorScheme, value.slice()) orelse {
         return true;
     };
     return switch (color_scheme) {
@@ -386,18 +372,13 @@ pub fn preferDark(ui: *Ui) bool {
 
 pub fn watchColorScheme(ui: *Ui) void {
     os.assertMainThread();
-    const source = c.g_settings_schema_source_get_default() orelse return;
-    // Looking the schema up first: g_settings_new aborts on a missing one.
-    const recursive = 1;
-    const schema = c.g_settings_schema_source_lookup(source, interface_schema, recursive) orelse {
-        return;
-    };
-    defer c.g_settings_schema_unref(schema);
-    if (c.g_settings_schema_has_key(schema, color_scheme_key) == 0) return;
-    const interface_settings = c.g_settings_new(interface_schema);
+    const interface_settings = glib.Settings.openIfKeyExists(
+        interface_schema,
+        color_scheme_key,
+    ) orelse return;
     ui.appearance.interface_settings = interface_settings;
     const signal = "changed::" ++ color_scheme_key;
-    ui.appearance.interface_settings_handler = widgets.connectId(
+    ui.appearance.interface_settings_handler = gtk.connectId(
         interface_settings,
         signal,
         &onColorScheme,
@@ -405,7 +386,7 @@ pub fn watchColorScheme(ui: *Ui) void {
     );
 }
 
-fn onColorScheme(_: *c.GSettings, _: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+fn onColorScheme(_: *glib.Settings, _: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
     const ui: *Ui = @ptrCast(@alignCast(data));
     if (!std.mem.eql(u8, ui.settings.theme, themes.auto_id)) return;
     applyAppearance(ui, null);
@@ -437,13 +418,12 @@ pub fn scanIconDir(ui: *Ui) void {
         ui.icon_arena = .init(ui.gpa);
     }
     const arena = ui.icon_arena.?.allocator();
-    const icons_folder = c.g_dir_open(icons_path.ptr, 0, null) orelse return;
-    defer c.g_dir_close(icons_folder);
+    const icons_folder = glib.Dir.open(icons_path.ptr) orelse return;
+    defer icons_folder.close();
     var entries_seen: usize = 0;
-    while (c.g_dir_read_name(icons_folder)) |name_z| {
+    while (icons_folder.nextName()) |name| {
         if (entries_seen >= icons_dir_entries_max) break;
         entries_seen += 1;
-        const name = std.mem.span(name_z);
         const dot = std.mem.findScalarLast(u8, name, '.') orelse continue;
         const extension = name[dot + 1 ..];
         const svg = std.ascii.eqlIgnoreCase(extension, "svg");
