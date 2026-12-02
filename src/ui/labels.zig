@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
+const glib = @import("glib");
 const core = @import("core");
 const os = @import("os");
 const item_mod = @import("../item.zig");
@@ -12,7 +12,7 @@ const widgets = @import("widgets.zig");
 
 /// `path` with the home folder as "~", fit for a label.
 pub fn homeRelative(arena: std.mem.Allocator, path: []const u8) [:0]const u8 {
-    const home = std.mem.span(c.g_get_home_dir());
+    const home = glib.env.homeDir();
     const shown = (if (belowHome(path, home)) |rest|
         arena.print("~{s}", .{rest})
     else
@@ -182,9 +182,9 @@ pub fn appendEscaped(
     text: []const u8,
 ) std.mem.Allocator.Error!void {
     if (text.len == 0) return;
-    const escaped = c.g_markup_escape_text(text.ptr, @intCast(text.len));
-    defer c.g_free(escaped);
-    try out.appendSlice(arena, std.mem.span(escaped));
+    const escaped = glib.text.escapeMarkup(text);
+    defer escaped.deinit();
+    try out.appendSlice(arena, escaped.slice());
 }
 
 /// Content types GLib gives files it guesses wrong: media for source
@@ -205,10 +205,10 @@ pub fn kindLabel(
 ) [:0]const u8 {
     if (is_directory) return "Folder";
     const description = if (content_type) |content_type_z|
-        c.g_content_type_get_description(content_type_z)
+        glib.gio.contentTypeDescription(content_type_z)
     else
         null;
-    defer if (description) |text| c.g_free(text);
+    defer if (description) |text| text.deinit();
     const slash = std.mem.findScalarLast(u8, path, '/');
     const name = if (slash) |slash_index| path[slash_index + 1 ..] else path;
     var badge_text: [4]u8 = undefined;
@@ -222,13 +222,13 @@ pub fn kindLabel(
             std.mem.startsWith(u8, mime, mime_audio_prefix) or
             std.mem.eql(u8, mime, mime_unknown);
         const unknown = description == null or
-            std.ascii.eqlIgnoreCase(std.mem.span(description.?), "unknown");
+            std.ascii.eqlIgnoreCase(description.?.slice(), "unknown");
         if (media or unknown) {
             return arena.printSentinel("{s} file", .{badge_found.text}, 0) catch "File";
         }
     }
     const text = description orelse return "File";
-    return arena.dupeSentinel(u8, std.mem.span(text), 0) catch "File";
+    return arena.dupeSentinel(u8, text.slice(), 0) catch "File";
 }
 
 /// The first `line_count_wanted` lines of `text`, without the newline
@@ -296,7 +296,7 @@ pub const DayBounds = struct {
 /// `now_s`, and the year's bounds. Using `GDateTime` +
 /// `g_date_time_add_days` instead of subtracting 86400 s keeps "Yesterday"
 /// aligned with calendar midnight across 23 h / 25 h DST days.
-pub fn dayBoundsInZone(now_s: i64, tz: *c.GTimeZone) DayBounds {
+pub fn dayBoundsInZone(now_s: i64, tz: glib.TimeZone) DayBounds {
     const fallback: DayBounds = .{
         .today_start_s = std.math.maxInt(i64),
         .yesterday_start_s = std.math.maxInt(i64),
@@ -304,55 +304,54 @@ pub fn dayBoundsInZone(now_s: i64, tz: *c.GTimeZone) DayBounds {
         .year_start_s = std.math.maxInt(i64),
         .next_year_start_s = std.math.maxInt(i64),
     };
-    const utc_now = c.g_date_time_new_from_unix_utc(now_s) orelse return fallback;
-    defer c.g_date_time_unref(utc_now);
-    const local_now = c.g_date_time_to_timezone(utc_now, tz) orelse return fallback;
-    defer c.g_date_time_unref(local_now);
-    const today_midnight = c.g_date_time_new(
+    const utc_now = glib.DateTime.fromUnixUtc(now_s) orelse return fallback;
+    defer utc_now.unref();
+    const local_now = utc_now.toTimeZone(tz) orelse return fallback;
+    defer local_now.unref();
+    const today_midnight = glib.DateTime.new(
         tz,
-        c.g_date_time_get_year(local_now),
-        c.g_date_time_get_month(local_now),
-        c.g_date_time_get_day_of_month(local_now),
+        local_now.year(),
+        local_now.month(),
+        local_now.dayOfMonth(),
         0,
         0,
         0,
     ) orelse return fallback;
-    defer c.g_date_time_unref(today_midnight);
-    const yesterday_midnight = c.g_date_time_add_days(today_midnight, -1) orelse return fallback;
-    defer c.g_date_time_unref(yesterday_midnight);
-    const tomorrow_midnight = c.g_date_time_add_days(today_midnight, 1) orelse return fallback;
-    defer c.g_date_time_unref(tomorrow_midnight);
-    const year = c.g_date_time_get_year(local_now);
-    const year_start = c.g_date_time_new(tz, year, 1, 1, 0, 0, 0) orelse return fallback;
-    defer c.g_date_time_unref(year_start);
-    const next_year_start = c.g_date_time_add_years(year_start, 1) orelse return fallback;
-    defer c.g_date_time_unref(next_year_start);
+    defer today_midnight.unref();
+    const yesterday_midnight = today_midnight.addDays(-1) orelse return fallback;
+    defer yesterday_midnight.unref();
+    const tomorrow_midnight = today_midnight.addDays(1) orelse return fallback;
+    defer tomorrow_midnight.unref();
+    const year_start = glib.DateTime.new(tz, local_now.year(), 1, 1, 0, 0, 0) orelse return fallback;
+    defer year_start.unref();
+    const next_year_start = year_start.addYears(1) orelse return fallback;
+    defer next_year_start.unref();
     return .{
-        .today_start_s = c.g_date_time_to_unix(today_midnight),
-        .yesterday_start_s = c.g_date_time_to_unix(yesterday_midnight),
-        .tomorrow_start_s = c.g_date_time_to_unix(tomorrow_midnight),
-        .year_start_s = c.g_date_time_to_unix(year_start),
-        .next_year_start_s = c.g_date_time_to_unix(next_year_start),
+        .today_start_s = today_midnight.toUnix(),
+        .yesterday_start_s = yesterday_midnight.toUnix(),
+        .tomorrow_start_s = tomorrow_midnight.toUnix(),
+        .year_start_s = year_start.toUnix(),
+        .next_year_start_s = next_year_start.toUnix(),
     };
 }
 
 /// Today's, yesterday's and tomorrow's local calendar midnights, and the
 /// year's bounds, in Unix seconds.
 pub fn dayBounds() DayBounds {
-    const tz = c.g_time_zone_new_local();
-    defer c.g_time_zone_unref(tz);
+    const tz = glib.TimeZone.local();
+    defer tz.unref();
     return dayBoundsInZone(os.nowSeconds(), tz);
 }
 
 /// "Today at 09:30", "Yesterday at 18:05", "Mar 3 at 12:00" or, from
 /// another year, "Mar 3 2019" for a time in seconds since the Unix epoch.
 pub fn formatWhen(arena: std.mem.Allocator, time_s: i64) [:0]const u8 {
-    const date_time = c.g_date_time_new_from_unix_local(time_s) orelse return "";
-    defer c.g_date_time_unref(date_time);
+    const date_time = glib.DateTime.fromUnixLocal(time_s) orelse return "";
+    defer date_time.unref();
     const format = dayBounds().dateFormat(time_s);
-    const formatted = c.g_date_time_format(date_time, format) orelse return "";
-    defer c.g_free(formatted);
-    return arena.dupeSentinel(u8, std.mem.span(formatted), 0) catch "";
+    const formatted = date_time.format(std.mem.span(format)) orelse return "";
+    defer formatted.deinit();
+    return arena.dupeSentinel(u8, formatted.slice(), 0) catch "";
 }
 
 /// A clipboard row's title is its first line, cut to this.
@@ -402,8 +401,8 @@ test "displayText makes any file name safe for a label" {
 }
 
 test "a date shows its year unless it is this year's, and only today is Today (MYP-560)" {
-    const utc = c.g_time_zone_new_identifier("UTC") orelse return error.SkipZigTest;
-    defer c.g_time_zone_unref(utc);
+    const utc = glib.TimeZone.byIdentifier("UTC") orelse return error.SkipZigTest;
+    defer utc.unref();
     // 2026-11-27 12:00 UTC.
     const now_s: i64 = 1795780800;
     const bounds = dayBoundsInZone(now_s, utc);
@@ -458,9 +457,9 @@ test "bidirectional controls cannot disguise a name" {
 }
 
 test "dayBoundsInZone aligns Yesterday with calendar midnight across DST transitions" {
-    const ny = c.g_time_zone_new_identifier("America/New_York") orelse
+    const ny = glib.TimeZone.byIdentifier("America/New_York") orelse
         return error.SkipZigTest;
-    defer c.g_time_zone_unref(ny);
+    defer ny.unref();
 
     // US Spring Forward: 2026-03-08 is 23 hours long (EST -05 -> EDT -04).
     // On 2026-03-09 12:00 EDT:

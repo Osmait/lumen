@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
 const Host = @import("../ext/Host.zig");

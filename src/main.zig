@@ -15,6 +15,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const c = @import("c");
+const glib = @import("glib");
 const Db = @import("sys/Db.zig");
 const Ui = @import("ui/Ui.zig");
 const ui_config = @import("ui/config.zig");
@@ -604,16 +605,17 @@ fn runWindow(window: Request.Window, reply: *const Reply) c_int {
         };
         // The job or the dmenu session holds `command_line` until it ends.
         if (window.extension_job) |job| {
+            const caller = glib.CommandLine.fromRaw(command_line);
             switch (job) {
                 .install => {
                     const url = window.extension_name.?;
-                    Ui.installer.install(ui, command_line, url, window.install_as);
+                    Ui.installer.install(ui, caller, url, window.install_as);
                 },
-                .update => Ui.installer.update(ui, command_line, window.extension_name),
-                .uninstall => Ui.installer.uninstall(ui, command_line, window.extension_name.?),
+                .update => Ui.installer.update(ui, caller, window.extension_name),
+                .uninstall => Ui.installer.uninstall(ui, caller, window.extension_name.?),
             }
         } else {
-            Ui.dmenu.start(ui, command_line, window.prompt, window.query);
+            Ui.dmenu.start(ui, glib.CommandLine.fromRaw(command_line), window.prompt, window.query);
         }
         return status_answered_later;
     }

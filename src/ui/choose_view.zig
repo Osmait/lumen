@@ -7,7 +7,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const c = @import("c");
 const glib = @import("glib");
 const core = @import("core");
 const item_mod = @import("../item.zig");
@@ -259,7 +258,7 @@ fn installedOf(programs: []const settings_mod.Program) []const bool {
 /// program changes its folder's mtime.
 fn pathStamp() u64 {
     var hasher: std.hash.Wyhash = .init(0);
-    const path_env = std.mem.span(c.g_getenv("PATH") orelse "");
+    const path_env = glib.env.get("PATH") orelse "";
     hasher.update(path_env);
     var folders = std.mem.tokenizeScalar(u8, path_env, ':');
     while (folders.next()) |folder| {
@@ -361,13 +360,13 @@ fn iconRoots(arena: std.mem.Allocator) []const []const u8 {
     // Out of memory, a folder is left out of the list: the themes in the
     // others still show.
     var roots: std.ArrayList([]const u8) = .empty;
-    const home = std.mem.span(c.g_get_home_dir());
-    const user_data_dir = std.mem.span(c.g_get_user_data_dir());
+    const home = glib.env.homeDir();
+    const user_data_dir = glib.env.userDataDir();
     appendRow([]const u8, arena, &roots, arena.print("{s}/.icons", .{home}) catch "");
     appendRow([]const u8, arena, &roots, arena.print("{s}/icons", .{user_data_dir}) catch "");
-    var system_data_dirs = c.g_get_system_data_dirs();
-    while (system_data_dirs[0]) |data_dir| : (system_data_dirs += 1) {
-        const root = arena.print("{s}/icons", .{std.mem.span(data_dir)}) catch "";
+    var system_data_dirs = glib.env.systemDataDirs();
+    while (system_data_dirs.next()) |data_dir| {
+        const root = arena.print("{s}/icons", .{data_dir}) catch "";
         appendRow([]const u8, arena, &roots, root);
     }
     return roots.items;
@@ -384,10 +383,11 @@ fn scanIconThemes(arena: std.mem.Allocator, roots: []const []const u8) []const O
     ) catch return out.items;
     for (roots) |root| {
         const root_z = arena.dupeSentinel(u8, root, 0) catch continue;
-        const folder = c.g_dir_open(root_z.ptr, 0, null) orelse continue;
-        defer c.g_dir_close(folder);
-        while (c.g_dir_read_name(folder)) |name_z| {
-            const name = std.mem.span(name_z);
+        const fd = os.openDir(root_z.ptr) catch continue;
+        defer os.close(fd);
+        var iter: os.DirIter = .{ .fd = fd };
+        while (iter.next() catch null) |entry| {
+            const name = entry.name;
             if (notAnIconTheme(name)) continue;
             var listed = false;
             for (out.items) |option| listed = listed or std.mem.eql(u8, option.value, name);
@@ -459,11 +459,11 @@ pub fn appOptions(
     open_now: bool,
 ) void {
     if (!open_now) {
-        const system_default = c.g_app_info_get_default_for_type(mime, 0);
-        defer if (system_default) |app_info| c.g_object_unref(app_info);
+        const system_default = glib.AppInfo.defaultForType(mime, false);
+        defer if (system_default) |app_info| app_info.unref();
         const name: [:0]const u8 = if (system_default) |app_info| blk: {
-            const display_name = c.g_app_info_get_display_name(app_info) orelse "";
-            break :blk arena.dupeSentinel(u8, std.mem.span(display_name), 0) catch "";
+            const display_name = app_info.displayName() orelse "";
+            break :blk arena.dupeSentinel(u8, display_name, 0) catch "";
         } else "none set";
         out.append(arena, .{
             .key = "pick:",
@@ -541,11 +541,11 @@ pub fn openWith(ui: *Ui, id: [:0]const u8, choice: OpenWithChoice) void {
 
 /// Open With for a file from the files or contents view.
 pub fn chooseAppFor(ui: *Ui, path: [:0]const u8) void {
-    const guessed = c.g_content_type_guess(path, null, 0, null);
-    defer if (guessed) |guessed_type| c.g_free(guessed_type);
+    const guessed = glib.gio.guessContentType(path);
+    defer if (guessed) |guessed_type| guessed_type.deinit();
     const mime = ui.gpa.dupeSentinel(
         u8,
-        if (guessed) |guessed_type| std.mem.span(guessed_type) else labels.mime_unknown,
+        if (guessed) |guessed_type| guessed_type.slice() else labels.mime_unknown,
         0,
     ) catch return;
     const owned = ui.gpa.dupeSentinel(u8, path, 0) catch {

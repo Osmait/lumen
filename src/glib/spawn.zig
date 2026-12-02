@@ -1,7 +1,9 @@
-//! GLib process spawning and GIO async stdin subprocess piping.
+//! GLib process spawning and GIO subprocess wrappers.
 
+const std = @import("std");
 const c = @import("c");
 const errors = @import("error.zig");
+const io = @import("io.zig");
 
 pub const Pid = c.GPid;
 
@@ -173,5 +175,177 @@ pub const Subprocess = struct {
         };
         c.g_subprocess_communicate_async(subprocess, bytes, null, &Trampoline.onDone, context);
         return true;
+    }
+};
+
+pub const SubprocessFlags = struct {
+    stdin_pipe: bool = false,
+    stdout_pipe: bool = false,
+    stderr_merge: bool = false,
+
+    fn toRaw(self: SubprocessFlags) c_int {
+        var raw: c_int = c.G_SUBPROCESS_FLAGS_NONE;
+        if (self.stdin_pipe) raw |= c.G_SUBPROCESS_FLAGS_STDIN_PIPE;
+        if (self.stdout_pipe) raw |= c.G_SUBPROCESS_FLAGS_STDOUT_PIPE;
+        if (self.stderr_merge) raw |= c.G_SUBPROCESS_FLAGS_STDERR_MERGE;
+        return raw;
+    }
+};
+
+pub const WaitResult = struct {
+    ok: bool,
+    err: ?errors.Error,
+};
+
+pub const SubprocessHandle = struct {
+    ptr: *c.GSubprocess,
+
+    pub fn spawn(
+        argv: [*:null]const ?[*:0]const u8,
+        flags: SubprocessFlags,
+        err_out: *?errors.Error,
+    ) ?SubprocessHandle {
+        var err: ?*c.GError = null;
+        const sub = c.g_subprocess_newv(argv, flags.toRaw(), &err) orelse {
+            err_out.* = if (err) |gerror| .{ .ptr = gerror } else null;
+            return null;
+        };
+        err_out.* = null;
+        return .{ .ptr = sub };
+    }
+
+    pub fn stdoutPipe(self: SubprocessHandle) ?io.InputStream {
+        return .{ .ptr = c.g_subprocess_get_stdout_pipe(self.ptr) orelse return null };
+    }
+
+    pub fn identifier(self: SubprocessHandle) ?[:0]const u8 {
+        return std.mem.span(c.g_subprocess_get_identifier(self.ptr) orelse return null);
+    }
+
+    pub fn forceExit(self: SubprocessHandle) void {
+        c.g_subprocess_force_exit(self.ptr);
+    }
+
+    pub fn isSuccessful(self: SubprocessHandle) bool {
+        return c.g_subprocess_get_successful(self.ptr) != 0;
+    }
+
+    pub fn unref(self: SubprocessHandle) void {
+        c.g_object_unref(self.ptr);
+    }
+
+    pub fn waitAsync(
+        self: SubprocessHandle,
+        cancellable: ?io.Cancellable,
+        comptime T: type,
+        context: *T,
+        comptime on_done: fn (*T, WaitResult) void,
+    ) void {
+        const Trampoline = struct {
+            fn call(
+                source: ?*c.GObject,
+                async_result: *c.GAsyncResult,
+                data: ?*anyopaque,
+            ) callconv(.c) void {
+                const sub: *c.GSubprocess = @ptrCast(source.?);
+                var err: ?*c.GError = null;
+                const ran = c.g_subprocess_wait_finish(sub, async_result, &err) != 0;
+                const ctx: *T = @ptrCast(@alignCast(data.?));
+                on_done(ctx, .{
+                    .ok = ran,
+                    .err = if (err) |gerror| .{ .ptr = gerror } else null,
+                });
+            }
+        };
+        c.g_subprocess_wait_async(
+            self.ptr,
+            if (cancellable) |cn| cn.ptr else null,
+            &Trampoline.call,
+            context,
+        );
+    }
+
+    pub fn waitCheckAsync(
+        self: SubprocessHandle,
+        cancellable: ?io.Cancellable,
+        comptime T: type,
+        context: *T,
+        comptime on_done: fn (*T, SubprocessHandle, WaitResult) void,
+    ) void {
+        const Trampoline = struct {
+            fn call(
+                source: ?*c.GObject,
+                async_result: *c.GAsyncResult,
+                data: ?*anyopaque,
+            ) callconv(.c) void {
+                const sub: *c.GSubprocess = @ptrCast(source.?);
+                var err: ?*c.GError = null;
+                const ok = c.g_subprocess_wait_check_finish(sub, async_result, &err) != 0;
+                const ctx: *T = @ptrCast(@alignCast(data.?));
+                on_done(ctx, .{ .ptr = sub }, .{
+                    .ok = ok,
+                    .err = if (err) |gerror| .{ .ptr = gerror } else null,
+                });
+            }
+        };
+        c.g_subprocess_wait_check_async(
+            self.ptr,
+            if (cancellable) |cn| cn.ptr else null,
+            &Trampoline.call,
+            context,
+        );
+    }
+};
+
+pub const SubprocessLauncher = struct {
+    ptr: *c.GSubprocessLauncher,
+
+    pub fn new(flags: SubprocessFlags) SubprocessLauncher {
+        return .{ .ptr = c.g_subprocess_launcher_new(flags.toRaw()) };
+    }
+
+    pub fn setEnv(
+        self: SubprocessLauncher,
+        variable: [:0]const u8,
+        value: [:0]const u8,
+        overwrite: bool,
+    ) void {
+        c.g_subprocess_launcher_setenv(
+            self.ptr,
+            variable.ptr,
+            value.ptr,
+            @intFromBool(overwrite),
+        );
+    }
+
+    pub fn unsetEnv(self: SubprocessLauncher, variable: [:0]const u8) void {
+        c.g_subprocess_launcher_unsetenv(self.ptr, variable.ptr);
+    }
+
+    pub fn setChildSetup(self: SubprocessLauncher, comptime setup: fn () void) void {
+        const Trampoline = struct {
+            fn call(_: ?*anyopaque) callconv(.c) void {
+                setup();
+            }
+        };
+        c.g_subprocess_launcher_set_child_setup(self.ptr, &Trampoline.call, null, null);
+    }
+
+    pub fn spawnv(
+        self: SubprocessLauncher,
+        argv: [*:null]const ?[*:0]const u8,
+        err_out: *?errors.Error,
+    ) ?SubprocessHandle {
+        var err: ?*c.GError = null;
+        const sub = c.g_subprocess_launcher_spawnv(self.ptr, argv, &err) orelse {
+            err_out.* = if (err) |gerror| .{ .ptr = gerror } else null;
+            return null;
+        };
+        err_out.* = null;
+        return .{ .ptr = sub };
+    }
+
+    pub fn unref(self: SubprocessLauncher) void {
+        c.g_object_unref(self.ptr);
     }
 };
