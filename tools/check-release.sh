@@ -23,19 +23,31 @@ bad() {
     fail=1
 }
 
-if readelf -l "$dir/lumen" | grep -q INTERP || readelf -d "$dir/lumen" | grep -q NEEDED; then
+[[ -f "$dir/lumen" && -f "$dir/lumen-gtk" ]] || {
+    bad "missing lumen or lumen-gtk in $dir"
+    exit 1
+}
+
+lumen_phdrs=$(readelf -l "$dir/lumen")
+lumen_dyn=$(readelf -d "$dir/lumen")
+if grep -q INTERP <<<"$lumen_phdrs" || grep -q NEEDED <<<"$lumen_dyn"; then
     bad "lumen is not static"
 fi
 
+gtk_dyn=$(readelf -d "$dir/lumen-gtk")
 while read -r lib; do
+    [[ -n "$lib" ]] || continue
     found=0
     for ok in "${allowed[@]}"; do [[ $lib == "$ok" ]] && found=1; done
     [[ $found == 1 ]] || bad "lumen-gtk needs $lib, which is not on the list"
-done < <(readelf -d "$dir/lumen-gtk" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$gtk_dyn")
 
-newest=$(objdump -T "$dir/lumen-gtk" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' |
-    sort -t. -k1,1n -k2,2n -u | tail -1)
-if [[ $(printf '%s\n%s\n' "$newest" "$max_glibc" | sort -t. -k1,1n -k2,2n | tail -1) != "$max_glibc" ]]; then
+gtk_syms=$(objdump -T "$dir/lumen-gtk")
+newest=$( { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$gtk_syms" || true; } | sed 's/GLIBC_//' |
+    sort -V -u | tail -1)
+if [[ -z "$newest" ]]; then
+    bad "could not determine minimum glibc version for lumen-gtk"
+elif [[ $(printf '%s\n%s\n' "$newest" "$max_glibc" | sort -V | tail -1) != "$max_glibc" ]]; then
     bad "lumen-gtk needs glibc $newest, more than $max_glibc"
 fi
 
@@ -50,6 +62,6 @@ if [[ -n $want ]]; then
 fi
 
 if [[ $fail == 0 ]]; then
-    echo "check-release: ok (glibc $newest, $(readelf -d "$dir/lumen-gtk" | grep -c NEEDED) libraries)"
+    echo "check-release: ok (glibc $newest, $(grep -c NEEDED <<<"$gtk_dyn") libraries)"
 fi
 exit "$fail"

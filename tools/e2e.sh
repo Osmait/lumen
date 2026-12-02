@@ -102,7 +102,9 @@ lumen.icons { ["cmd:files"] = "🗂️", ["file:md"] = "📝", ["app:kitty-e2e"]
 EOF
 mkdir -p "$H/.config/lumen/icons"
 printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#f80"/></svg>' >"$H/.config/lumen/icons/edit-paste-symbolic.svg"
-echo "local out = '$T/ext-ran'" >"$H/.config/lumen/extensions/fixture/init.lua"
+ext_ran_escaped=${T//\\/\\\\}
+ext_ran_escaped=${ext_ran_escaped//\'/\\\'}
+echo "local out = '${ext_ran_escaped}/ext-ran'" >"$H/.config/lumen/extensions/fixture/init.lua"
 cat >>"$H/.config/lumen/extensions/fixture/init.lua" <<'EOF'
 local lumen = require("lumen")
 return lumen.extension {
@@ -305,9 +307,9 @@ rm "$H/notes/victim.txt"; mkfifo "$H/notes/victim.txt"
 # The shell under `timeout` gets L and its environment too: without
 # LUMEN_ENV it asked the session's own Lumen (or none, in CI).
 query contents "fifoword"
-if timeout "$(scaled 5)" bash -c "$(declare -p LUMEN_ENV); $(declare -f L); H='$H' T='$T' BIN='$BIN'; L --dump >/dev/null"; then ok "a file turned into a FIFO does not freeze search"; else ko "a file turned into a FIFO does not freeze search"; fi
+if timeout "$(scaled 5)" bash -c "$(declare -p LUMEN_ENV H T BIN); $(declare -f L); L --dump >/dev/null"; then ok "a file turned into a FIFO does not freeze search"; else ko "a file turned into a FIFO does not freeze search"; fi
 query files "victim"
-if timeout "$(scaled 5)" bash -c "$(declare -p LUMEN_ENV); $(declare -f L); H='$H' T='$T' BIN='$BIN'; L --dump >/dev/null"; then ok "nor its preview"; else ko "nor its preview"; fi
+if timeout "$(scaled 5)" bash -c "$(declare -p LUMEN_ENV H T BIN); $(declare -f L); L --dump >/dev/null"; then ok "nor its preview"; else ko "nor its preview"; fi
 query contents "accion"
 expect_soon "accent-insensitive content search" 'español.txt'
 query contents "ÑANDÚ"

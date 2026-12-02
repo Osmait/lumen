@@ -2,11 +2,14 @@
 local lumen = require("lumen")
 
 local function processes()
-  local out = lumen.exec { "ps", "-eo", "pid,rss,pcpu,comm,args", "--sort=-rss", "--no-headers" }
+  local out = lumen.exec { "ps", "-eo", "pid:10=,rss:12=,pcpu:6=,comm:16=,args=", "--sort=-rss", "--no-headers" }
   local rows = {}
   for line in (out or ""):gmatch("[^\n]+") do
-    local pid, rss, cpu, name, args = line:match("^%s*(%d+)%s+(%d+)%s+([%d.]+)%s+(%S+)%s+(.*)$")
+    local pid, rss, cpu, tail = line:match("^%s*(%d+)%s+(%d+)%s+([%d.]+) (.+)$")
     if pid then
+      local name = tail:sub(1, 16):match("^(.-)%s*$")
+      local args = tail:sub(18)
+      if name == "" then name = args:match("^(%S+)") or pid end
       rows[#rows + 1] = {
         id = pid,
         title = name,

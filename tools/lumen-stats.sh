@@ -17,6 +17,23 @@ IDLE_SECS=${IDLE_SECS:-10}
 PID=$(pgrep -x lumen-gtk | head -1 || true)
 [[ -n "$PID" ]] || { echo "lumen is not running" >&2; exit 1; }
 TCK=$(getconf CLK_TCK)
+PMON_PID=""
+TMP_FILES=()
+
+cleanup() {
+    if [[ -n "$PMON_PID" ]]; then
+        kill "$PMON_PID" 2>/dev/null || true
+        wait "$PMON_PID" 2>/dev/null || true
+        PMON_PID=""
+    fi
+    if ((${#TMP_FILES[@]} > 0)); then
+        rm -f "${TMP_FILES[@]}"
+        TMP_FILES=()
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 section() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
@@ -73,7 +90,7 @@ thread_ticks() {
         # comm may contain spaces: take what is between the parens.
         local stat name rest
         stat=$(<"$t/stat") || continue
-        name=${stat#*(}; name=${name%%)*}
+        name=${stat#*(}; name=${name%)*}
         rest=${stat##*) }
         read -r -a f <<<"$rest"
         echo "${t##*/} ${name// /_} $(( f[11] + f[12] ))"
@@ -123,6 +140,7 @@ idle_cpu() {
     section "CPU while idle (${IDLE_SECS}s, window hidden)"
     local a b
     a=$(mktemp) b=$(mktemp)
+    TMP_FILES+=("$a" "$b")
     thread_ticks >"$a"; sleep "$IDLE_SECS"; thread_ticks >"$b"
     cpu_delta "$a" "$b" "$IDLE_SECS"
     rm -f "$a" "$b"
@@ -133,8 +151,9 @@ scenario() {
     section "Scenario: show, type in every view, hide (x3)"
     local a b pm t0 t1
     a=$(mktemp) b=$(mktemp) pm=$(mktemp)
+    TMP_FILES+=("$a" "$b" "$pm")
     nvidia-smi pmon -d 1 -s um 2>/dev/null >"$pm" &
-    local pmon=$!
+    PMON_PID=$!
     thread_ticks >"$a"; t0=$(date +%s%N)
     for _ in 1 2 3; do
         "$LUMEN" --show; sleep 0.3
@@ -147,7 +166,8 @@ scenario() {
         "$LUMEN" --hide; sleep 0.3
     done
     t1=$(date +%s%N); thread_ticks >"$b"
-    kill "$pmon" 2>/dev/null || true; wait "$pmon" 2>/dev/null || true
+    kill "$PMON_PID" 2>/dev/null || true; wait "$PMON_PID" 2>/dev/null || true
+    PMON_PID=""
     local secs; secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", (b-a)/1e9 }')
     echo "  ${secs}s of interaction; CPU by thread:"
     cpu_delta "$a" "$b" "$secs"

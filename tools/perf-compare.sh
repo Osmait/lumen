@@ -26,6 +26,8 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 git worktree add --detach "$work/base" "$base_ref" >/dev/null
 
 # One line per check, "name<TAB>value<TAB>unit". A count in the name
@@ -83,7 +85,13 @@ awk -F'\t' -v threshold="$threshold" -v floor="$floor" -v base_ref="$base_ref" '
                 printf "%-46s %10s %10.3f %7s  new\n", name, "-", head[name], "-"
                 continue
             }
-            ratio = base[name] > 0 ? head[name] / base[name] : 1
+            if (base[name] == 0) {
+                verdict = (head[name] > floor) ? "  SLOWER" : ""
+                if (verdict != "") failed++
+                printf "%-46s %10.3f %10.3f %7s%s\n", name, base[name], head[name], (head[name] > 0 ? "+inf" : "1.00x"), verdict
+                continue
+            }
+            ratio = head[name] / base[name]
             verdict = ""
             if (ratio > threshold && head[name] - base[name] > floor) {
                 verdict = "  SLOWER"
