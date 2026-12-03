@@ -16,13 +16,15 @@
 //!
 //! How `Service`'s thread drives it, with the lock held unless noted:
 //!
-//!   1. `armProgress` until every base directory is watched.
+//!   1. A rescan first, which arms every watch as it reads the folders:
+//!      `prepareCompaction` (unlocked), then `adopt`, whose returned index
+//!      is freed unlocked. `init`'s index has none.
 //!   2. `apply` for each batch of `Watcher.Change`s. A new directory gets
 //!      its entry at once; what it holds is read by `takeScans`,
-//!      `readScans` (unlocked) and `addScans`.
+//!      `readScans` (unlocked) and `addScans`. `reread` enters a folder a
+//!      file system was mounted on or unmounted from the same way.
 //!   3. `needsCompaction`, or `pending_resync` set by an overflow or by
-//!      running out of memory, asks for a rescan: `prepareCompaction`
-//!      (unlocked), then `adopt`, whose returned index is freed unlocked.
+//!      running out of memory, asks for the next rescan.
 //!
 //! Searches (`search`) come from the UI thread between any of these.
 //! Entries are named by `EntryId`, an index into the base or the delta.
@@ -63,9 +65,9 @@ watcher: *Watcher,
 config: *const scan.Config,
 /// Small scans (a new directory) and rescans run here.
 scan_pool: *Pool,
-/// The next base entry whose directory `armProgress` watches; null once
-/// every one is.
-arm_cursor: ?u32 = null,
+/// The last batch's `IN_MOVED_TO`s, for a `RENAME_EXCHANGE` whose events
+/// were read in two batches (see `apply`).
+moved_tos_before: MovedTos = .{},
 /// Persistent engines: what enables refinement while typing (measured in the
 /// Rust version: 503 us cold vs 14 us reusing the engine).
 engine_base: engine.Engine = .empty,
@@ -204,6 +206,65 @@ pub const Recheck = struct {
 
 pub const Rechecks = std.ArrayList(Recheck);
 
+/// The last `IN_MOVED_TO`s of a batch, kept for the next one (`apply`),
+/// newest first, their names copied: a batch's live in the drain's arena.
+/// The two moves of a `RENAME_EXCHANGE` follow each other, so a split
+/// between batches leaves the first one's `IN_MOVED_TO` last in its batch.
+const MovedTos = struct {
+    entries: [entries_max]Entry = undefined,
+    entries_count: usize = 0,
+
+    const entries_max = 16;
+
+    const Entry = struct {
+        parent: u32,
+        cookie: u32,
+        name_buffer: [linux.NAME_MAX]u8,
+        name_len: u8,
+
+        fn name(entry: *const Entry) []const u8 {
+            return entry.name_buffer[0..entry.name_len];
+        }
+    };
+
+    /// The last `entries_max` moves into a directory in `changes`.
+    fn last(changes: []const Watcher.Change) MovedTos {
+        var moved_tos: MovedTos = .{};
+        var index = changes.len;
+        while (index > 0 and moved_tos.entries_count < entries_max) {
+            index -= 1;
+            const created = switch (changes[index]) {
+                .created => |created| created,
+                else => continue,
+            };
+            if (!created.moved_to or created.cookie == 0) continue;
+            // inotify names are at most NAME_MAX bytes.
+            if (created.name.len > linux.NAME_MAX) continue;
+            const entry = &moved_tos.entries[moved_tos.entries_count];
+            entry.* = .{
+                .parent = created.parent,
+                .cookie = created.cookie,
+                .name_buffer = undefined,
+                .name_len = @intCast(created.name.len),
+            };
+            @memcpy(entry.name_buffer[0..created.name.len], created.name);
+            moved_tos.entries_count += 1;
+        }
+        return moved_tos;
+    }
+
+    /// The cookie of the newest move of `name` into `parent`, if any.
+    fn cookieOf(moved_tos: *const MovedTos, parent: u32, name: []const u8) ?u32 {
+        assert(moved_tos.entries_count <= entries_max);
+        for (moved_tos.entries[0..moved_tos.entries_count]) |*entry| {
+            if (entry.parent == parent and std.mem.eql(u8, entry.name(), name)) {
+                return entry.cookie;
+            }
+        }
+        return null;
+    }
+};
+
 /// What `adopt` hands back: the index and the watcher it replaced.
 pub const Replaced = struct {
     base: Store,
@@ -226,10 +287,11 @@ pub const Replaced = struct {
     }
 };
 
-/// Takes a store (mapped or fresh) with no watches armed yet: searchable
-/// right away, watches armed in batches by `armProgress`. Owns `base` once
-/// it returns; on error `base` is still the caller's.
-pub fn initUnarmed(
+/// Takes a store (mapped or fresh) with no watches: searchable right away,
+/// watched once a rescan replaces it (`prepareCompaction`, `adopt`), which
+/// `Service` always does first. Owns `base` once it returns; on error
+/// `base` is still the caller's.
+pub fn init(
     gpa: std.mem.Allocator,
     base: Store,
     config: *const scan.Config,
@@ -248,7 +310,6 @@ pub fn initUnarmed(
         .watcher = watcher,
         .config = config,
         .scan_pool = scan_pool,
-        .arm_cursor = 0,
         .last_compact_ns = sys.monotonicNs(),
         .graves = base.len() - base.liveCount(),
     };
@@ -264,41 +325,6 @@ pub fn deinit(live: *Live) void {
     live.watcher.destroy(live.gpa);
     live.engine_base.deinit(live.gpa);
     live.* = undefined;
-}
-
-/// Arms up to `budget` pending watches. True if more remain. Returns a bool,
-/// not a count: counting walked every entry with the lock held, per batch.
-pub fn armProgress(live: *Live, budget: usize) bool {
-    var id = live.arm_cursor orelse return false;
-    const entries_count = live.base.len();
-    const flags = live.base.flags();
-    const parents = live.base.parents();
-    var armed_count: usize = 0;
-    var path_buffer: paths.Buffer = undefined;
-    while (id < entries_count and armed_count < budget) : (id += 1) {
-        if (flags[id] & store_mod.flag_dir == 0) continue;
-        if (live.base.isTombstoned(id)) continue;
-        if (pathZ(&live.base, id, &path_buffer)) |path| {
-            const placement: Watcher.Placement =
-                if (parents[id] == store_mod.no_parent) .root else .below_root;
-            live.watcher.watchBestEffort(live.gpa, path, id, placement) catch {
-                // Out of memory: this directory is armed on the next call.
-                break;
-            };
-        }
-        armed_count += 1;
-    }
-    live.stats.watches = live.watcher.count();
-    if (id >= entries_count) {
-        live.arm_cursor = null;
-        return false;
-    }
-    live.arm_cursor = id;
-    return true;
-}
-
-pub fn fullyArmed(live: *const Live) bool {
-    return live.arm_cursor == null;
 }
 
 /// Entries a search can find, in the base and the delta. The delta's
@@ -355,7 +381,9 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
     // emitting MOVED_FROM(a,c1), MOVED_TO(b,c1), MOVED_FROM(b,c2), MOVED_TO(a,c2)
     // does not let MOVED_FROM(b,c2) delete the newly arrived b from MOVED_TO(b,c1).
     // Chained renames (`mv a b; mv b c`, `mv a b; mv b a`) emit the same
-    // events, so b is kept only while it is still there on disk.
+    // events, so b is kept only while it is still there on disk. The pair
+    // may be read in two batches (the read cap, the end of the buffer, or
+    // a read between the two moves): the last batch's are looked at too.
     var moved_tos: std.HashMapUnmanaged(MoveKey, u32, MoveKeyContext, 80) = .empty;
     defer moved_tos.deinit(live.gpa);
 
@@ -376,8 +404,11 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
         .modified => {},
         .removed => |removed| {
             if (removed.cookie != 0) {
-                if (moved_tos.get(.{ .parent = removed.parent, .name = removed.name })) |to_cookie| {
-                    if (to_cookie != removed.cookie and
+                const key: MoveKey = .{ .parent = removed.parent, .name = removed.name };
+                const to_cookie = moved_tos.get(key) orelse
+                    live.moved_tos_before.cookieOf(removed.parent, removed.name);
+                if (to_cookie) |cookie| {
+                    if (cookie != removed.cookie and
                         live.childExists(.fromRaw(removed.parent), removed.name)) continue;
                 }
             }
@@ -398,6 +429,9 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
         // Returned above: an overflow resyncs instead.
         .overflow => unreachable,
     };
+    // An empty batch (a drain that found nothing) leaves the last one's:
+    // nothing came between them.
+    if (changes.len > 0) live.moved_tos_before = .last(changes);
     assert(applied_count <= changes.len);
     if (applied_count > 0) {
         live.dirty = true;
@@ -612,6 +646,70 @@ fn add(live: *Live, parent: EntryId, name: []const u8, is_dir: bool, moved_to: b
     }
     live.stats.added += 1;
     return true;
+}
+
+/// Enters what is at `path` again, as if it had just been created: a file
+/// system was mounted on it or unmounted from it, so what the index holds
+/// there is what was there before, and inotify says nothing of the change
+/// (the folder's watch is on the inode underneath, or on none). A slow
+/// mount (`config.not_opened`) becomes a folder never opened; anything else
+/// is read whole and watched (`takeScans`). True if the index changed.
+pub fn reread(live: *Live, path: []const u8) std.mem.Allocator.Error!bool {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return false;
+    const name = path[slash + 1 ..];
+    if (name.len == 0) return false;
+    var path_buffer: paths.Buffer = undefined;
+    const path_z = std.mem.printSentinel(&path_buffer, "{s}", .{path}, 0) catch return false;
+    const parent = live.directoryAt(if (slash == 0) "/" else path[0..slash]) orelse return false;
+    // Still to be read: that read sees the folder as it is now.
+    if (parent.in_delta) {
+        for (live.scans.items) |scan_job| if (scan_job.directory == parent.index) return false;
+    }
+    var changed = false;
+    if (live.childOf(parent, name)) |known| {
+        live.stats.removed += live.tombstoneTree(known);
+        changed = true;
+    }
+    // Never stat'ed: a mount point that can hang is a folder.
+    var slow = false;
+    for (live.config.not_opened) |mount| {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, mount, "/"), path)) {
+            slow = true;
+            break;
+        }
+    }
+    // Unknown: not there (any longer); only taken out.
+    const kind: u8 = if (slow) sys.Kind.directory else sys.kindAt(linux.AT.FDCWD, path_z);
+    const exists = kind != sys.Kind.unknown;
+    if (exists and try live.add(parent, name, kind == sys.Kind.directory, false)) changed = true;
+    if (changed) {
+        live.dirty = true;
+        try live.delta.rebuild(live.gpa);
+    }
+    // As in `apply`: with scans pending, `addScans` prunes.
+    if (live.scans.items.len == 0) live.pruneWatches();
+    return changed;
+}
+
+/// The folder at `path`, read and live in the index all the way down from
+/// a root, or null: a folder the scan skipped or did not reach holds
+/// nothing to read again.
+fn directoryAt(live: *Live, path: []const u8) ?EntryId {
+    const roots_count = live.base.rootsCount();
+    for (0..roots_count) |root_index| {
+        const root_path = live.base.name(@intCast(root_index));
+        if (!sys.isAtOrBelow(path, root_path)) continue;
+        var id: EntryId = .ofBase(@intCast(root_index));
+        if (!live.alive(id)) return null;
+        var parts = std.mem.tokenizeScalar(u8, path[root_path.len..], '/');
+        while (parts.next()) |part| {
+            if (!live.isDirEntry(id)) return null;
+            id = live.childOf(id, part) orelse return null;
+        }
+        if (!live.isDirEntry(id)) return null;
+        return id;
+    }
+    return null;
 }
 
 /// Queues directory `id` at `path` for `readRechecks`. Out of memory, the
@@ -1043,8 +1141,8 @@ pub fn adopt(live: *Live, fresh: Replaced) std.mem.Allocator.Error!Replaced {
     const watcher = fresh.watcher;
     live.watcher = watcher;
     live.stats.watches = watcher.count();
-    // A rescan's watcher was armed as it scanned.
-    live.arm_cursor = null;
+    // Its ids are the old index's.
+    live.moved_tos_before = .{};
     live.delta.deinit(live.gpa);
     live.delta = delta;
     freeScans(live.gpa, &live.scans);
@@ -1249,9 +1347,14 @@ const Tree = struct {
         tree.makeAbsolute("root/");
         tree.makeAbsolute("outside/");
         for (entries) |entry| tree.make(entry);
-        const base = try scan.scan(gpa, tree.pool, &tree.config, null, null);
-        tree.live = try Live.initUnarmed(gpa, base, &tree.config, tree.pool);
-        while (tree.live.armProgress(1000)) {}
+        var empty: Builder = .empty;
+        var base = try empty.finish(gpa);
+        tree.live = Live.init(gpa, base, &tree.config, tree.pool) catch |err| {
+            base.deinit(gpa);
+            return err;
+        };
+        // As `Service` starts: a rescan reads the tree and watches it.
+        try tree.compact();
         return tree;
     }
 
@@ -1650,7 +1753,7 @@ test "live: adopt leaves a clean index that finds the same" {
     try testing.expectEqual(0, tree.live.delta.store.len());
     try testing.expectEqual(tree.live.base.len(), tree.live.base.liveCount());
     try testing.expect(!tree.live.dirty);
-    try testing.expect(tree.live.fullyArmed());
+    try testing.expectEqual(tree.live.watcher.count(), tree.live.stats.watches);
     const after = try tree.searchWith("rs", .{ .limit = 50, .recency = false });
     try testing.expectEqual(before.items.len, after.len);
     for (before.items, after) |path, hit| try testing.expectEqualStrings(path, hit.path);
@@ -1943,7 +2046,7 @@ test "live: paths too long to open are left out, not shown empty" {
     defer pool.destroy();
     const roots = [_][]const u8{"/r"};
     const config: scan.Config = .{ .roots = &roots };
-    var live = try Live.initUnarmed(gpa, base, &config, pool);
+    var live = try Live.init(gpa, base, &config, pool);
     defer live.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1962,7 +2065,7 @@ test "live: adopt frees pending rechecks from the replaced delta" {
     var b1: Builder = .empty;
     _ = try b1.push(gpa, "/r", store_mod.no_parent, store_mod.flag_dir, 0);
     const base1 = try b1.finish(gpa);
-    var live = try Live.initUnarmed(gpa, base1, &config, pool);
+    var live = try Live.init(gpa, base1, &config, pool);
     defer live.deinit();
 
     const stale_path = try gpa.dupeSentinel(u8, "/r/new_dir", 0);
@@ -2251,4 +2354,122 @@ test "live: RENAME_EXCHANGE swapping a file with a skipped folder updates folder
     const now_dir = tree.live.childOf(root_id, "plain_file").?;
     try testing.expect(!tree.live.isFolderEntry(now_file));
     try testing.expect(tree.live.isFolderEntry(now_dir));
+}
+
+/// Swaps `a` and `b` in the root with `renameat2(RENAME_EXCHANGE)`; false
+/// where the file system cannot.
+fn exchangeNames(tree: *Tree, a: []const u8, b: []const u8) !bool {
+    var a_buffer: paths.Buffer = undefined;
+    var b_buffer: paths.Buffer = undefined;
+    const a_z = try std.mem.printSentinel(&a_buffer, "{s}/{s}", .{ tree.root, a }, 0);
+    const b_z = try std.mem.printSentinel(&b_buffer, "{s}/{s}", .{ tree.root, b }, 0);
+    const result = linux.renameat2(linux.AT.FDCWD, a_z, linux.AT.FDCWD, b_z, .{ .EXCHANGE = true });
+    return switch (linux.errno(result)) {
+        .SUCCESS => true,
+        .NOSYS, .INVAL, .OPNOTSUPP => false,
+        else => error.UnexpectedErrno,
+    };
+}
+
+test "live: a RENAME_EXCHANGE read in two batches keeps both names" {
+    const entries = [_][]const u8{ "alpha_file", "beta_file", "da/inner_a.txt", "db/inner_b.txt" };
+    const tree = try Tree.create(&entries);
+    defer tree.destroy();
+    for ([_][2][]const u8{ .{ "alpha_file", "beta_file" }, .{ "da", "db" } }) |pair| {
+        if (!try exchangeNames(tree, pair[0], pair[1])) return error.SkipZigTest;
+        var changes: std.ArrayList(Watcher.Change) = .empty;
+        try tree.live.watcher.drain(tree.arena.allocator(), &changes);
+        // Cut right after the first move's IN_MOVED_TO, as the drain's read
+        // cap or the end of its buffer can: the second move comes next batch.
+        const cut = for (changes.items, 0..) |change, index| {
+            if (change == .created and change.created.moved_to) break index + 1;
+        } else return error.NoMove;
+        try testing.expect(cut < changes.items.len);
+        // Each batch's names in an arena of its own, reset in between, as
+        // the service's is.
+        var second_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer second_arena_state.deinit();
+        const second_arena = second_arena_state.allocator();
+        const second = try second_arena.dupe(Watcher.Change, changes.items[cut..]);
+        for (second) |*change| switch (change.*) {
+            .created => |*created| created.name = try second_arena.dupe(u8, created.name),
+            .removed => |*removed| removed.name = try second_arena.dupe(u8, removed.name),
+            else => {},
+        };
+        _ = try tree.live.apply(changes.items[0..cut]);
+        try tree.live.finishScans();
+        _ = try tree.live.apply(second);
+        try tree.live.finishScans();
+    }
+    try testing.expect(try tree.found("alpha_file", "alpha_file"));
+    try testing.expect(try tree.found("beta_file", "beta_file"));
+    try testing.expect(try tree.found("inner_b", "da/inner_b.txt"));
+    try testing.expect(try tree.found("inner_a", "db/inner_a.txt"));
+    try testing.expect(!try tree.found("inner_a", "da/inner_a.txt"));
+    // And the swapped folders are still watched.
+    tree.make("da/later.txt");
+    _ = try tree.sync();
+    try testing.expect(try tree.found("later", "da/later.txt"));
+}
+
+test "live: a folder a file system was mounted on is read again, and watched" {
+    const tree = try Tree.create(&.{ "usb/old_content.txt", "keep.txt" });
+    defer tree.destroy();
+    // A mount hides what the folder held behind another file system's
+    // root, and inotify says nothing (the folder's watch is on the inode
+    // underneath). Stood in for by moving the folder out and making a new
+    // one, the events dropped.
+    tree.move("root/usb", "outside/usb_underneath");
+    tree.make("usb/new_content.txt");
+    var dropped: std.ArrayList(Watcher.Change) = .empty;
+    try tree.live.watcher.drain(tree.arena.allocator(), &dropped);
+    try testing.expect(try tree.found("old_content", "usb/old_content.txt"));
+
+    var path_buffer: paths.Buffer = undefined;
+    const usb = try std.mem.print(&path_buffer, "{s}/usb", .{tree.root});
+    try testing.expect(try tree.live.reread(usb));
+    try tree.live.finishScans();
+    try testing.expect(!try tree.found("old_content", "usb/old_content.txt"));
+    try testing.expect(try tree.found("new_content", "usb/new_content.txt"));
+    try testing.expect(try tree.found("keep", "keep.txt"));
+    tree.make("usb/after_mount.txt");
+    _ = try tree.sync();
+    try testing.expect(try tree.found("after_mount", "usb/after_mount.txt"));
+    // Nothing happening underneath comes back.
+    tree.makeAbsolute("outside/usb_underneath/ghost.txt");
+    _ = try tree.sync();
+    try testing.expectEqual(0, try tree.under("ghost", ""));
+}
+
+test "live: a folder a slow file system came to or left is entered as one" {
+    const tree = try Tree.create(&.{ "nas/local_copy.txt", "node_modules/pkg/index.js" });
+    defer tree.destroy();
+    var path_buffer: paths.Buffer = undefined;
+    const nas = try std.mem.print(&path_buffer, "{s}/nas", .{tree.root});
+    // As `Service.refreshMounts` lists a share mounted there.
+    const not_opened = [_][]const u8{nas};
+    tree.config.not_opened = &not_opened;
+    try testing.expect(try tree.live.reread(nas));
+    try tree.live.finishScans();
+    try testing.expect(!try tree.found("local_copy", "nas/local_copy.txt"));
+    const nas_id = tree.live.childOf(.ofBase(0), "nas").?;
+    try testing.expect(tree.live.isFolderEntry(nas_id));
+    try testing.expect(!tree.live.isDirEntry(nas_id));
+
+    // Unmounted: what is underneath is read and watched.
+    tree.config.not_opened = &.{};
+    try testing.expect(try tree.live.reread(nas));
+    try tree.live.finishScans();
+    try testing.expect(try tree.found("local_copy", "nas/local_copy.txt"));
+    tree.make("nas/written_later.txt");
+    _ = try tree.sync();
+    try testing.expect(try tree.found("written_later", "nas/written_later.txt"));
+
+    // Below a folder never opened, or none at all: nothing to read again.
+    var skipped_buffer: paths.Buffer = undefined;
+    const skipped = try std.mem.print(&skipped_buffer, "{s}/node_modules/pkg", .{tree.root});
+    try testing.expect(!try tree.live.reread(skipped));
+    var missing_buffer: paths.Buffer = undefined;
+    const missing = try std.mem.print(&missing_buffer, "{s}/missing/deeper", .{tree.root});
+    try testing.expect(!try tree.live.reread(missing));
 }

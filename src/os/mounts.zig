@@ -1,6 +1,7 @@
-//! Mount points whose file system can hang a `stat` (network ones and
-//! FUSE), read from /proc/self/mountinfo, so the file index can stay out
-//! of them.
+//! Mount points, read from /proc/self/mountinfo: those whose file system
+//! can hang a `stat` (network ones and FUSE), so the file index can stay
+//! out of them, and every one under a folder, so it notices a file system
+//! mounted or unmounted there.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -10,6 +11,12 @@ const log = std.log.scoped(.os);
 /// mountinfo is a line per mount: a few hundred of them take ~50 KB.
 const mountinfo_bytes_max = 4 << 20;
 
+/// A mount point, and whether its file system can hang a call (`mayHang`).
+pub const Mount = struct {
+    path: []u8,
+    slow: bool,
+};
+
 /// Mount points at or below `under` whose file system can hang a `stat`:
 /// network file systems and FUSE (sshfs, rclone), where a server that stops
 /// answering blocks every call into the mount. Resolves symlinks on `under`
@@ -17,6 +24,17 @@ const mountinfo_bytes_max = 4 << 20;
 /// returns paths rooted under `under`. Empty when mountinfo cannot be read.
 /// Free with `freeList`.
 pub fn slowMounts(gpa: std.mem.Allocator, under: []const u8) std.mem.Allocator.Error![][]u8 {
+    const mountinfo = try readMountinfo(gpa);
+    defer gpa.free(mountinfo);
+    const mounts = try mountsIn(gpa, mountinfo, under);
+    defer freeMounts(gpa, mounts);
+    return slowPaths(gpa, mounts);
+}
+
+/// The text of /proc/self/mountinfo, for `mountsIn`: read once, it can be
+/// looked at under several folders. Empty when it cannot be read. The
+/// caller frees it.
+pub fn readMountinfo(gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
     const fd = os.openRegular("/proc/self/mountinfo") catch return &.{};
     defer os.close(fd);
     var text: std.ArrayList(u8) = .empty;
@@ -41,14 +59,46 @@ pub fn slowMounts(gpa: std.mem.Allocator, under: []const u8) std.mem.Allocator.E
         ) orelse 0;
         text.shrinkRetainingCapacity(last_newline);
     }
+    return text.toOwnedSlice(gpa);
+}
+
+/// Every mount point of `mountinfo` (`readMountinfo`) at or below `under`,
+/// of any file system, in mountinfo's order (a mount stacked on another
+/// comes after it). Resolves symlinks on `under` as `slowMounts` does.
+/// Free with `freeMounts`.
+pub fn mountsIn(
+    gpa: std.mem.Allocator,
+    mountinfo: []const u8,
+    under: []const u8,
+) std.mem.Allocator.Error![]Mount {
     var resolved_buffer: [4096]u8 = undefined;
     const resolved_under = resolvePath(under, &resolved_buffer) orelse under;
-    return parseSlowMounts(gpa, text.items, under, resolved_under);
+    return parseMounts(gpa, mountinfo, under, resolved_under);
+}
+
+/// Copies of the paths of the slow ones of `mounts`. Free with `freeList`.
+pub fn slowPaths(gpa: std.mem.Allocator, mounts: []const Mount) std.mem.Allocator.Error![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |path| gpa.free(path);
+        out.deinit(gpa);
+    }
+    for (mounts) |mount| {
+        if (!mount.slow) continue;
+        try out.ensureUnusedCapacity(gpa, 1);
+        out.appendAssumeCapacity(try gpa.dupe(u8, mount.path));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn freeMounts(gpa: std.mem.Allocator, mounts: []const Mount) void {
+    for (mounts) |mount| gpa.free(mount.path);
+    gpa.free(mounts);
 }
 
 /// Resolves symlinks on `path` using `O_PATH` + `/proc/self/fd`, without libc.
 /// Returns null if `path` does not exist or exceeds the buffer.
-fn resolvePath(path: []const u8, buffer: *[4096]u8) ?[]const u8 {
+pub fn resolvePath(path: []const u8, buffer: *[4096]u8) ?[]const u8 {
     var path_buffer: [4096]u8 = undefined;
     const path_z = std.mem.printSentinel(&path_buffer, "{s}", .{path}, 0) catch return null;
     const open_res = linux.open(path_z, .{ .PATH = true, .CLOEXEC = true }, 0);
@@ -69,20 +119,20 @@ fn trimTrailingSlash(path: []const u8) []const u8 {
     return std.mem.trimEnd(u8, path, "/");
 }
 
-/// Parses `mountinfo`, matching canonical mount points against `resolved_under`
-/// and mapping matches back under `under` (so callers compare against the
-/// prefix they index).
-fn parseSlowMounts(
+/// Parses `mountinfo` into its mount points of any file system, matching
+/// canonical mount points against `resolved_under` and mapping matches back
+/// under `under` (so callers compare against the prefix they index).
+fn parseMounts(
     gpa: std.mem.Allocator,
     mountinfo: []const u8,
     under: []const u8,
     resolved_under: []const u8,
-) std.mem.Allocator.Error![][]u8 {
+) std.mem.Allocator.Error![]Mount {
     const under_clean = trimTrailingSlash(under);
     const resolved_clean = trimTrailingSlash(resolved_under);
-    var out: std.ArrayList([]u8) = .empty;
+    var out: std.ArrayList(Mount) = .empty;
     errdefer {
-        for (out.items) |mount| gpa.free(mount);
+        for (out.items) |mount| gpa.free(mount.path);
         out.deinit(gpa);
     }
     var lines = std.mem.tokenizeScalar(u8, mountinfo, '\n');
@@ -93,7 +143,7 @@ fn parseSlowMounts(
         for (0..4) |_| _ = fields.next();
         const escaped = fields.next() orelse continue;
         var tail = std.mem.tokenizeScalar(u8, line[dash + 3 ..], ' ');
-        if (!mayHang(tail.next() orelse continue)) continue;
+        const slow = mayHang(tail.next() orelse continue);
         const mount = try unescapeMount(gpa, escaped) orelse continue;
         if (!isAtOrBelow(mount, resolved_clean)) {
             gpa.free(mount);
@@ -112,12 +162,24 @@ fn parseSlowMounts(
             else
                 try std.mem.concat(gpa, u8, &.{ under_clean, suffix });
         };
-        out.append(gpa, entry) catch |err| {
+        out.append(gpa, .{ .path = entry, .slow = slow }) catch |err| {
             gpa.free(entry);
             return err;
         };
     }
     return out.toOwnedSlice(gpa);
+}
+
+/// `parseMounts`, the slow ones only.
+fn parseSlowMounts(
+    gpa: std.mem.Allocator,
+    mountinfo: []const u8,
+    under: []const u8,
+    resolved_under: []const u8,
+) std.mem.Allocator.Error![][]u8 {
+    const mounts = try parseMounts(gpa, mountinfo, under, resolved_under);
+    defer freeMounts(gpa, mounts);
+    return slowPaths(gpa, mounts);
 }
 
 /// `path` is `root` itself or inside it ("/home/u" is below "/home", and
@@ -127,6 +189,71 @@ pub fn isAtOrBelow(path: []const u8, root: []const u8) bool {
     if (path.len == root.len) return true;
     if (std.mem.endsWith(u8, root, "/")) return true;
     return path[root.len] == '/';
+}
+
+/// Links `reachesMount` follows before it gives up: the kernel's own limit.
+const links_followed_max = 40;
+
+/// Whether opening `path` (absolute) would touch one of `mounts`, at or
+/// below it, once its links are followed: a link in the home to a network
+/// mount elsewhere (`~/NAS -> /mnt/nas`) reads as a home path. Follows the
+/// links one component at a time, as the kernel does, and never looks at a
+/// component at or below one of `mounts`, so a dead server cannot hang the
+/// check itself. True as well when that cannot be told (a path too long,
+/// links in a loop): the caller then leaves the file alone. A component
+/// that is not there ends the walk: opening it fails at once.
+pub fn reachesMount(path: []const u8, mounts: []const []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return true;
+    // What the walk resolved so far, link-free; empty for "/".
+    var resolved_buffer: [linux.PATH_MAX]u8 = undefined;
+    var resolved_len: usize = 0;
+    // What is left to walk.
+    var rest_buffer: [linux.PATH_MAX]u8 = undefined;
+    if (path.len > rest_buffer.len) return true;
+    @memcpy(rest_buffer[0..path.len], path);
+    var rest: []const u8 = rest_buffer[0..path.len];
+    var links_followed: usize = 0;
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, "/");
+        if (rest.len == 0) return false;
+        const component_end = std.mem.findScalar(u8, rest, '/') orelse rest.len;
+        const component = rest[0..component_end];
+        rest = rest[component_end..];
+        if (std.mem.eql(u8, component, ".")) continue;
+        if (std.mem.eql(u8, component, "..")) {
+            // Resolved holds no link: its parent is the real one.
+            const resolved = resolved_buffer[0..resolved_len];
+            resolved_len = std.mem.findScalarLast(u8, resolved, '/') orelse 0;
+            continue;
+        }
+        const parent_len = resolved_len;
+        // The component, a separator before it and a NUL after it.
+        if (resolved_len + component.len + 2 > resolved_buffer.len) return true;
+        resolved_buffer[resolved_len] = '/';
+        @memcpy(resolved_buffer[resolved_len + 1 ..][0..component.len], component);
+        resolved_len += 1 + component.len;
+        const candidate = resolved_buffer[0..resolved_len];
+        for (mounts) |mount| if (isAtOrBelow(candidate, mount)) return true;
+        resolved_buffer[resolved_len] = 0;
+        const candidate_z = resolved_buffer[0..resolved_len :0];
+        if (os.kindAt(linux.AT.FDCWD, candidate_z) != os.Kind.symlink) continue;
+        links_followed += 1;
+        if (links_followed > links_followed_max) return true;
+        var target_buffer: [linux.PATH_MAX]u8 = undefined;
+        const target_len = linux.readlink(candidate_z, &target_buffer, target_buffer.len);
+        // Gone or changed since the stat: not known where it leads.
+        if (linux.errno(target_len) != .SUCCESS) return true;
+        if (target_len == 0 or target_len >= target_buffer.len) return true;
+        const target = target_buffer[0..target_len];
+        // The link gives way to its target, which a relative one reads
+        // from the link's folder.
+        resolved_len = if (target[0] == '/') 0 else parent_len;
+        if (target.len + rest.len > target_buffer.len) return true;
+        @memcpy(target_buffer[target.len..][0..rest.len], rest);
+        const next = target_buffer[0 .. target.len + rest.len];
+        @memcpy(rest_buffer[0..next.len], next);
+        rest = rest_buffer[0..next.len];
+    }
 }
 
 pub fn freeList(gpa: std.mem.Allocator, list: []const []u8) void {
@@ -239,4 +366,84 @@ test "slow mounts: symlinked root resolves and maps mounts back under requested 
     try std.testing.expectEqual(@as(usize, 3), mapped_slash.len);
     try std.testing.expectEqualStrings("/home/u/nas", mapped_slash[0]);
     try std.testing.expectEqualStrings("/home/u", mapped_slash[2]);
+}
+
+test "mounts: every mount under the root, slow or not, stacked ones in order" {
+    const gpa = std.testing.allocator;
+    const sample =
+        "10 1 0:1 / /home/u/nas rw - autofs systemd-1 rw\n" ++
+        "11 1 0:2 / /home/u/usb rw - exfat /dev/sdb1 rw\n" ++
+        "12 1 0:3 / /home/u/nas rw - nfs4 server:/nas rw\n" ++
+        "13 1 0:4 / /mnt/elsewhere rw - ext4 /dev/sdc1 rw\n" ++
+        "14 1 0:5 / /home/u/disk rw - fuseblk /dev/sdd1 rw\n";
+    const mounts = try parseMounts(gpa, sample, "/home/u", "/home/u");
+    defer freeMounts(gpa, mounts);
+    try std.testing.expectEqual(@as(usize, 4), mounts.len);
+    try std.testing.expectEqualStrings("/home/u/nas", mounts[0].path);
+    try std.testing.expect(mounts[0].slow);
+    try std.testing.expectEqualStrings("/home/u/usb", mounts[1].path);
+    try std.testing.expect(!mounts[1].slow);
+    try std.testing.expectEqualStrings("/home/u/nas", mounts[2].path);
+    try std.testing.expect(mounts[2].slow);
+    try std.testing.expectEqualStrings("/home/u/disk", mounts[3].path);
+    try std.testing.expect(!mounts[3].slow);
+    const slow = try slowPaths(gpa, mounts);
+    defer freeList(gpa, slow);
+    try std.testing.expectEqual(@as(usize, 2), slow.len);
+}
+
+test "mounts: links are followed to a mount without touching it" {
+    var tree = try os.TestDir.init();
+    defer tree.deinit();
+    try tree.mkdir("home/sub");
+    try tree.write("home/plain.txt", "x");
+    try tree.write("mnt/nas/file.txt", "x");
+    try tree.write("mnt/local/file.txt", "x");
+    var nas_buffer: [4096]u8 = undefined;
+    var resolved_buffer: [4096]u8 = undefined;
+    const nas = resolvePath(try tree.path(&nas_buffer, "mnt/nas"), &resolved_buffer).?;
+    const mounts: []const []const u8 = &.{nas};
+    const links = [_][2][]const u8{
+        // An absolute link, a relative one, one to another link, and a
+        // relative one with ".." that only leaves the folder once followed.
+        .{ "home/NAS", nas },
+        .{ "home/relative", "../mnt/nas/file.txt" },
+        .{ "home/chained", "NAS" },
+        .{ "home/sub/up", "../../mnt/nas" },
+        .{ "home/local", "../mnt/local/file.txt" },
+        .{ "home/loop_a", "loop_b" },
+        .{ "home/loop_b", "loop_a" },
+        .{ "home/dangling", "nowhere" },
+    };
+    for (links) |link| {
+        var link_buffer: [4096]u8 = undefined;
+        var target_buffer: [4096]u8 = undefined;
+        const target = try std.mem.printSentinel(&target_buffer, "{s}", .{link[1]}, 0);
+        const result = linux.symlink(target, try tree.path(&link_buffer, link[0]));
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+    }
+    const cases = [_]struct { []const u8, bool }{
+        .{ "home/NAS", true },
+        .{ "home/NAS/file.txt", true },
+        .{ "home/relative", true },
+        .{ "home/chained/file.txt", true },
+        .{ "home/sub/up/file.txt", true },
+        .{ "home/sub/../NAS", true },
+        .{ "home/local", false },
+        .{ "home/plain.txt", false },
+        .{ "home/sub", false },
+        .{ "home/dangling", false },
+        .{ "home/missing/deeper", false },
+        // Not known where they lead: as if they reached one.
+        .{ "home/loop_a", true },
+    };
+    for (cases) |case| {
+        var path_buffer: [4096]u8 = undefined;
+        const path = try tree.path(&path_buffer, case[0]);
+        std.testing.expectEqual(case[1], reachesMount(path, mounts)) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+    }
+    try std.testing.expect(reachesMount("relative/path", mounts));
 }

@@ -11,7 +11,7 @@
 //!   grown in place, mapped.
 //! - `mapguard.zig`: those mappings kept alive when another process
 //!   truncates the file (SIGBUS).
-//! - `mounts.zig`: mount points whose file system can hang a `stat`.
+//! - `mounts.zig`: mount points, and whose file system can hang a `stat`.
 //! - `time.zig`: clocks and sleeping.
 //! - `wait.zig`: waiting on a descriptor or for a child to exit.
 //! - `unix.zig`: Unix sockets, reads and writes with a deadline.
@@ -82,8 +82,15 @@ pub const unmap = file.unmap;
 pub const mappingDamaged = file.mappingDamaged;
 pub const mappingPagesReplaced = mapguard.replacedPages;
 
+pub const Mount = mounts.Mount;
 pub const slowMounts = mounts.slowMounts;
+pub const readMountinfo = mounts.readMountinfo;
+pub const mountsIn = mounts.mountsIn;
+pub const slowPaths = mounts.slowPaths;
+pub const freeMounts = mounts.freeMounts;
 pub const isAtOrBelow = mounts.isAtOrBelow;
+pub const reachesMount = mounts.reachesMount;
+pub const resolvePath = mounts.resolvePath;
 pub const freeList = mounts.freeList;
 
 pub const nowSeconds = time.nowSeconds;
