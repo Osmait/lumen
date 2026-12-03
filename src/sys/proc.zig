@@ -30,7 +30,7 @@ pub fn spawnInDir(argv: []const [:0]const u8, cwd: ?[*:0]const u8) bool {
         "spawn",
         argv[0],
     ) orelse return false;
-    glib.spawn.addChildWatch(pid, reapCallback);
+    _ = glib.loop.addChildWatch(pid, reapCallback);
     return true;
 }
 
@@ -46,7 +46,8 @@ fn reapSync(pid: glib.spawn.Pid) void {
 }
 
 /// Reaps a child spawned without GLib's intermediate one, when it exits.
-fn reapCallback(pid: glib.spawn.Pid) void {
+/// GLib has already waited for it; only the Pid handle is left to close.
+fn reapCallback(pid: glib.spawn.Pid, _: i32) void {
     glib.spawn.closePid(pid);
 }
 
@@ -110,7 +111,7 @@ fn outputWithin(
                     .SUCCESS => if (reaped == @as(usize, @intCast(pid))) {
                         glib.spawn.closePid(pid);
                     } else {
-                        glib.spawn.addChildWatch(pid, reapCallback);
+                        _ = glib.loop.addChildWatch(pid, reapCallback);
                     },
                     else => glib.spawn.closePid(pid),
                 }

@@ -55,15 +55,6 @@ pub fn disconnect(obj: anytype, handler_id: SignalId) void {
     c.g_signal_handler_disconnect(@ptrCast(obj), handler_id);
 }
 
-pub fn connectData(
-    obj: anytype,
-    signal: [*:0]const u8,
-    handler: *const anyopaque,
-    data: ?*anyopaque,
-) SignalId {
-    return c.g_signal_connect_data(@ptrCast(obj), signal, @ptrCast(handler), data, null, 0);
-}
-
 pub const Bytes = opaque {
     pub fn new(data: []const u8) *Bytes {
         return @ptrCast(c.g_bytes_new(data.ptr, data.len));
@@ -85,10 +76,6 @@ pub const Bytes = opaque {
 pub const ListModel = opaque {
     pub fn len(self: *ListModel) u32 {
         return c.g_list_model_get_n_items(@ptrCast(self));
-    }
-
-    pub fn item(self: *ListModel, index: u32) ?*Object {
-        return @ptrCast(c.g_list_model_get_item(@ptrCast(self), index));
     }
 
     pub fn itemAs(self: *ListModel, comptime T: type, index: u32) ?*T {

@@ -9,10 +9,16 @@ const pango = @import("pango.zig");
 
 pub const style_provider_priority_user: c_uint = c.GTK_STYLE_PROVIDER_PRIORITY_USER;
 
+/// GtkAlign. Non-exhaustive because `valign` reads it back from GTK, which
+/// may hold a value a newer GTK added; `fill` is every widget's default.
 pub const Align = enum(c_int) {
+    fill = c.GTK_ALIGN_FILL,
     start = c.GTK_ALIGN_START,
     end = c.GTK_ALIGN_END,
     center = c.GTK_ALIGN_CENTER,
+    baseline_fill = c.GTK_ALIGN_BASELINE_FILL,
+    baseline_center = c.GTK_ALIGN_BASELINE_CENTER,
+    _,
 };
 
 pub const Orientation = enum(c_int) {
@@ -638,15 +644,27 @@ pub const Settings = opaque {
         c.g_object_set(self, name, val, @as(?*anyopaque, null));
     }
 
+    /// Turns font hinting off. Each property is set on its own:
+    /// `gtk-font-rendering` only exists since GTK 4.16, and on 4.12/4.14
+    /// `g_object_set` stops at an unknown property (with a CRITICAL) and
+    /// would leave the hint style unset too.
     pub fn setFontRenderingUnhinted(self: *Settings) void {
-        c.g_object_set(
-            self,
-            "gtk-font-rendering",
-            font_rendering_manual,
-            "gtk-xft-hintstyle",
-            "hintnone",
-            @as(?*anyopaque, null),
-        );
+        c.g_object_set(self, "gtk-xft-hintstyle", "hintnone", @as(?*anyopaque, null));
+        if (hasProperty("gtk-font-rendering")) {
+            c.g_object_set(
+                self,
+                "gtk-font-rendering",
+                font_rendering_manual,
+                @as(?*anyopaque, null),
+            );
+        }
+    }
+
+    /// Whether this GTK's GtkSettings has the property `name`.
+    fn hasProperty(name: [*:0]const u8) bool {
+        const class = c.g_type_class_ref(c.gtk_settings_get_type());
+        defer c.g_type_class_unref(class);
+        return c.g_object_class_find_property(class, name) != null;
     }
 };
 
@@ -835,4 +853,19 @@ test "only widget classes upcast to Widget" {
     comptime assert(isWidgetType(Label));
     comptime assert(!isWidgetType(CssProvider));
     comptime assert(!isWidgetType(Adjustment));
+}
+
+test "Align names every GtkAlign value valign can read back" {
+    for (0..6) |raw| {
+        const alignment: Align = @fromBackingInt(@as(c_int, @intCast(raw)));
+        try std.testing.expect(std.enums.tagName(Align, alignment) != null);
+    }
+    try std.testing.expectEqual(Align.fill, @as(Align, @fromBackingInt(0)));
+}
+
+test "Settings.hasProperty sees only what this GTK has" {
+    try std.testing.expect(Settings.hasProperty("gtk-xft-hintstyle"));
+    try std.testing.expect(!Settings.hasProperty("gtk-no-such-property"));
+    const font_rendering_exists = c.gtk_get_minor_version() >= 16;
+    try std.testing.expectEqual(font_rendering_exists, Settings.hasProperty("gtk-font-rendering"));
 }

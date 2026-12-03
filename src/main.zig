@@ -318,7 +318,7 @@ fn quitSignalCallback() glib.loop.Control {
 /// for every user, as in standard Lua and `lumen.json`, not "1,5" under
 /// de_DE. GTK formats its own numbers with g_ascii_*.
 fn useCNumbers() void {
-    glib.locale.setNumericC();
+    glibc.setNumericLocaleC();
 }
 
 /// Where a command's answer goes: the GApplication command line that ran
@@ -968,16 +968,16 @@ test "numbers use a decimal point under a comma-decimal locale" {
     const comma_locales = [_][*:0]const u8{
         "de_DE.UTF-8", "de_DE.utf8", "es_ES.UTF-8", "es_ES.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
     };
-    defer _ = glib.locale.setAll("C");
+    defer _ = glibc.setAllLocale("C");
     // As GTK does at startup, with a locale that writes 1,5.
     const found = for (comma_locales) |locale| {
-        if (!glib.locale.setAll(locale)) continue;
-        if (glib.locale.decimalPoint() == ',') break true;
+        if (!glibc.setAllLocale(locale)) continue;
+        if (glibc.decimalPoint() == ',') break true;
     } else false;
     if (!found) return error.SkipZigTest;
     useCNumbers();
     // What Lua's tostring and tonumber go by (lua_getlocaledecpoint).
-    try std.testing.expectEqual('.', glib.locale.decimalPoint());
+    try std.testing.expectEqual('.', glibc.decimalPoint());
 }
 
 test "requestsHelp distinguishes help flag from option values" {

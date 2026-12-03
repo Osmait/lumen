@@ -229,18 +229,18 @@ var type_icons: std.StringHashMapUnmanaged(glib.Icon) = .empty;
 fn typeIcon(content_type: [*:0]const u8) ?glib.Icon {
     const key = std.mem.span(content_type);
     if (type_icons.get(key)) |icon| return icon;
-    const icon = glib.Icon.forContentType(content_type);
+    const owned_icon = glib.OwnedIcon.forContentType(content_type);
     const gpa = std.heap.c_allocator;
     const owned = gpa.dupe(u8, key) catch {
-        icon.unref();
+        owned_icon.unref();
         return null;
     };
-    type_icons.put(gpa, owned, icon) catch {
+    type_icons.put(gpa, owned, owned_icon.icon) catch {
         gpa.free(owned);
-        icon.unref();
+        owned_icon.unref();
         return null;
     };
-    return icon;
+    return owned_icon.icon;
 }
 
 /// The folder of `path`, whose last '/' is at `slash`: "/" for a file at

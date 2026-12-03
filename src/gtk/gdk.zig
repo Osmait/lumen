@@ -140,10 +140,6 @@ pub const Texture = opaque {
         return @ptrCast(c.gdk_texture_new_for_pixbuf(@ptrCast(pixbuf)));
     }
 
-    pub fn fromFilename(path: [*:0]const u8) ?*Texture {
-        return @ptrCast(c.gdk_texture_new_from_filename(path, null) orelse return null);
-    }
-
     pub fn unref(self: *Texture) void {
         glib.object.unref(self);
     }
