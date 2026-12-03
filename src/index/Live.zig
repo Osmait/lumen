@@ -405,11 +405,23 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
         .removed => |removed| {
             if (removed.cookie != 0) {
                 const key: MoveKey = .{ .parent = removed.parent, .name = removed.name };
-                const to_cookie = moved_tos.get(key) orelse
+                const in_batch = moved_tos.get(key);
+                const to_cookie = in_batch orelse
                     live.moved_tos_before.cookieOf(removed.parent, removed.name);
                 if (to_cookie) |cookie| {
-                    if (cookie != removed.cookie and
-                        live.childExists(.fromRaw(removed.parent), removed.name)) continue;
+                    const parent: EntryId = .fromRaw(removed.parent);
+                    if (cookie != removed.cookie and live.childExists(parent, removed.name)) {
+                        // From this batch, the entry is the one its
+                        // MOVED_TO just made, read after the batch. From
+                        // the last one, it was read already, and the name
+                        // may have been moved away and made again since
+                        // (`mv b c; mkdir b`): it is read again.
+                        if (in_batch == null) {
+                            const reentered = try live.reenter(parent, removed.name);
+                            applied_count += @intFromBool(reentered);
+                        }
+                        continue;
+                    }
                 }
             }
             applied_count += @intFromBool(live.remove(.fromRaw(removed.parent), removed.name));
@@ -658,13 +670,33 @@ pub fn reread(live: *Live, path: []const u8) std.mem.Allocator.Error!bool {
     const slash = std.mem.findScalarLast(u8, path, '/') orelse return false;
     const name = path[slash + 1 ..];
     if (name.len == 0) return false;
-    var path_buffer: paths.Buffer = undefined;
-    const path_z = std.mem.printSentinel(&path_buffer, "{s}", .{path}, 0) catch return false;
     const parent = live.directoryAt(if (slash == 0) "/" else path[0..slash]) orelse return false;
     // Still to be read: that read sees the folder as it is now.
     if (parent.in_delta) {
         for (live.scans.items) |scan_job| if (scan_job.directory == parent.index) return false;
     }
+    const changed = try live.reenter(parent, name);
+    if (changed) {
+        live.dirty = true;
+        try live.delta.rebuild(live.gpa);
+    }
+    // As in `apply`: with scans pending, `addScans` prunes.
+    if (live.scans.items.len == 0) live.pruneWatches();
+    return changed;
+}
+
+/// Takes `name` in `parent` out of the index, subtree and all, and enters
+/// it again as it is on disk now (not at all when it is gone). The caller
+/// rebuilds the delta. True if the index changed.
+fn reenter(live: *Live, parent: EntryId, name: []const u8) std.mem.Allocator.Error!bool {
+    var parent_buffer: paths.Buffer = undefined;
+    const parent_path = live.pathOf(parent, &parent_buffer) orelse return false;
+    var path_buffer: paths.Buffer = undefined;
+    const separator = paths.separatorAfter(parent_path);
+    const path_parts = .{ parent_path, separator, name };
+    const path_z = std.mem.printSentinel(&path_buffer, "{s}{s}{s}", path_parts, 0) catch
+        return false;
+    const path: []const u8 = path_z;
     var changed = false;
     if (live.childOf(parent, name)) |known| {
         live.stats.removed += live.tombstoneTree(known);
@@ -682,12 +714,6 @@ pub fn reread(live: *Live, path: []const u8) std.mem.Allocator.Error!bool {
     const kind: u8 = if (slow) sys.Kind.directory else sys.kindAt(linux.AT.FDCWD, path_z);
     const exists = kind != sys.Kind.unknown;
     if (exists and try live.add(parent, name, kind == sys.Kind.directory, false)) changed = true;
-    if (changed) {
-        live.dirty = true;
-        try live.delta.rebuild(live.gpa);
-    }
-    // As in `apply`: with scans pending, `addScans` prunes.
-    if (live.scans.items.len == 0) live.pruneWatches();
     return changed;
 }
 
@@ -697,7 +723,9 @@ pub fn reread(live: *Live, path: []const u8) std.mem.Allocator.Error!bool {
 fn directoryAt(live: *Live, path: []const u8) ?EntryId {
     const roots_count = live.base.rootsCount();
     for (0..roots_count) |root_index| {
-        const root_path = live.base.name(@intCast(root_index));
+        const root_name = live.base.name(@intCast(root_index));
+        // A root given with a slash at the end ("$HOME/") holds the same.
+        const root_path = if (root_name.len > 1) std.mem.trimEnd(u8, root_name, "/") else root_name;
         if (!sys.isAtOrBelow(path, root_path)) continue;
         var id: EntryId = .ofBase(@intCast(root_index));
         if (!live.alive(id)) return null;
@@ -2472,4 +2500,41 @@ test "live: a folder a slow file system came to or left is entered as one" {
     var missing_buffer: paths.Buffer = undefined;
     const missing = try std.mem.print(&missing_buffer, "{s}/missing/deeper", .{tree.root});
     try testing.expect(!try tree.live.reread(missing));
+}
+
+test "live: a folder moved in, then away and made again in the next batch, is read again" {
+    const tree = try Tree.create(&.{"first/old_content.txt"});
+    defer tree.destroy();
+    // `mv first moved`, a batch of its own.
+    tree.move("root/first", "root/moved");
+    _ = try tree.sync();
+    try testing.expect(try tree.found("old_content", "moved/old_content.txt"));
+    // `mv moved later; mkdir moved; touch moved/new_content.txt`: the
+    // MOVED_FROM of `moved` follows a MOVED_TO of it with another cookie,
+    // as in an exchange, and `moved` is there again.
+    tree.move("root/moved", "root/later");
+    tree.make("moved/new_content.txt");
+    _ = try tree.sync();
+    try testing.expect(try tree.found("new_content", "moved/new_content.txt"));
+    try testing.expect(try tree.found("old_content", "later/old_content.txt"));
+    try testing.expect(!try tree.found("old_content", "moved/old_content.txt"));
+}
+
+test "live: a root given with a slash at the end still finds its folders" {
+    const gpa = testing.allocator;
+    var builder: Builder = .empty;
+    const root = try builder.push(gpa, "/r/", store_mod.no_parent, store_mod.flag_dir, 0);
+    const folder_flags = store_mod.flag_dir | store_mod.flag_folder;
+    _ = try builder.push(gpa, "usb", root, folder_flags, 1);
+    const base = try builder.finish(gpa);
+    const pool = try Pool.create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const roots = [_][]const u8{"/r/"};
+    const config: scan.Config = .{ .roots = &roots };
+    var live = try Live.init(gpa, base, &config, pool);
+    defer live.deinit();
+    try testing.expectEqual(EntryId.ofBase(0), live.directoryAt("/r").?);
+    try testing.expectEqual(EntryId.ofBase(1), live.directoryAt("/r/usb").?);
+    try testing.expect(live.directoryAt("/r/missing") == null);
+    try testing.expect(live.directoryAt("/rx") == null);
 }

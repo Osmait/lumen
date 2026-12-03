@@ -243,6 +243,24 @@ pub const Engine = struct {
             sifted.finalists.deinit(gpa);
             sifted.candidates.deinit(gpa);
         }
+
+        /// The chunks' matches together, for the cache. Out of memory,
+        /// none: the search goes on without a cache.
+        fn gatherCandidates(
+            sifted: *Sifted,
+            gpa: std.mem.Allocator,
+            partials: []const Partial,
+        ) void {
+            for (partials) |*partial| {
+                sifted.candidates.appendSlice(gpa, partial.candidates.items) catch {
+                    sifted.candidates.clearAndFree(gpa);
+                    sifted.overflow = true;
+                    return;
+                };
+            }
+            // The chunks counted them as they kept them (`siftChunk`).
+            assert(sifted.candidates.items.len <= cache_entries_max);
+        }
     };
 
     /// Layers 2 and 3 over the index (or the last query's candidates when
@@ -294,13 +312,7 @@ pub const Engine = struct {
         var sifted: Sifted = .{};
         errdefer sifted.deinit(gpa);
         for (partials) |*partial| sifted.overflow = sifted.overflow or partial.overflow;
-        if (cacheable and !sifted.overflow) {
-            for (partials) |*partial| {
-                try sifted.candidates.appendSlice(gpa, partial.candidates.items);
-            }
-            // The chunks counted them as they kept them (`siftChunk`).
-            assert(sifted.candidates.items.len <= cache_entries_max);
-        }
+        if (cacheable and !sifted.overflow) sifted.gatherCandidates(gpa, partials);
         try mergeTops(gpa, partials, keep, &sifted.finalists);
         try siftCrowded(pool, &context, source_count, keep, &sifted);
         return sifted;
@@ -1219,4 +1231,29 @@ test "a search that cannot keep its matches for the next keystroke still has its
         uncached_count += 1;
     }
     try testing.expect(uncached_count > 0);
+}
+
+test "the chunks' matches gathered out of memory leave no cache, not a failed search" {
+    const gpa = testing.allocator;
+    var partials = [_]Partial{ .{}, .{} };
+    defer for (&partials) |*partial| partial.deinit(gpa);
+    try partials[0].candidates.appendSlice(gpa, &.{ 1, 2, 3 });
+    // More than the first list's spare room: gathering it allocates again.
+    for (4..1004) |id| try partials[1].candidates.append(gpa, @intCast(id));
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var sifted: Engine.Sifted = .{};
+        defer sifted.deinit(failing.allocator());
+        sifted.gatherCandidates(failing.allocator(), &partials);
+        try testing.expect(sifted.overflow);
+        try testing.expectEqual(0, sifted.candidates.items.len);
+    }
+    var sifted: Engine.Sifted = .{};
+    defer sifted.deinit(gpa);
+    sifted.gatherCandidates(gpa, &partials);
+    try testing.expect(!sifted.overflow);
+    try testing.expectEqual(1003, sifted.candidates.items.len);
 }

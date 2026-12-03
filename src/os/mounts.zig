@@ -15,6 +15,9 @@ const mountinfo_bytes_max = 4 << 20;
 pub const Mount = struct {
     path: []u8,
     slow: bool,
+    /// The kernel's id of the mount: another file system mounted at the
+    /// same point has another.
+    id: u32,
 };
 
 /// Mount points at or below `under` whose file system can hang a `stat`:
@@ -140,7 +143,8 @@ fn parseMounts(
         // A line reads "id parent dev root MOUNT options... - FSTYPE source options".
         const dash = std.mem.find(u8, line, " - ") orelse continue;
         var fields = std.mem.tokenizeScalar(u8, line[0..dash], ' ');
-        for (0..4) |_| _ = fields.next();
+        const id = std.fmt.parseInt(u32, fields.next() orelse continue, 10) catch continue;
+        for (0..3) |_| _ = fields.next();
         const escaped = fields.next() orelse continue;
         var tail = std.mem.tokenizeScalar(u8, line[dash + 3 ..], ' ');
         const slow = mayHang(tail.next() orelse continue);
@@ -162,7 +166,7 @@ fn parseMounts(
             else
                 try std.mem.concat(gpa, u8, &.{ under_clean, suffix });
         };
-        out.append(gpa, .{ .path = entry, .slow = slow }) catch |err| {
+        out.append(gpa, .{ .path = entry, .slow = slow, .id = id }) catch |err| {
             gpa.free(entry);
             return err;
         };
@@ -194,15 +198,18 @@ pub fn isAtOrBelow(path: []const u8, root: []const u8) bool {
 /// Links `reachesMount` follows before it gives up: the kernel's own limit.
 const links_followed_max = 40;
 
-/// Whether opening `path` (absolute) would touch one of `mounts`, at or
-/// below it, once its links are followed: a link in the home to a network
-/// mount elsewhere (`~/NAS -> /mnt/nas`) reads as a home path. Follows the
-/// links one component at a time, as the kernel does, and never looks at a
-/// component at or below one of `mounts`, so a dead server cannot hang the
-/// check itself. True as well when that cannot be told (a path too long,
-/// links in a loop): the caller then leaves the file alone. A component
-/// that is not there ends the walk: opening it fails at once.
-pub fn reachesMount(path: []const u8, mounts: []const []const u8) bool {
+/// Whether opening `path` (absolute) would touch a slow file system once
+/// its links are followed: a link in the home to a network mount elsewhere
+/// (`~/NAS -> /mnt/nas`) reads as a home path. A folder is on the deepest
+/// of `mounts` at or above it (a local disk mounted inside a share is not
+/// slow). Follows the links one component at a time, as the kernel does,
+/// and never looks at a component on a slow one, so a dead server cannot
+/// hang the check itself. `trusted` (the indexed root, canonical) and the
+/// folders above it count as clear: they are walked to reach it anyway.
+/// True as well when it cannot be told (a path too long, links in a loop):
+/// the caller then leaves the file alone. A component that is not there
+/// ends the walk: opening it fails at once.
+pub fn reachesMount(path: []const u8, mounts: []const Mount, trusted: []const u8) bool {
     if (path.len == 0 or path[0] != '/') return true;
     // What the walk resolved so far, link-free; empty for "/".
     var resolved_buffer: [linux.PATH_MAX]u8 = undefined;
@@ -233,7 +240,7 @@ pub fn reachesMount(path: []const u8, mounts: []const []const u8) bool {
         @memcpy(resolved_buffer[resolved_len + 1 ..][0..component.len], component);
         resolved_len += 1 + component.len;
         const candidate = resolved_buffer[0..resolved_len];
-        for (mounts) |mount| if (isAtOrBelow(candidate, mount)) return true;
+        if (!isAtOrBelow(trusted, candidate) and onSlow(candidate, mounts)) return true;
         resolved_buffer[resolved_len] = 0;
         const candidate_z = resolved_buffer[0..resolved_len :0];
         if (os.kindAt(linux.AT.FDCWD, candidate_z) != os.Kind.symlink) continue;
@@ -254,6 +261,19 @@ pub fn reachesMount(path: []const u8, mounts: []const []const u8) bool {
         @memcpy(rest_buffer[0..next.len], next);
         rest = rest_buffer[0..next.len];
     }
+}
+
+/// Whether the deepest of `mounts` at or above `path` is slow; of mounts
+/// stacked on one point, the last (the one on top).
+fn onSlow(path: []const u8, mounts: []const Mount) bool {
+    var deepest_len: usize = 0;
+    var slow = false;
+    for (mounts) |mount| {
+        if (mount.path.len < deepest_len or !isAtOrBelow(path, mount.path)) continue;
+        deepest_len = mount.path.len;
+        slow = mount.slow;
+    }
+    return slow;
 }
 
 pub fn freeList(gpa: std.mem.Allocator, list: []const []u8) void {
@@ -387,6 +407,7 @@ test "mounts: every mount under the root, slow or not, stacked ones in order" {
     try std.testing.expect(mounts[2].slow);
     try std.testing.expectEqualStrings("/home/u/disk", mounts[3].path);
     try std.testing.expect(!mounts[3].slow);
+    try std.testing.expectEqual(@as(u32, 12), mounts[2].id);
     const slow = try slowPaths(gpa, mounts);
     defer freeList(gpa, slow);
     try std.testing.expectEqual(@as(usize, 2), slow.len);
@@ -401,8 +422,13 @@ test "mounts: links are followed to a mount without touching it" {
     try tree.write("mnt/local/file.txt", "x");
     var nas_buffer: [4096]u8 = undefined;
     var resolved_buffer: [4096]u8 = undefined;
-    const nas = resolvePath(try tree.path(&nas_buffer, "mnt/nas"), &resolved_buffer).?;
-    const mounts: []const []const u8 = &.{nas};
+    const nas_length = resolvePath(try tree.path(&nas_buffer, "mnt/nas"), &resolved_buffer).?.len;
+    const nas = resolved_buffer[0..nas_length];
+    const mounts = [_]Mount{.{ .path = nas, .slow = true, .id = 1 }};
+    var home_buffer: [4096]u8 = undefined;
+    var home_resolved_buffer: [4096]u8 = undefined;
+    const home_path = try tree.path(&home_buffer, "home");
+    const home = resolvePath(home_path, &home_resolved_buffer).?;
     const links = [_][2][]const u8{
         // An absolute link, a relative one, one to another link, and a
         // relative one with ".." that only leaves the folder once followed.
@@ -440,10 +466,42 @@ test "mounts: links are followed to a mount without touching it" {
     for (cases) |case| {
         var path_buffer: [4096]u8 = undefined;
         const path = try tree.path(&path_buffer, case[0]);
-        std.testing.expectEqual(case[1], reachesMount(path, mounts)) catch |err| {
+        std.testing.expectEqual(case[1], reachesMount(path, &mounts, home)) catch |err| {
             std.debug.print("{s}\n", .{case[0]});
             return err;
         };
     }
-    try std.testing.expect(reachesMount("relative/path", mounts));
+    try std.testing.expect(reachesMount("relative/path", &mounts, home));
+}
+
+test "mounts: a root on a local disk inside a share is clear, the share is not" {
+    var tree = try os.TestDir.init();
+    defer tree.deinit();
+    try tree.write("nas/local/home/plain.txt", "x");
+    try tree.write("nas/share/file.txt", "x");
+    var path_buffer: [4096]u8 = undefined;
+    var nas_buffer: [4096]u8 = undefined;
+    const nas_length = resolvePath(try tree.path(&path_buffer, "nas"), &nas_buffer).?.len;
+    var local_buffer: [4096]u8 = undefined;
+    const local_path = try tree.path(&path_buffer, "nas/local");
+    const local_length = resolvePath(local_path, &local_buffer).?.len;
+    // The share, and a local disk mounted inside it that holds the root.
+    const mounts = [_]Mount{
+        .{ .path = nas_buffer[0..nas_length], .slow = true, .id = 1 },
+        .{ .path = local_buffer[0..local_length], .slow = false, .id = 2 },
+    };
+    var home_buffer: [4096]u8 = undefined;
+    const home = resolvePath(try tree.path(&path_buffer, "nas/local/home"), &home_buffer).?;
+    var link_buffer: [4096]u8 = undefined;
+    const link = try tree.path(&link_buffer, "nas/local/home/share");
+    const target = "../../share";
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target, link)));
+
+    const home_path = try tree.path(&path_buffer, "nas/local/home");
+    try std.testing.expect(!reachesMount(home_path, &mounts, home));
+    const plain = try tree.path(&path_buffer, "nas/local/home/plain.txt");
+    try std.testing.expect(!reachesMount(plain, &mounts, home));
+    try std.testing.expect(reachesMount(link, &mounts, home));
+    const share_file = try tree.path(&path_buffer, "nas/local/home/share/file.txt");
+    try std.testing.expect(reachesMount(share_file, &mounts, home));
 }

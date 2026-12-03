@@ -79,9 +79,11 @@ mounts: []sys.Mount = &.{},
 /// What `config.not_opened` points at: the slow ones of `mounts`. Service
 /// thread only, like the scans.
 slow_mounts: [][]u8 = &.{},
-/// Mounts that can hang a call anywhere, but the one the root is on, for
-/// links that lead out of the root (`onSlowMount`). Under the lock.
-slow_mounts_anywhere: [][]u8 = &.{},
+/// For links that lead out of the root (`onSlowMount`), under the lock:
+/// the mounts anywhere that decide whether a folder is slow
+/// (`mountsForLinks`), and the root's canonical path.
+link_mounts: []sys.Mount = &.{},
+root_canonical: []u8 = &.{},
 roots: [1][]const u8,
 cache_path: [:0]u8,
 /// Names created, removed or moved outside hidden files and directories,
@@ -200,7 +202,8 @@ fn deinit(service: *Service) void {
     service.modified_paths.deinit(service.gpa);
     sys.freeMounts(service.gpa, service.mounts);
     sys.freeList(service.gpa, service.slow_mounts);
-    sys.freeList(service.gpa, service.slow_mounts_anywhere);
+    sys.freeMounts(service.gpa, service.link_mounts);
+    service.gpa.free(service.root_canonical);
     service.gpa.free(service.roots[0]);
     service.gpa.free(service.cache_path);
 }
@@ -220,13 +223,15 @@ const MountLists = struct {
     slow: [][]u8 = &.{},
     /// `slow` without the root (`Live.slowMountsBelow`): `live.slow_mounts`.
     slow_below: [][]u8 = &.{},
-    anywhere: [][]u8 = &.{},
+    link_mounts: []sys.Mount = &.{},
+    root_canonical: []u8 = &.{},
 
     fn deinit(lists: MountLists, gpa: std.mem.Allocator) void {
         sys.freeMounts(gpa, lists.mounts);
         sys.freeList(gpa, lists.slow);
         sys.freeList(gpa, lists.slow_below);
-        sys.freeList(gpa, lists.anywhere);
+        sys.freeMounts(gpa, lists.link_mounts);
+        gpa.free(lists.root_canonical);
     }
 };
 
@@ -249,7 +254,11 @@ fn readMounts(service: *const Service) ReadMountsError!MountLists {
     lists.slow = try sys.slowPaths(gpa, lists.mounts);
     // The root itself left out: no recency under the mounts below it only.
     lists.slow_below = try Live.slowMountsBelow(gpa, &service.roots, lists.slow);
-    lists.anywhere = try slowMountsOffRoot(gpa, mountinfo, root);
+    // Mountinfo's paths are canonical: so must the root's be.
+    var resolved_buffer: [4096]u8 = undefined;
+    const resolved_root = sys.resolvePath(root, &resolved_buffer) orelse root;
+    lists.root_canonical = try gpa.dupe(u8, resolved_root);
+    lists.link_mounts = try mountsForLinks(gpa, mountinfo, resolved_root);
     return lists;
 }
 
@@ -280,7 +289,8 @@ fn refreshMounts(service: *Service, refresh: MountsRefresh) void {
     std.mem.swap([][]u8, &service.slow_mounts, &lists.slow);
     service.config.not_opened = service.slow_mounts;
     std.mem.swap([][]u8, &service.live.slow_mounts, &lists.slow_below);
-    std.mem.swap([][]u8, &service.slow_mounts_anywhere, &lists.anywhere);
+    std.mem.swap([]sys.Mount, &service.link_mounts, &lists.link_mounts);
+    std.mem.swap([]u8, &service.root_canonical, &lists.root_canonical);
     if (changed_unknown) {
         service.live.pending_resync = true;
         return;
@@ -313,8 +323,8 @@ fn rereadMountsLocked(service: *Service, changed: []const []const u8) void {
 /// What of `mounts` (mountinfo's, at or below `root`) decides what the
 /// index holds, sorted by path: one entry per mount point, slow if any
 /// file system mounted there is (an automount point and the share it
-/// mounts), and none below a slow one but the root (never opened, so
-/// never seen). Mounts stacked or nested on a share then come and go
+/// mounts), else with the id of the one on top, and none below a slow one
+/// but the root (never opened, so never seen). Mounts stacked or nested on a share then come and go
 /// without a change. Free with `sys.freeMounts`.
 fn effectiveMounts(
     gpa: std.mem.Allocator,
@@ -322,14 +332,15 @@ fn effectiveMounts(
     mounts: []const sys.Mount,
 ) std.mem.Allocator.Error![]sys.Mount {
     const root_clean = std.mem.trimEnd(u8, root, "/");
-    // Path to whether it is slow.
-    var by_path: std.StringHashMapUnmanaged(bool) = .empty;
+    // Path to whether it is slow, and the id of the mount on top.
+    const Point = struct { slow: bool, id: u32 };
+    var by_path: std.StringHashMapUnmanaged(Point) = .empty;
     defer by_path.deinit(gpa);
     try by_path.ensureTotalCapacity(gpa, @intCast(mounts.len));
     for (mounts) |mount| {
         const entry = by_path.getOrPutAssumeCapacity(mount.path);
-        const slow_before = entry.found_existing and entry.value_ptr.*;
-        entry.value_ptr.* = slow_before or mount.slow;
+        const slow_before = entry.found_existing and entry.value_ptr.slow;
+        entry.value_ptr.* = .{ .slow = slow_before or mount.slow, .id = mount.id };
     }
     var kept: std.ArrayList(sys.Mount) = .empty;
     errdefer {
@@ -344,11 +355,15 @@ fn effectiveMounts(
             end = slash;
             const above = if (slash == 0) "/" else path[0..slash];
             if (std.mem.eql(u8, std.mem.trimEnd(u8, above, "/"), root_clean)) break;
-            if (by_path.get(above) orelse false) continue :next_mount;
+            if (by_path.get(above)) |point| if (point.slow) continue :next_mount;
         }
         try kept.ensureUnusedCapacity(gpa, 1);
         const path_copy = try gpa.dupe(u8, path);
-        kept.appendAssumeCapacity(.{ .path = path_copy, .slow = entry.value_ptr.* });
+        const point = entry.value_ptr.*;
+        // Which file system is on top of a share does not matter: it is
+        // never opened.
+        const id = if (point.slow) 0 else point.id;
+        kept.appendAssumeCapacity(.{ .path = path_copy, .slow = point.slow, .id = id });
     }
     std.mem.sort(sys.Mount, kept.items, {}, mountBefore);
     return kept.toOwnedSlice(gpa);
@@ -359,8 +374,9 @@ fn mountBefore(_: void, a: sys.Mount, b: sys.Mount) bool {
 }
 
 /// The mount points whose folder must be read again going from `old` to
-/// `new` (both `effectiveMounts`): those that came, went or changed kind,
-/// but none below another one of them (reading that one reads it). The
+/// `new` (both `effectiveMounts`): those that came, went, changed kind or,
+/// local, have another file system on top, but none below another one of
+/// them (reading that one reads it). The
 /// paths are those of `old` and `new`; the caller frees the slice.
 fn mountsChanged(
     gpa: std.mem.Allocator,
@@ -371,7 +387,11 @@ fn mountsChanged(
     errdefer changed.deinit(gpa);
     for (new) |mount| {
         const before = findMount(old, mount.path);
-        if (before == null or before.?.slow != mount.slow) try changed.append(gpa, mount.path);
+        const same = if (before) |old_mount|
+            old_mount.slow == mount.slow and old_mount.id == mount.id
+        else
+            false;
+        if (!same) try changed.append(gpa, mount.path);
     }
     for (old) |mount| {
         if (findMount(new, mount.path) == null) try changed.append(gpa, mount.path);
@@ -396,31 +416,42 @@ fn findMount(mounts: []const sys.Mount, path: []const u8) ?sys.Mount {
     return null;
 }
 
-/// Mounts that can hang a call anywhere, but those the root is on: a home
-/// on NFS keeps its previews (see `Live.slowMountsBelow`). Free with
-/// `sys.freeList`.
-fn slowMountsOffRoot(
+/// The mounts anywhere that decide whether a folder is slow
+/// (`sys.reachesMount`): the slow ones, and those below a slow one (a local
+/// disk inside a share is clear). The one the root is on counts as clear:
+/// a home on NFS keeps its previews (see `Live.slowMountsBelow`). Free with
+/// `sys.freeMounts`.
+fn mountsForLinks(
     gpa: std.mem.Allocator,
     mountinfo: []const u8,
-    root: []const u8,
-) std.mem.Allocator.Error![][]u8 {
+    resolved_root: []const u8,
+) std.mem.Allocator.Error![]sys.Mount {
     const all = try sys.mountsIn(gpa, mountinfo, "/");
     defer sys.freeMounts(gpa, all);
-    // Mountinfo's paths are canonical: so must the root's be.
-    var resolved_buffer: [4096]u8 = undefined;
-    const resolved_root = sys.resolvePath(root, &resolved_buffer) orelse root;
-    var off_root: std.ArrayList([]u8) = .empty;
+    // The root's: the deepest at or above it, the last of those stacked.
+    var root_mount: ?usize = null;
+    for (all, 0..) |mount, index| {
+        if (!sys.isAtOrBelow(resolved_root, mount.path)) continue;
+        if (root_mount) |deepest| if (mount.path.len < all[deepest].path.len) continue;
+        root_mount = index;
+    }
+    var kept: std.ArrayList(sys.Mount) = .empty;
     errdefer {
-        for (off_root.items) |path| gpa.free(path);
-        off_root.deinit(gpa);
+        for (kept.items) |mount| gpa.free(mount.path);
+        kept.deinit(gpa);
     }
-    for (all) |mount| {
-        if (!mount.slow) continue;
-        if (sys.isAtOrBelow(resolved_root, mount.path)) continue;
-        try off_root.ensureUnusedCapacity(gpa, 1);
-        off_root.appendAssumeCapacity(try gpa.dupe(u8, mount.path));
+    for (all, 0..) |mount, index| {
+        const below_slow = for (all) |other| {
+            const below = sys.isAtOrBelow(mount.path, other.path);
+            if (other.slow and below and !std.mem.eql(u8, other.path, mount.path)) break true;
+        } else false;
+        if (!mount.slow and !below_slow) continue;
+        const slow = mount.slow and index != root_mount;
+        try kept.ensureUnusedCapacity(gpa, 1);
+        const path = try gpa.dupe(u8, mount.path);
+        kept.appendAssumeCapacity(.{ .path = path, .slow = slow, .id = mount.id });
     }
-    return off_root.toOwnedSlice(gpa);
+    return kept.toOwnedSlice(gpa);
 }
 
 /// The four pools a service owns. Two are its own; the content ones it only
@@ -494,7 +525,7 @@ pub fn onSlowMount(service: *Service, path: []const u8) bool {
     }
     // A stat per folder of the path, none on such a mount: microseconds,
     // and the lock keeps the list in place meanwhile.
-    return sys.reachesMount(path, service.slow_mounts_anywhere);
+    return sys.reachesMount(path, service.link_mounts, service.root_canonical);
 }
 
 /// Top `limit` files for `query`; paths live in `arena`.
@@ -1603,13 +1634,13 @@ test "service: probeRetryDirs advances backoff on recovery and nameChanges respe
     try testing.expectEqual(service.live.watcher.count(), st.watches);
 }
 
-/// A mount point and whether it is slow, as mountinfo lists them.
-const MountSpec = struct { []const u8, bool };
+/// A mount point, whether it is slow and its id, as mountinfo lists them.
+const MountSpec = struct { path: []const u8, slow: bool, id: u32 = 1 };
 
 fn mountsFrom(arena: std.mem.Allocator, specs: []const MountSpec) ![]sys.Mount {
     const mounts = try arena.alloc(sys.Mount, specs.len);
     for (specs, mounts) |spec, *mount| {
-        mount.* = .{ .path = try arena.dupe(u8, spec[0]), .slow = spec[1] };
+        mount.* = .{ .path = try arena.dupe(u8, spec.path), .slow = spec.slow, .id = spec.id };
     }
     return mounts;
 }
@@ -1638,9 +1669,9 @@ test "service: mounts stacked or nested on a share change nothing, others are re
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const nas_automount: MountSpec = .{ "/home/u/nas", true };
-    const nas_share: MountSpec = .{ "/home/u/nas", true };
-    const usb: MountSpec = .{ "/home/u/usb", false };
+    const nas_automount: MountSpec = .{ .path = "/home/u/nas", .slow = true, .id = 10 };
+    const nas_share: MountSpec = .{ .path = "/home/u/nas", .slow = true, .id = 11 };
+    const usb: MountSpec = .{ .path = "/home/u/usb", .slow = false, .id = 20 };
     // An automount mounting its share on the same point, and unmounting it
     // when idle.
     try testing.expectEqualStrings("", try changedBetween(arena, &.{nas_automount}, &.{
@@ -1653,8 +1684,8 @@ test "service: mounts stacked or nested on a share change nothing, others are re
     // A share mounted below another: never opened, never seen.
     try testing.expectEqualStrings("", try changedBetween(arena, &.{nas_automount}, &.{
         nas_automount,
-        .{ "/home/u/nas/share", true },
-        .{ "/home/u/nas/share/disk", false },
+        .{ .path = "/home/u/nas/share", .slow = true },
+        .{ .path = "/home/u/nas/share/disk", .slow = false },
     }));
     // The same list in another order.
     try testing.expectEqualStrings("", try changedBetween(arena, &.{ usb, nas_automount }, &.{
@@ -1667,26 +1698,79 @@ test "service: mounts stacked or nested on a share change nothing, others are re
     try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{}));
     try testing.expectEqualStrings(
         "/home/u/.local/merged",
-        try changedBetween(arena, &.{usb}, &.{ usb, .{ "/home/u/.local/merged", true } }),
+        try changedBetween(arena, &.{usb}, &.{
+            usb,
+            .{ .path = "/home/u/.local/merged", .slow = true },
+        }),
     );
     // One inside another that came with it: the outer one is read whole.
     try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{}, &.{
         usb,
-        .{ "/home/u/usb/inner", false },
+        .{ .path = "/home/u/usb/inner", .slow = false },
     }));
     try testing.expectEqualStrings("/home/u/usb/inner", try changedBetween(arena, &.{usb}, &.{
         usb,
-        .{ "/home/u/usb/inner", false },
+        .{ .path = "/home/u/usb/inner", .slow = false },
     }));
     // A slow file system replacing a local one.
     try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{
         usb,
-        .{ "/home/u/usb", true },
+        .{ .path = "/home/u/usb", .slow = true },
     }));
+    // A local disk mounted over another, and taken off again: other files.
+    const other_disk: MountSpec = .{ .path = "/home/u/usb", .slow = false, .id = 21 };
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{
+        usb,
+        other_disk,
+    }));
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{
+        usb,
+        other_disk,
+    }, &.{usb}));
     // A home that is a share itself is still opened: what is below it counts.
     try testing.expectEqualStrings("/home/u/nas", try changedBetween(arena, &.{
-        .{ "/home/u", true },
-    }, &.{ .{ "/home/u", true }, nas_share }));
+        .{ .path = "/home/u", .slow = true },
+    }, &.{ .{ .path = "/home/u", .slow = true }, nas_share }));
+}
+
+test "service: links are told slow by the deepest mount, the root's own one clear" {
+    const gpa = testing.allocator;
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /nas rw - nfs4 server:/nas rw\n" ++
+        "3 2 0:3 / /nas/local rw - ext4 /dev/sdb1 rw\n" ++
+        "4 3 0:4 / /nas/local/share rw - cifs //host/share rw\n" ++
+        "5 1 0:5 / /home rw - nfs4 server:/home rw\n";
+    // A root on a local disk inside a share: the share stays slow.
+    const below_share = try mountsForLinks(gpa, mountinfo, "/nas/local/home");
+    defer sys.freeMounts(gpa, below_share);
+    try testing.expectEqual(@as(usize, 4), below_share.len);
+    try testing.expectEqualStrings("/nas", below_share[0].path);
+    try testing.expect(below_share[0].slow);
+    try testing.expectEqualStrings("/nas/local", below_share[1].path);
+    try testing.expect(!below_share[1].slow);
+    try testing.expect(below_share[2].slow);
+    try testing.expectEqualStrings("/home", below_share[3].path);
+    try testing.expect(below_share[3].slow);
+    // A home on NFS: its own share is clear, the others are not.
+    const on_share = try mountsForLinks(gpa, mountinfo, "/home/u");
+    defer sys.freeMounts(gpa, on_share);
+    try testing.expectEqual(@as(usize, 4), on_share.len);
+    try testing.expect(on_share[0].slow);
+    try testing.expectEqualStrings("/home", on_share[3].path);
+    try testing.expect(!on_share[3].slow);
+}
+
+test "service: what links are told by runs out of memory cleanly" {
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /nas rw - nfs4 server:/nas rw\n" ++
+        "3 2 0:3 / /nas/local rw - ext4 /dev/sdb1 rw\n";
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, text: []const u8) !void {
+            sys.freeMounts(gpa, try mountsForLinks(gpa, text, "/home/u"));
+        }
+    }.run, .{mountinfo});
 }
 
 test "service: a link in the root to a slow mount elsewhere is on a slow mount" {
@@ -1721,14 +1805,15 @@ test "service: a link in the root to a slow mount elsewhere is on a slow mount" 
     // As `refreshMounts` lists a share mounted there.
     var resolved_buffer: [4096]u8 = undefined;
     const nas_resolved = sys.resolvePath(nas, &resolved_buffer).?;
-    const anywhere = try gpa.alloc([]u8, 1);
-    anywhere[0] = gpa.dupe(u8, nas_resolved) catch |err| {
-        gpa.free(anywhere);
+    const link_mounts = try gpa.alloc(sys.Mount, 1);
+    const nas_copy = gpa.dupe(u8, nas_resolved) catch |err| {
+        gpa.free(link_mounts);
         return err;
     };
+    link_mounts[0] = .{ .path = nas_copy, .slow = true, .id = 1 };
     service.lock.lockUncancelable(service.io);
-    sys.freeList(gpa, service.slow_mounts_anywhere);
-    service.slow_mounts_anywhere = anywhere;
+    sys.freeMounts(gpa, service.link_mounts);
+    service.link_mounts = link_mounts;
     service.lock.unlock(service.io);
 
     var path_buffer: paths.Buffer = undefined;
