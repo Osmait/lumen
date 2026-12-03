@@ -324,8 +324,9 @@ fn rereadMountsLocked(service: *Service, changed: []const []const u8) void {
 /// index holds, sorted by path: one entry per mount point, slow if any
 /// file system mounted there is (an automount point and the share it
 /// mounts), else with the id of the one on top, and none below a slow one
-/// but the root (never opened, so never seen). Mounts stacked or nested on a share then come and go
-/// without a change. Free with `sys.freeMounts`.
+/// but the root (never opened, so never seen). Mounts stacked or nested on
+/// a share then come and go without a change; the root keeps its id, as it
+/// is opened whatever it is. Free with `sys.freeMounts`.
 fn effectiveMounts(
     gpa: std.mem.Allocator,
     root: []const u8,
@@ -361,8 +362,9 @@ fn effectiveMounts(
         const path_copy = try gpa.dupe(u8, path);
         const point = entry.value_ptr.*;
         // Which file system is on top of a share does not matter: it is
-        // never opened.
-        const id = if (point.slow) 0 else point.id;
+        // never opened. The root is, slow or not.
+        const is_root = std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root_clean);
+        const id = if (point.slow and !is_root) 0 else point.id;
         kept.appendAssumeCapacity(.{ .path = path_copy, .slow = point.slow, .id = id });
     }
     std.mem.sort(sys.Mount, kept.items, {}, mountBefore);
@@ -441,11 +443,12 @@ fn mountsForLinks(
         kept.deinit(gpa);
     }
     for (all, 0..) |mount, index| {
-        const below_slow = for (all) |other| {
-            const below = sys.isAtOrBelow(mount.path, other.path);
-            if (other.slow and below and !std.mem.eql(u8, other.path, mount.path)) break true;
+        // A local one stacked on a slow one at the same point (a disk
+        // behind an automount) is kept too: the one on top decides.
+        const at_or_below_slow = for (all) |other| {
+            if (other.slow and sys.isAtOrBelow(mount.path, other.path)) break true;
         } else false;
-        if (!mount.slow and !below_slow) continue;
+        if (!at_or_below_slow) continue;
         const slow = mount.slow and index != root_mount;
         try kept.ensureUnusedCapacity(gpa, 1);
         const path = try gpa.dupe(u8, mount.path);
@@ -1731,6 +1734,12 @@ test "service: mounts stacked or nested on a share change nothing, others are re
     try testing.expectEqualStrings("/home/u/nas", try changedBetween(arena, &.{
         .{ .path = "/home/u", .slow = true },
     }, &.{ .{ .path = "/home/u", .slow = true }, nas_share }));
+    // And another share mounted over it shows other files: a rescan.
+    const home_share: MountSpec = .{ .path = "/home/u", .slow = true, .id = 30 };
+    try testing.expectEqualStrings("/home/u", try changedBetween(arena, &.{home_share}, &.{
+        home_share,
+        .{ .path = "/home/u", .slow = true, .id = 31 },
+    }));
 }
 
 test "service: links are told slow by the deepest mount, the root's own one clear" {
@@ -1759,6 +1768,25 @@ test "service: links are told slow by the deepest mount, the root's own one clea
     try testing.expect(on_share[0].slow);
     try testing.expectEqualStrings("/home", on_share[3].path);
     try testing.expect(!on_share[3].slow);
+}
+
+test "service: a local disk on a slow mount point is clear to links" {
+    const gpa = testing.allocator;
+    // A disk behind a systemd automount, and a home disk mounted over a
+    // share.
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /mnt/usb rw - autofs systemd-1 rw\n" ++
+        "3 2 0:3 / /mnt/usb rw - ext4 /dev/sdb1 rw\n" ++
+        "4 1 0:4 / /home rw - nfs4 server:/home rw\n" ++
+        "5 4 0:5 / /home rw - ext4 /dev/sdc1 rw\n";
+    const mounts = try mountsForLinks(gpa, mountinfo, "/home/u");
+    defer sys.freeMounts(gpa, mounts);
+    try testing.expectEqual(@as(usize, 4), mounts.len);
+    for (mounts, [_]u32{ 2, 3, 4, 5 }, [_]bool{ true, false, true, false }) |mount, id, slow| {
+        try testing.expectEqual(id, mount.id);
+        try testing.expectEqual(slow, mount.slow);
+    }
 }
 
 test "service: what links are told by runs out of memory cleanly" {
