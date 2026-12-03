@@ -9,10 +9,15 @@ pub const Dimension = enum { length, mass, time, data, temperature, volume, spee
 pub const Unit = struct {
     names: []const []const u8,
     dimension: Dimension,
-    /// Value in the base unit of `dimension` for 1 of this unit.
+    /// Value in the base unit of `dimension` for 1 of this unit; 1 for
+    /// temperatures, which convert with the two fields below instead.
     factor: f64,
-    /// Added after scaling (temperature only; base is kelvin).
-    offset: f64 = 0,
+    /// Temperature only: the reading at 0 degrees Celsius, in hundredths of
+    /// a degree (3200 for Fahrenheit), a whole number as 273.15 is not.
+    celsius_zero_hundredths: f64 = 0,
+    /// Temperature only: degrees per 5 degrees Celsius (9 for Fahrenheit),
+    /// a whole number as 5/9 is not.
+    degrees_per_5_celsius: f64 = 5,
 };
 
 const units = [_]Unit{
@@ -79,20 +84,21 @@ const units = [_]Unit{
         .dimension = .data,
         .factor = 1024 * 1024 * 1024 * 1024,
     },
-    // Temperatures, in kelvin.
-    .{
-        .names = &.{ "c", "celsius", "°c" },
-        .dimension = .temperature,
-        .factor = 1,
-        .offset = 273.15,
-    },
+    // Temperatures, relative to Celsius.
+    .{ .names = &.{ "c", "celsius", "°c" }, .dimension = .temperature, .factor = 1 },
     .{
         .names = &.{ "f", "fahrenheit", "°f" },
         .dimension = .temperature,
-        .factor = 5.0 / 9.0,
-        .offset = 273.15 - 32.0 * 5.0 / 9.0,
+        .factor = 1,
+        .celsius_zero_hundredths = 3200,
+        .degrees_per_5_celsius = 9,
     },
-    .{ .names = &.{ "k", "kelvin" }, .dimension = .temperature, .factor = 1 },
+    .{
+        .names = &.{ "k", "kelvin" },
+        .dimension = .temperature,
+        .factor = 1,
+        .celsius_zero_hundredths = 27315,
+    },
     // Volumes, in litres.
     .{
         .names = &.{ "ml", "milliliter", "milliliters", "millilitre" },
