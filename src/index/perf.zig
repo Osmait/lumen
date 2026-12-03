@@ -602,6 +602,31 @@ fn luaPatterns(gpa: std.mem.Allocator) !void {
     }
 }
 
+/// A new folder of our own under /tmp for the files the checks write, in
+/// `path_buffer`. Made here, never one found there: a fixed or guessable
+/// name (`/tmp/lumen-perf-<pid>`) could be anyone's, made in advance or a
+/// link to a folder of yours, and the run writes thousands of files into
+/// it, truncating them, then removes it whole. As lumen-find's
+/// `TemporaryFolder` (src/index/bench.zig) does.
+fn temporaryFolder(path_buffer: []u8) ![:0]const u8 {
+    const linux = std.os.linux;
+    for (0..100) |attempt| {
+        const unique = .{ linux.getpid(), sys.monotonicNs(), attempt };
+        const pattern = "/tmp/lumen-perf-{d}-{d}-{d}";
+        const path = try std.mem.printSentinel(path_buffer, pattern, unique, 0);
+        // Fails if anything is there already, a link included.
+        switch (linux.errno(linux.mkdir(path, 0o700))) {
+            .SUCCESS => return path,
+            .EXIST => continue,
+            else => |errno| {
+                std.debug.print("cannot make {s}: {t}\n", .{ path, errno });
+                return error.TemporaryFolder;
+            },
+        }
+    }
+    return error.TemporaryFolder;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = std.heap.c_allocator;
     if (init.environ_map.get("PERF_SCALE")) |scale_text| {
@@ -610,10 +635,8 @@ pub fn main(init: std.process.Init) !void {
     const pool = try index.Pool.create(gpa, init.io, index.Pool.allCores());
     defer pool.destroy();
 
-    var directory_buffer: [256]u8 = undefined;
-    const pid = std.os.linux.getpid();
-    const directory = try std.mem.print(&directory_buffer, "/tmp/lumen-perf-{d}", .{pid});
-    try sys.mkdirP(directory);
+    var directory_buffer: [64]u8 = undefined;
+    const directory = try temporaryFolder(&directory_buffer);
     defer {
         const argv = [_][]const u8{ "rm", "-rf", directory };
         if (std.process.run(gpa, init.io, .{ .argv = &argv })) |result| {

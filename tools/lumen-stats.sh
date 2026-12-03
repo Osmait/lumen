@@ -14,7 +14,21 @@ set -euo pipefail
 
 LUMEN=${LUMEN:-lumen}
 IDLE_SECS=${IDLE_SECS:-10}
-PID=$(pgrep -x lumen-gtk | head -1 || true)
+# The first process running a lumen-gtk, told by its file: a daemon that ran
+# itself again through /proc/self/exe is named `exe` (0.2.0 and earlier,
+# MYP-700), so its name only narrows down which processes to look at.
+daemon_pid() {
+    local pid exe
+    for pid in $(pgrep -x 'lumen-gtk|exe' || true); do
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        exe=${exe% (deleted)}
+        if [[ ${exe##*/} == lumen-gtk ]]; then
+            echo "$pid"
+            return
+        fi
+    done
+}
+PID=$(daemon_pid)
 [[ -n "$PID" ]] || { echo "lumen is not running" >&2; exit 1; }
 TCK=$(getconf CLK_TCK)
 PMON_PID=""
@@ -152,8 +166,14 @@ scenario() {
     local a b pm t0 t1
     a=$(mktemp) b=$(mktemp) pm=$(mktemp)
     TMP_FILES+=("$a" "$b" "$pm")
-    nvidia-smi pmon -d 1 -s um 2>/dev/null >"$pm" &
-    PMON_PID=$!
+    # Without nvidia-smi (an AMD or Intel GPU) there are no samples, which
+    # is not the same as samples below 1%.
+    local sampled=no
+    if command -v nvidia-smi >/dev/null; then
+        nvidia-smi pmon -d 1 -s um 2>/dev/null >"$pm" &
+        PMON_PID=$!
+        sampled=yes
+    fi
     thread_ticks >"$a"; t0=$(date +%s%N)
     for _ in 1 2 3; do
         "$LUMEN" --show; sleep 0.3
@@ -166,14 +186,24 @@ scenario() {
         "$LUMEN" --hide; sleep 0.3
     done
     t1=$(date +%s%N); thread_ticks >"$b"
-    kill "$PMON_PID" 2>/dev/null || true; wait "$PMON_PID" 2>/dev/null || true
-    PMON_PID=""
+    if [[ -n "$PMON_PID" ]]; then
+        kill "$PMON_PID" 2>/dev/null || true; wait "$PMON_PID" 2>/dev/null || true
+        PMON_PID=""
+    fi
     local secs; secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", (b-a)/1e9 }')
     echo "  ${secs}s of interaction; CPU by thread:"
     cpu_delta "$a" "$b" "$secs"
-    awk -v p="$PID" '$2 == p && $4 != "-" { n++; s += $4; if ($4 > m) m = $4; if ($9 > fb) fb = $9 }
-         END { if (n) printf "  GPU: SM avg %.1f%% max %d%% over %d samples, VRAM up to %s MiB\n", s/n, m, n, fb;
-               else print "  GPU: SM below 1% in every sample" }' "$pm"
+    # pmon prints a line per process each second, "-" for an idle one; a
+    # file with no line at all (nvidia-smi failed) is no data either.
+    if [[ $sampled == no ]]; then
+        echo "  GPU: no data (nvidia-smi not found)"
+    else
+        awk -v p="$PID" '!/^#/ { lines++ }
+             $2 == p && $4 != "-" { n++; s += $4; if ($4 > m) m = $4; if ($9 > fb) fb = $9 }
+             END { if (n) printf "  GPU: SM avg %.1f%% max %d%% over %d samples, VRAM up to %s MiB\n", s/n, m, n, fb;
+                   else if (!lines) print "  GPU: no data (nvidia-smi pmon gave no samples)";
+                   else print "  GPU: SM below 1% in every sample" }' "$pm"
+    fi
     rm -f "$a" "$b" "$pm"
 }
 
