@@ -69,11 +69,20 @@ const Key = enum {
 /// script command).
 pub fn parse(source: []const u8, extent: Extent) ?Meta {
     var meta: Meta = .{};
-    var lines = std.mem.splitScalar(u8, source, '\n');
+    // A head's last line may be cut anywhere, a `//` to its first `/`,
+    // which would read as code: only whole lines are taken.
+    const whole_lines = switch (extent) {
+        .whole_file => source,
+        .head => source[0 .. std.mem.findScalarLast(u8, source, '\n') orelse 0],
+    };
+    var lines = std.mem.splitScalar(u8, whole_lines, '\n');
     var line_index: usize = 0;
     var key_seen = false;
     // A key may sit below the shebang, a `set -e` or a blank line; only
-    // code after one ends the header.
+    // code after one ends the header. Past it only an argument is still
+    // taken (a script that needs one is left out, wherever it says so): a
+    // title there would name a script whose header may run on past what
+    // is read.
     var header_ended = false;
     var window_ended = extent == .head;
     while (lines.next()) |line_raw| : (line_index += 1) {
@@ -92,6 +101,8 @@ pub fn parse(source: []const u8, extent: Extent) ?Meta {
         const key_end = std.mem.findAny(u8, entry, " \t") orelse continue;
         const key = std.meta.stringToEnum(Key, entry[0..key_end]) orelse continue;
         const value = std.mem.trim(u8, entry[key_end..], " \t");
+        const argument = key == .argument1 or key == .argument2 or key == .argument3;
+        if (header_ended and !argument) continue;
         switch (key) {
             .title => meta.title = value,
             .mode => meta.mode = parseMode(value),
@@ -255,6 +266,35 @@ test "a header that has not ended where reading stops is cut (MYP-705)" {
     const long_meta = parse(long.items, .whole_file).?;
     try std.testing.expect(long_meta.header_cut);
     try std.testing.expect(!long_meta.needs_arguments);
+
+    // A head cut after the first `/` of a `//` comment: that is no code.
+    const cut_marker = "#!/usr/bin/env node\n// @raycast.title Clean\n/";
+    try std.testing.expect(parse(cut_marker, .head).?.header_cut);
+    try std.testing.expect(!parse(cut_marker ++ "\n", .head).?.header_cut);
+}
+
+test "keys past the header are not taken, a required argument is" {
+    // Its title below code: not in the header, so no command.
+    const late_title =
+        \\# @raycast.schemaVersion 1
+        \\set -e
+        \\# @raycast.title Late
+    ;
+    try std.testing.expect(parse(late_title, .whole_file) == null);
+    // A required argument below code still keeps the script from running
+    // without it.
+    const late_argument =
+        \\# @raycast.title Clean
+        \\# @raycast.mode compact
+        \\set -e
+        \\# @raycast.icon 🧹
+        \\# @raycast.argument1 {"type":"text"}
+    ;
+    const meta = parse(late_argument, .whole_file).?;
+    try std.testing.expectEqualStrings("Clean", meta.title);
+    try std.testing.expectEqual(Mode.compact, meta.mode);
+    try std.testing.expectEqualStrings("", meta.icon);
+    try std.testing.expect(meta.needs_arguments);
 }
 
 test "every mode, and modes and keys that are not known" {
