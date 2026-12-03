@@ -98,11 +98,8 @@ pub fn parse(source: []const u8, extent: Extent) ?Meta {
         };
         const entry = stripPrefix(comment) orelse continue;
         key_seen = true;
-        const key_end = std.mem.findAny(u8, entry, " \t") orelse continue;
-        const key = std.meta.stringToEnum(Key, entry[0..key_end]) orelse continue;
-        const value = std.mem.trim(u8, entry[key_end..], " \t");
-        const argument = key == .argument1 or key == .argument2 or key == .argument3;
-        if (header_ended and !argument) continue;
+        const key, const value = keyValue(entry) orelse continue;
+        if (header_ended and !isArgument(key)) continue;
         switch (key) {
             .title => meta.title = value,
             .mode => meta.mode = parseMode(value),
@@ -117,8 +114,34 @@ pub fn parse(source: []const u8, extent: Extent) ?Meta {
         }
     }
     meta.header_cut = window_ended and !header_ended;
+    // The cut last line of a head can still say that an argument is
+    // needed; it tells nothing else (its value may be cut, which reads as
+    // required).
+    if (extent == .head and requiredArgument(source[whole_lines.len..])) {
+        meta.needs_arguments = true;
+    }
     if (meta.title.len == 0) return null;
     return meta;
+}
+
+/// Whether `line` declares an argument that is not optional.
+fn requiredArgument(line: []const u8) bool {
+    const comment = stripComment(std.mem.trim(u8, line, " \t\r\n")) orelse return false;
+    const entry = stripPrefix(comment) orelse return false;
+    const key, const value = keyValue(entry) orelse return false;
+    return isArgument(key) and !argumentOptional(value);
+}
+
+/// The key and the value of a header entry (`title Restart Waybar`), or
+/// null when the key is not one Lumen reads.
+fn keyValue(entry: []const u8) ?struct { Key, []const u8 } {
+    const key_end = std.mem.findAny(u8, entry, " \t") orelse return null;
+    const key = std.meta.stringToEnum(Key, entry[0..key_end]) orelse return null;
+    return .{ key, std.mem.trim(u8, entry[key_end..], " \t") };
+}
+
+fn isArgument(key: Key) bool {
+    return key == .argument1 or key == .argument2 or key == .argument3;
 }
 
 /// The entry after `@lumen.` or `@raycast.`, or null on any other comment.
@@ -271,6 +294,15 @@ test "a header that has not ended where reading stops is cut (MYP-705)" {
     const cut_marker = "#!/usr/bin/env node\n// @raycast.title Clean\n/";
     try std.testing.expect(parse(cut_marker, .head).?.header_cut);
     try std.testing.expect(!parse(cut_marker ++ "\n", .head).?.header_cut);
+
+    // An argument on the cut last line, below code: still required, its
+    // `"optional": true` maybe cut off with the rest.
+    const cut_argument = "# @raycast.title Clean\nset -e\n# @raycast.argument1 {\"type\":\"te";
+    const cut_meta = parse(cut_argument, .head).?;
+    try std.testing.expect(!cut_meta.header_cut);
+    try std.testing.expect(cut_meta.needs_arguments);
+    const cut_optional = "# @raycast.title Clean\nset -e\n# @raycast.argument1 {\"optional\": true}";
+    try std.testing.expect(!parse(cut_optional, .head).?.needs_arguments);
 }
 
 test "keys past the header are not taken, a required argument is" {
