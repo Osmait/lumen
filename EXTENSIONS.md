@@ -19,9 +19,11 @@ actions) and it shows up like the rest of Lumen, in every theme. Lua never
 runs on the window's thread, so a slow extension cannot freeze the window.
 
 Edits take effect the next time the window opens. Lumen watches `init.lua`
-and the `.lua` files directly inside each extension's and style's folder;
-after editing a file in a subfolder, or to reload at once, run
-`lumen --reload`.
+and the `.lua` files beside it, and the `.lua` files in the folder of each
+extension and of the style in use, subfolders included (up to 8 levels deep
+and 1024 entries each). Modules in a folder beside `init.lua`
+(`~/.config/lumen/mine/init.lua`) are not watched: after editing one, or
+to reload at once, run `lumen --reload`.
 
 ## A first extension
 
@@ -433,7 +435,9 @@ The style's `init.lua` runs before yours, so yours can adjust it, and its
 `style.css` comes between Lumen's rules and yours. Inside it:
 
 - `lumen.layout` and `lumen.theme` work as in `init.lua`; its themes are
-  listed under the style's name.
+  listed under the style's name. A theme in your `init.lua` with the id of
+  one of the style's replaces it (and is listed with yours); two themes
+  with one id in the same file are an error.
 - `lumen.set` gives the values the settings take when the style is
   chosen, without fixing them: they can be changed afterwards in Settings
   and Change Theme. (In `init.lua`, `lumen.set` fixes them.) Set the same
