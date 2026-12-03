@@ -1573,44 +1573,71 @@ fn keepReplacedOutOfMemory() ?[]content.DocIn {
     return null;
 }
 
-/// The identity of a file version apart from its path: what each file in
-/// a folder keeps when the folder is renamed (a `mv` of the file itself
-/// changes its ctime).
-const MovedKey = struct { mtime: i64, size: u64, ctime: i64 };
+/// What a document taken out by a check could have moved to, by
+/// `movedKey`.
+const MovedFrom = struct {
+    id: u32,
+    gone_count: u32 = 1,
+    added_count: u32 = 0,
+};
+
+/// The identity of a file version apart from its folder, in `arena`: what
+/// each file keeps when its folder is renamed, its name included, and so
+/// its kind of document (a `mv` of the file itself changes its ctime).
+/// Files copied or unpacked together can share all of it, so a key is
+/// only trusted when one document went and one came with it
+/// (`adoptMoved`). Null when out of memory.
+fn movedKey(arena: std.mem.Allocator, doc: content.DocIn) ?[]const u8 {
+    const name_start = if (std.mem.findScalarLast(u8, doc.path, '/')) |slash| slash + 1 else 0;
+    return std.fmt.allocPrint(arena, "{d}-{d}-{d}/{s}", .{
+        doc.mtime,
+        doc.size,
+        doc.ctime,
+        doc.path[name_start..],
+    }) catch null;
+}
 
 /// Gives each document `changed` adds the text cached for one it takes
-/// out that is the same file under another path (`MovedKey`): renaming a
+/// out that is the same file in another folder (`movedKey`): renaming a
 /// folder of PDFs extracted every one of them again (~38 s for 274) and
-/// deleted the texts it had (`dropStale`). Before `extractMissing`; out of
-/// memory, they are extracted again.
+/// deleted the texts it had (`dropStale`). A key more than one document
+/// went or came with is left alone: two files of the same name, size and
+/// times (copied with `cp -a` into two folders) could get each other's
+/// text. Before `extractMissing`; out of memory, they are extracted again.
 fn adoptMoved(service: *ContentService, arena: std.mem.Allocator, changed: Diff) void {
     service.assertWorkerThread();
     const index = service.current() orelse return;
     if (changed.gone.len == 0 or changed.added.len == 0) return;
     if (index.damaged()) return;
-    var moved_from: std.AutoHashMapUnmanaged(MovedKey, u32) = .empty;
+    var moved_from: std.StringHashMapUnmanaged(MovedFrom) = .empty;
     for (changed.gone) |id| {
         if (index.sources[id] != @backingInt(content.Source.extracted)) continue;
-        const key: MovedKey = .{
-            .mtime = index.mtimes[id],
-            .size = index.sizes[id],
-            .ctime = index.ctimes[id],
-        };
-        moved_from.put(arena, key, id) catch return;
+        const key = movedKey(arena, index.docIn(id)) orelse return;
+        const slot = moved_from.getOrPut(arena, key) catch return;
+        if (slot.found_existing) {
+            slot.value_ptr.gone_count += 1;
+        } else {
+            slot.value_ptr.* = .{ .id = id };
+        }
     }
     if (moved_from.count() == 0) return;
-    for (changed.added) |doc| {
+    // Keys of the added documents, in their order (null: not extracted).
+    const added_keys = arena.alloc(?[]const u8, changed.added.len) catch return;
+    for (changed.added, added_keys) |doc, *added_key| {
+        added_key.* = null;
         if (doc.source != .extracted) continue;
-        const key: MovedKey = .{ .mtime = doc.mtime, .size = doc.size, .ctime = doc.ctime };
-        const id = moved_from.get(key) orelse continue;
-        const from = index.docIn(id);
+        const key = movedKey(arena, doc) orelse return;
+        const candidate = moved_from.getPtr(key) orelse continue;
+        candidate.added_count += 1;
+        added_key.* = key;
+    }
+    for (changed.added, added_keys) |doc, added_key| {
+        const candidate = moved_from.get(added_key orelse continue).?;
+        if (candidate.gone_count != 1 or candidate.added_count != 1) continue;
+        const from = index.docIn(candidate.id);
         if (std.mem.eql(u8, from.path, doc.path)) continue;
-        // Another kind is another extractor, and another cache key suffix.
-        const kind = extract.kindOf(doc.path) orelse continue;
-        const from_kind = extract.kindOf(from.path) orelse continue;
-        if (kind != from_kind) continue;
         if (service.textCached(doc)) continue;
-        if (service.text_cache.adoptMoved(from, doc)) _ = moved_from.remove(key);
+        _ = service.text_cache.adoptMoved(from, doc);
     }
 }
 
@@ -4112,4 +4139,91 @@ test "content service: a failed extraction found without listing outlives the in
     try testing.expectEqual(listings, service.status().listings);
     try testing.expectEqual(@as(usize, 0), (try fixture.find(service, "wombat")).len);
     try testing.expectEqual(@as(u32, 1), service.status().updates);
+}
+
+test "content service: a moved document takes a cached text only when nothing else shares its name, size and times" {
+    // Files copied with `cp -a` or unpacked together can share name, mtime,
+    // size and (coarse) ctime: one could get another one's text.
+    var cache_dir = try TestTree.init();
+    defer cache_dir.deinit();
+    const gpa = testing.allocator;
+    const pool = try Pool.create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const extracted: content.DocIn = .{
+        .path = "",
+        .mtime = 1_700_000_000_000_000_000,
+        .size = 100,
+        .source = .extracted,
+        .ctime = 1_700_000_000_000_000_001,
+    };
+    var indexed: [3]content.DocIn = @splat(extracted);
+    indexed[0].path = "/home/u/one/report.pdf";
+    indexed[1].path = "/home/u/two/report.pdf";
+    indexed[2].path = "/home/u/three/notes.pdf";
+    const Empty = struct {
+        fn read(
+            _: *anyopaque,
+            _: content.DocIn,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!content.ReadOutcome {
+            return .none;
+        }
+    };
+    var unused: u8 = 0;
+    const reader: content.TextReader = .{ .read = Empty.read, .context = &unused };
+    const shared = try Shared.create(gpa, try content.build(gpa, pool, &indexed, reader, null), 1);
+    var service: ContentService = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = "/home/u",
+        .cache_path = undefined,
+        .text_cache = try TextCache.init(gpa, cache_dir.absolute),
+        .search_pool = pool,
+        .build_pool = pool,
+        .options = .{},
+        .worker = .{
+            .thread_id = std.Thread.getCurrentId(),
+            .retry_arena = .init(gpa),
+        },
+        .index = shared,
+    };
+    defer {
+        service.text_cache.deinit(gpa);
+        service.worker.retry_arena.deinit();
+        shared.release();
+    }
+    var path_buffer: paths.Buffer = undefined;
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[0]).?, "first words");
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[1]).?, "second words");
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[2]).?, "third words");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Both report.pdf moved: which text is whose cannot be told, both are
+    // extracted again. notes.pdf alone has its key: it keeps its text.
+    var moved: [3]content.DocIn = @splat(extracted);
+    moved[0].path = "/home/u/new/one/report.pdf";
+    moved[1].path = "/home/u/new/two/report.pdf";
+    moved[2].path = "/home/u/new/three/notes.pdf";
+    var all_gone = [_]u32{ 0, 1, 2 };
+    service.adoptMoved(arena, .{ .gone = &all_gone, .added = &moved });
+    try testing.expect(!service.textCached(moved[0]));
+    try testing.expect(!service.textCached(moved[1]));
+    try testing.expectEqual(@as(u64, "third words".len), service.text_cache.size(moved[2]));
+
+    // One of them moved, and another file of that name, size and times
+    // came: neither is trusted.
+    var arrived: [2]content.DocIn = @splat(extracted);
+    arrived[0].path = "/home/u/elsewhere/report.pdf";
+    arrived[1].path = "/home/u/copy/report.pdf";
+    var first_gone = [_]u32{0};
+    service.adoptMoved(arena, .{ .gone = &first_gone, .added = &arrived });
+    try testing.expect(!service.textCached(arrived[0]));
+    try testing.expect(!service.textCached(arrived[1]));
+
+    // One went and one came: the same file, its text kept.
+    service.adoptMoved(arena, .{ .gone = &first_gone, .added = arrived[0..1] });
+    try testing.expectEqual(@as(u64, "first words".len), service.text_cache.size(arrived[0]));
 }
