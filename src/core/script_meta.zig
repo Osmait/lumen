@@ -114,22 +114,23 @@ pub fn parse(source: []const u8, extent: Extent) ?Meta {
         }
     }
     meta.header_cut = window_ended and !header_ended;
-    // The cut last line of a head can still say that an argument is
-    // needed; it tells nothing else (its value may be cut, which reads as
-    // required).
-    if (extent == .head and requiredArgument(source[whole_lines.len..])) {
+    // The cut last line of a head is not parsed: its key, its value or its
+    // `"optional": true` may be cut anywhere. Any mention of an argument
+    // there counts as a required one; a script hidden by mistake is the
+    // safe way to be wrong.
+    if (extent == .head and mentionsArgument(source[whole_lines.len..])) {
         meta.needs_arguments = true;
     }
     if (meta.title.len == 0) return null;
     return meta;
 }
 
-/// Whether `line` declares an argument that is not optional.
-fn requiredArgument(line: []const u8) bool {
-    const comment = stripComment(std.mem.trim(u8, line, " \t\r\n")) orelse return false;
-    const entry = stripPrefix(comment) orelse return false;
-    const key, const value = keyValue(entry) orelse return false;
-    return isArgument(key) and !argumentOptional(value);
+/// Whether `text` names an argument key anywhere, however it goes on.
+fn mentionsArgument(text: []const u8) bool {
+    for ([_][]const u8{ "@lumen.argument", "@raycast.argument" }) |needle| {
+        if (std.mem.find(u8, text, needle) != null) return true;
+    }
+    return false;
 }
 
 /// The key and the value of a header entry (`title Restart Waybar`), or
@@ -295,14 +296,22 @@ test "a header that has not ended where reading stops is cut (MYP-705)" {
     try std.testing.expect(parse(cut_marker, .head).?.header_cut);
     try std.testing.expect(!parse(cut_marker ++ "\n", .head).?.header_cut);
 
-    // An argument on the cut last line, below code: still required, its
-    // `"optional": true` maybe cut off with the rest.
-    const cut_argument = "# @raycast.title Clean\nset -e\n# @raycast.argument1 {\"type\":\"te";
-    const cut_meta = parse(cut_argument, .head).?;
-    try std.testing.expect(!cut_meta.header_cut);
-    try std.testing.expect(cut_meta.needs_arguments);
-    const cut_optional = "# @raycast.title Clean\nset -e\n# @raycast.argument1 {\"optional\": true}";
-    try std.testing.expect(!parse(cut_optional, .head).?.needs_arguments);
+    // An argument on the cut last line, below code: required, however the
+    // line is cut, before its key's delimiter or after an optional value.
+    const head = "# @raycast.title Clean\nset -e\n";
+    for ([_][]const u8{
+        "# @raycast.argument1 {\"type\":\"te",
+        "# @raycast.argument1",
+        "# @raycast.argument",
+        "// @lumen.argument2 {\"optional\": true}",
+    }) |cut_line| {
+        var buffer: [128]u8 = undefined;
+        const cut_source = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ head, cut_line });
+        const cut_meta = parse(cut_source, .head).?;
+        try std.testing.expect(!cut_meta.header_cut);
+        try std.testing.expect(cut_meta.needs_arguments);
+    }
+    try std.testing.expect(!parse(head ++ "# @raycast.icon 🧹", .head).?.needs_arguments);
 }
 
 test "keys past the header are not taken, a required argument is" {
