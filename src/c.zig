@@ -737,6 +737,7 @@ pub const GdkPixbuf = opaque {};
 pub extern fn gtk_flow_box_new() *GtkWidget;
 pub extern fn gtk_flow_box_append(box: *GtkFlowBox, child: *GtkWidget) void;
 pub extern fn gtk_flow_box_remove_all(box: *GtkFlowBox) void;
+pub extern fn gtk_flow_box_remove(box: *GtkFlowBox, widget: *GtkWidget) void;
 pub extern fn gtk_flow_box_get_child_at_index(box: *GtkFlowBox, index: c_int) ?*GtkFlowBoxChild;
 pub extern fn gtk_flow_box_select_child(box: *GtkFlowBox, child: *GtkFlowBoxChild) void;
 pub extern fn gtk_flow_box_unselect_all(box: *GtkFlowBox) void;

@@ -520,6 +520,11 @@ pub const FlowBox = opaque {
         c.gtk_flow_box_remove_all(@ptrCast(self));
     }
 
+    /// Removes `child`: a FlowBoxChild of `self`, or the widget one holds.
+    pub fn remove(self: *FlowBox, child: *Widget) void {
+        c.gtk_flow_box_remove(@ptrCast(self), @ptrCast(child));
+    }
+
     pub fn childAtIndex(self: *FlowBox, idx: c_int) ?*FlowBoxChild {
         return @ptrCast(c.gtk_flow_box_get_child_at_index(@ptrCast(self), idx) orelse return null);
     }
