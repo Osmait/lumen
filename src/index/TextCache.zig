@@ -183,14 +183,24 @@ pub fn adoptLegacy(cache: TextCache, doc: DocIn) bool {
 }
 
 /// Gives `to` the text cached for `from`, the same file found under
-/// another path (its folder renamed): true when `to` has a text now. A text
-/// `to` has already is never replaced; `from`'s then goes with `from`
-/// (`dropStale`).
+/// another path (its folder renamed): true when `to` has a text now. A
+/// hard link: the index in use still finds the text under `from`'s name
+/// until the next one is published, and `dropStale` deletes that name
+/// then. A text `to` has already is never replaced.
 pub fn adoptMoved(cache: TextCache, from: DocIn, to: DocIn) bool {
     var from_buffer: paths.Buffer = undefined;
     const from_path = cache.path(&from_buffer, from) orelse return false;
     var to_buffer: paths.Buffer = undefined;
     const to_path = cache.path(&to_buffer, to) orelse return false;
+    const link_result = linux.linkat(linux.AT.FDCWD, from_path, linux.AT.FDCWD, to_path, 0);
+    switch (linux.errno(link_result)) {
+        .SUCCESS, .EXIST => return true,
+        // Never extracted, or deleted: extracted for `to`.
+        .NOENT => return false,
+        // No hard links on this file system: renamed, and missed by the
+        // index in use until the next one is published.
+        else => {},
+    }
     const result = linux.renameat2(
         linux.AT.FDCWD,
         from_path,
@@ -540,6 +550,32 @@ test "sweep renames a text named with the mtime in seconds instead of deleting i
     try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[0]));
     cache.sweep(testing.allocator, &index, .{ .delete = true });
     try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[0]));
+}
+
+test "adoptMoved: the new path gets the text, the old name stays for the index in use" {
+    const testing = std.testing;
+    var cache_dir = try sys.TestDir.init();
+    defer cache_dir.deinit();
+    var cache: TextCache = try .init(testing.allocator, cache_dir.absolute);
+    defer cache.deinit(testing.allocator);
+    const from: DocIn = .{
+        .path = "/home/u/a/doc.pdf",
+        .mtime = 7,
+        .size = 9,
+        .source = .extracted,
+    };
+    var to = from;
+    to.path = "/home/u/b/doc.pdf";
+    try testing.expect(!cache.adoptMoved(from, to));
+    var path_buffer: paths.Buffer = undefined;
+    try sys.writeFile(cache.path(&path_buffer, from).?, "pdf words");
+    try testing.expect(cache.adoptMoved(from, to));
+    try testing.expectEqual(@as(u64, "pdf words".len), cache.size(from));
+    try testing.expectEqual(@as(u64, "pdf words".len), cache.size(to));
+    // A text it has already is kept.
+    try sys.writeFileAtomic(cache.path(&path_buffer, to).?, "newer");
+    try testing.expect(cache.adoptMoved(from, to));
+    try testing.expectEqual(@as(u64, "newer".len), cache.size(to));
 }
 
 test "sweep deletes nothing while the index file is truncated under its mapping" {

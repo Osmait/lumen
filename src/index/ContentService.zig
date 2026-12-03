@@ -638,7 +638,11 @@ fn extractMissing(
             // extracted again (an upgrade found no index to sweep by).
             if (service.text_cache.adoptLegacy(doc)) continue;
         }
-        const prior = prior_retries.get(.of(doc));
+        // A file that replaced the one that failed under the same key (only
+        // its ctime differs) starts with no attempts and no backoff.
+        const prior_any = prior_retries.get(.of(doc));
+        const same_file = prior_any != null and prior_any.?.doc.ctime == doc.ctime;
+        const prior = if (same_file) prior_any else null;
         const attempts: u8 = if (prior) |p| p.attempts else 0;
         const waiting_backoff = prior != null and now_ns < prior.?.next_retry_ns;
         if (cache_blocked or waiting_backoff) {
@@ -1059,6 +1063,12 @@ fn commitUnreadable(
         const before = read_again.get(doc.path);
         const failed_before = before != null and before.?.retry_at_ns != null and
             before.?.sameVersion(doc);
+        // Read before it was due (a whole build reads every file): that
+        // failure does not count, the wait stays as it was.
+        if (failed_before and now_ns < before.?.retry_at_ns.?) {
+            service.addUnreadable(doc, before.?.retry_at_ns, before.?.attempts) catch return;
+            continue;
+        }
         const attempts: u8 = if (failed_before) before.?.attempts +| 1 else 1;
         const shift: u3 = @intCast(@min(attempts - 1, 4));
         const delay_ns = service.options.read_retry_backoff_ns <<| shift;
@@ -1393,9 +1403,8 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
         return service.finishUnbuilt(listed, &retry, bump);
     }
     const input: BuildInput = if (whole) .{ .whole = docs.? } else .{ .update = changed };
-    if (!service.buildAndPublish(arena, input, changed)) return;
+    if (!service.buildAndPublish(arena, input, changed, &retry)) return;
     service.commitListing(listed);
-    service.commitRetry(&retry);
     // A whole build listed every file as well.
     if (listed != null) service.sweepText(.{ .delete = true });
 }
@@ -1419,12 +1428,14 @@ fn finishUnbuilt(
 
 /// Builds the next index from `input` and puts it in use; false (logged)
 /// when it could not be built. `changed` says which texts the documents
-/// taken out leave behind (`TextCache.dropStale`).
+/// taken out leave behind (`TextCache.dropStale`). `retry`, when set,
+/// becomes the list to retry (`commitRetry`).
 fn buildAndPublish(
     service: *ContentService,
     arena: std.mem.Allocator,
     input: BuildInput,
     changed: Diff,
+    retry: ?[]const []const RetryEntry,
 ) bool {
     const start_ns = sys.monotonicNs();
     var failures: ReadFailures = .{};
@@ -1448,6 +1459,10 @@ fn buildAndPublish(
         service.version.store(next_version, .release);
         break :blk old;
     };
+    // Before the old index goes: the paths of documents only stat'ed
+    // (`indexedChanges`) point into it, and copying them after it was
+    // unmapped read freed memory.
+    if (retry) |parts| service.commitRetry(parts);
     service.commitUnreadable(arena, input, &failures);
     if (service.options.on_published) |hook| hook.callback(hook.context);
     if (old) |old_shared| {
@@ -1484,7 +1499,8 @@ fn publishReady(
     }
     if (ready.items.len == 0 or pending.items.len == 0) return null;
     const nothing_taken_out: Diff = .{ .gone = &.{}, .added = &.{} };
-    if (!service.buildAndPublish(arena, .{ .whole = ready.items }, nothing_taken_out)) return null;
+    const input: BuildInput = .{ .whole = ready.items };
+    if (!service.buildAndPublish(arena, input, nothing_taken_out, null)) return null;
     return pending.items;
 }
 
@@ -1765,7 +1781,12 @@ fn wantsWhole(service: *const ContentService, changed: Diff) bool {
 }
 
 fn garbagePiledUp(index: *const content.Index, changed: Diff, options: Options) bool {
-    const removed_count = index.docs_removed_count + changed.gone.len;
+    // Not the documents replaced under the same text cache key: while
+    // extracting them again fails or waits, they stay as they are
+    // (`keepReplaced`), and counted, a small index was rebuilt whole at
+    // every check meanwhile.
+    const gone_count = changed.gone.len -| changed.replaced.len;
+    const removed_count = index.docs_removed_count + gone_count;
     const docs_count = index.docs_count + changed.added.len;
     if (removed_count * 100 > docs_count * options.removed_percent_max) return true;
     const segments_added = index.segments_count -| index.whole_segments_count;
@@ -2729,6 +2750,17 @@ test "content service: a failed re-extraction is retried in place, and retries w
     try testing.expectEqual(@as(usize, 1), reextracted.retry.len);
     try testing.expect(reextracted.retry[0].indexed);
     try testing.expectEqual(@as(u8, 1), reextracted.retry[0].attempts);
+    // Another file under the same key (only its ctime differs) does not
+    // wait out the backoff of the one it replaced.
+    if (haveTool("pdftotext")) {
+        var replacement = missing.reextract[0];
+        replacement.ctime += 1;
+        var replacements = [_]content.DocIn{replacement};
+        const fresh = service.extractMissing(arena, &replacements, true, null).?;
+        try testing.expectEqual(@as(usize, 0), fresh.retry.len);
+        try testing.expectEqual(@as(usize, 1), fresh.docs.len);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(text_path)));
+    }
 
     // Backoff over: tried again through `reextract`, never added as a second
     // document of the same path (which then deleted the text both shared).
@@ -3818,6 +3850,13 @@ test "content service: a file whose read keeps failing is read again after a bac
     try testing.expect(entry.retry_at_ns.? >= before_ns + 2 * backoff_ns);
     try testing.expectEqual(@as(usize, 0), (try service.diff(arena, &docs)).added.len);
 
+    // Read again before it was due (a whole build reads every file): the
+    // wait stays as it was.
+    service.commitUnreadable(arena, .{ .whole = &docs }, &failures);
+    try testing.expectEqual(@as(usize, 1), service.worker.unreadable.items.len);
+    try testing.expectEqual(@as(u8, 2), service.worker.unreadable.items[0].attempts);
+    try testing.expectEqual(entry.retry_at_ns, service.worker.unreadable.items[0].retry_at_ns);
+
     // Changed meanwhile: read again at once, and its count starts over.
     var edited = docs;
     edited[1].mtime = 2;
@@ -3930,12 +3969,12 @@ test "content service: a document replaced under the same mtime and size keeps i
     const service = try fixture.startWith(.{
         .refresh_interval_ns = std.math.maxInt(u64),
         .poke_interval_ns_min = 0,
-        .removed_percent_max = 100,
         .cache_write_backoff_ns = 0,
     });
     defer service.shutdown();
     try waitChecks(service, 1);
     try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
+    const builds = service.status().builds;
 
     // Replaced, and its text cannot be written for now (a full disk).
     try replaceKeepingMtime(&fixture.root, "doc.odt", walrus_zip);
@@ -3946,6 +3985,10 @@ test "content service: a document replaced under the same mtime and size keeps i
     try pokeAndWait(service);
     try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
     try testing.expectEqual(@as(usize, 1), try countText(service, ""));
+    // Nothing to build meanwhile: in an index of one document, counted as
+    // removed, it was rebuilt whole at every check.
+    try pokeAndWait(service);
+    try testing.expectEqual(builds, service.status().builds);
 
     // Writable again: extracted at the next check, the old text replaced.
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_dir, 0o700)));
@@ -4019,4 +4062,54 @@ test "content service: the first build publishes plain text before extracting do
     try testing.expectEqual(@as(u32, 1), restarted.status().builds);
     try testing.expectEqual(@as(u32, 0), restarted.status().extractions);
     try testing.expectEqual(@as(usize, 1), (try fixture.find(restarted, "quokka")).len);
+}
+
+test "content service: a failed extraction found without listing outlives the index it came from" {
+    // A check that only stat'ed the indexed files takes their paths from
+    // the index in use. Their retry entries were copied once that index
+    // had been let go (unmapped), reading freed memory.
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    var odt_buffer: paths.Buffer = undefined;
+    const odt = try fixture.root.path(&odt_buffer, "doc.odt");
+    try writeOdt(odt, "wombat");
+    var stage = try TestTree.init();
+    defer stage.deinit();
+    var other_buffer: paths.Buffer = undefined;
+    const other = try stage.path(&other_buffer, "other.odt");
+    try writeOdt(other, "walrus");
+    var walrus_buffer: paths.Buffer = undefined;
+    const walrus_zip = try readAll(other, &walrus_buffer);
+    var names_path_buffer: paths.Buffer = undefined;
+    const names_path = try fixture.cache.path(&names_path_buffer, "files.idx");
+    const root = fixture.root.absolute;
+    const names = try Service.start(testing.allocator, testing.io, root, names_path);
+    defer names.shutdown();
+    _ = try Service.waitNames(names, null);
+    const service = try fixture.startWith(.{
+        .refresh_interval_ns = std.math.maxInt(u64),
+        .poke_interval_ns_min = 0,
+        .removed_percent_max = 100,
+        .names = names,
+    });
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
+
+    // Edited in place (no name change, so no listing), and its text
+    // cannot be written: taken out of the index, kept to retry.
+    var text_dir_buffer: paths.Buffer = undefined;
+    const text_dir = try fixture.cache.path(&text_dir_buffer, "text");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_dir, 0o500)));
+    defer _ = linux.chmod(text_dir, 0o700);
+    try fixture.root.write("doc.odt", walrus_zip);
+    try setMtime(odt, sys.nowSeconds() - 100);
+    const listings = service.status().listings;
+    try pokeAndWait(service);
+    try testing.expectEqual(listings, service.status().listings);
+    try testing.expectEqual(@as(usize, 0), (try fixture.find(service, "wombat")).len);
+    try testing.expectEqual(@as(u32, 1), service.status().updates);
 }
