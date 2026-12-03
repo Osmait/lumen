@@ -10,6 +10,11 @@
 //!
 //! A request holds a reference to the corpus it scores: the view can load
 //! its entries again (an entry deleted) while the worker reads the old ones.
+//!
+//! The entries that hold the query past the text scored (`ClipFilter.Job.
+//! beyond`) are looked up here too (`PastHeads`): a substring search of
+//! every long entry in the database, which took 20-30 ms per keystroke for
+//! 50 MB of history on the GTK thread (MYP-727).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -30,6 +35,8 @@ results_max: usize,
 on_result: Callback,
 /// Handed back to `on_result` with each result.
 context: ?*anyopaque,
+/// Null: no entry holds a query past its scored text.
+past_heads: ?PastHeads,
 thread: std.Thread = undefined,
 deliveries: MainLoopQueue(*Result) = undefined,
 /// Bumped by every `submit` and `cancel`; the worker sleeps on it.
@@ -43,7 +50,6 @@ lock: std.Io.Mutex = .init,
 /// A reference, given to the worker with the request; null: nothing to do.
 corpus: ?*Corpus = null,
 query: std.ArrayList(u8) = .empty,
-beyond: std.ArrayList(ClipId) = .empty,
 start_ns: u64 = 0,
 
 /// Owned by the receiver of `Callback`, which frees it with `destroy`.
@@ -71,6 +77,20 @@ pub const Result = struct {
 /// Called on the GTK main loop; takes ownership of `result`.
 pub const Callback = *const fn (result: *Result, context: ?*anyopaque) void;
 
+/// Finds the entries longer than `scored_bytes` that hold `query_text`
+/// further on, sorted (`ClipFilter.orderClipId`), in `arena`. Called on the
+/// worker thread only, and only for a corpus with such entries; what it
+/// cannot find (an error, logged) is left out.
+pub const PastHeads = struct {
+    context: *anyopaque,
+    find_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        query_text: []const u8,
+        scored_bytes: usize,
+    ) []ClipId,
+};
+
 pub const StartError = std.mem.Allocator.Error || std.Thread.SpawnError;
 
 /// Starts the worker.
@@ -80,6 +100,7 @@ pub fn start(
     results_max: usize,
     on_result: Callback,
     context: ?*anyopaque,
+    past_heads: ?PastHeads,
 ) StartError!*ClipSearch {
     const clip_search = try gpa.create(ClipSearch);
     errdefer gpa.destroy(clip_search);
@@ -89,6 +110,7 @@ pub fn start(
         .results_max = results_max,
         .on_result = on_result,
         .context = context,
+        .past_heads = past_heads,
     };
     clip_search.deliveries = .{
         .gpa = gpa,
@@ -113,18 +135,16 @@ pub fn shutdown(clip_search: *ClipSearch) void {
     clip_search.deliveries.drain();
     if (clip_search.corpus) |corpus| corpus.release();
     clip_search.query.deinit(clip_search.gpa);
-    clip_search.beyond.deinit(clip_search.gpa);
     clip_search.gpa.destroy(clip_search);
 }
 
-/// Asks for `query_text` (not empty) scored against `corpus`, `beyond` as
-/// `ClipFilter.Job.beyond`; returns its generation. Results of other
-/// generations should be dropped by the receiver. Main thread only.
+/// Asks for `query_text` (not empty) scored against `corpus`; returns its
+/// generation. Results of other generations should be dropped by the
+/// receiver. Main thread only.
 pub fn submit(
     clip_search: *ClipSearch,
     corpus: *Corpus,
     query_text: []const u8,
-    beyond: []const ClipId,
     start_ns: u64,
 ) std.mem.Allocator.Error!u32 {
     assert(query_text.len > 0);
@@ -132,11 +152,8 @@ pub fn submit(
         clip_search.lock.lockUncancelable(clip_search.io);
         defer clip_search.lock.unlock(clip_search.io);
         try clip_search.query.ensureTotalCapacity(clip_search.gpa, query_text.len);
-        try clip_search.beyond.ensureTotalCapacity(clip_search.gpa, beyond.len);
         clip_search.query.clearRetainingCapacity();
         clip_search.query.appendSliceAssumeCapacity(query_text);
-        clip_search.beyond.clearRetainingCapacity();
-        clip_search.beyond.appendSliceAssumeCapacity(beyond);
         clip_search.start_ns = start_ns;
         corpus.retain();
         break :blk clip_search.replace(corpus);
@@ -187,22 +204,20 @@ const Taken = struct {
 
 fn run(clip_search: *ClipSearch) void {
     var seen: u32 = 0;
-    // The request's query and entries, swapped with the request's lists.
+    // The request's query, swapped with the request's.
     var query: std.ArrayList(u8) = .empty;
     defer query.deinit(clip_search.gpa);
-    var beyond: std.ArrayList(ClipId) = .empty;
-    defer beyond.deinit(clip_search.gpa);
     while (true) {
         while (clip_search.generation.load(.acquire) == seen) {
             if (clip_search.stop.load(.acquire)) break;
             clip_search.io.futexWaitUncancelable(u32, &clip_search.generation.raw, seen);
         }
         if (clip_search.stop.load(.acquire)) return;
-        const taken = clip_search.take(&query, &beyond);
+        const taken = clip_search.take(&query);
         seen = taken.generation;
         const corpus = taken.corpus orelse continue;
         defer corpus.release();
-        const result = clip_search.score(corpus, taken, query.items, beyond.items) orelse continue;
+        const result = clip_search.score(corpus, taken, query.items) orelse continue;
         // A newer query arrived meanwhile, or shutdown began: drop it.
         const superseded = clip_search.generation.load(.acquire) != seen;
         if (clip_search.stop.load(.acquire) or superseded) {
@@ -213,17 +228,12 @@ fn run(clip_search: *ClipSearch) void {
     }
 }
 
-fn take(
-    clip_search: *ClipSearch,
-    query: *std.ArrayList(u8),
-    beyond: *std.ArrayList(ClipId),
-) Taken {
+fn take(clip_search: *ClipSearch, query: *std.ArrayList(u8)) Taken {
     clip_search.lock.lockUncancelable(clip_search.io);
     defer clip_search.lock.unlock(clip_search.io);
     // Unless shutting down, which may have set it just before.
     clip_search.newer.store(clip_search.stop.load(.acquire), .release);
     std.mem.swap(std.ArrayList(u8), query, &clip_search.query);
-    std.mem.swap(std.ArrayList(ClipId), beyond, &clip_search.beyond);
     const taken: Taken = .{
         .generation = clip_search.generation.load(.acquire),
         .corpus = clip_search.corpus,
@@ -235,13 +245,7 @@ fn take(
 
 /// The result of scoring the request taken; null when it was stopped (or
 /// no memory for a result at all).
-fn score(
-    clip_search: *ClipSearch,
-    corpus: *Corpus,
-    taken: Taken,
-    query: []const u8,
-    beyond: []const ClipId,
-) ?*Result {
+fn score(clip_search: *ClipSearch, corpus: *Corpus, taken: Taken, query: []const u8) ?*Result {
     const result = clip_search.gpa.create(Result) catch {
         log.warn("clipboard search: out of memory", .{});
         return null;
@@ -258,6 +262,11 @@ fn score(
         result.err = err;
         return result;
     };
+    // Not stopped by a newer query: it is one statement.
+    const beyond: []const ClipId = if (clip_search.past_heads) |past_heads| blk: {
+        if (!cutsScoredText(corpus)) break :blk &.{};
+        break :blk past_heads.find_fn(past_heads.context, arena, query, corpus.detail_bytes_max);
+    } else &.{};
     result.hits = ClipFilter.run(corpus, arena, .{
         .query_text = query,
         .beyond = beyond,
@@ -275,6 +284,15 @@ fn score(
     };
     result.search_ns = os.monotonicNs() - start_ns;
     return result;
+}
+
+/// Whether an entry of `corpus` has more text than is scored: only then can
+/// one hold the query past it.
+pub fn cutsScoredText(corpus: *const Corpus) bool {
+    for (corpus.items) |item| {
+        if (item.detail.len >= corpus.detail_bytes_max) return true;
+    }
+    return false;
 }
 
 fn destroyResult(gpa: std.mem.Allocator, result: *Result) void {
@@ -333,6 +351,28 @@ const Probe = struct {
     }
 };
 
+/// Gives the same entries for every query, and notes the thread that asked.
+const FixedPastHeads = struct {
+    ids: []const ClipId,
+    thread_id: std.atomic.Value(std.Thread.Id) = .init(0),
+
+    fn find(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        query_text: []const u8,
+        scored_bytes: usize,
+    ) []ClipId {
+        const fixed: *FixedPastHeads = @ptrCast(@alignCast(context));
+        assert(query_text.len > 0 and scored_bytes == ClipFilter.test_detail_bytes_max);
+        fixed.thread_id.store(std.Thread.getCurrentId(), .release);
+        return arena.dupe(ClipId, fixed.ids) catch &.{};
+    }
+
+    fn pastHeads(fixed: *FixedPastHeads) PastHeads {
+        return .{ .context = fixed, .find_fn = &find };
+    }
+};
+
 test "the worker answers as the filter scores in place, the newest query only (MYP-613)" {
     const gpa = testing.allocator;
     const corpus = try ClipFilter.testCorpus(gpa, 300, 613);
@@ -340,16 +380,24 @@ test "the worker answers as the filter scores in place, the newest query only (M
     var probe: Probe = .{};
     defer probe.deinit();
     const results_max = 25;
-    const clip_search = try start(gpa, testing.io, results_max, &Probe.onResult, &probe);
-    defer clip_search.shutdown();
     const beyond = [_]ClipId{ @fromBackingInt(4), @fromBackingInt(51), @fromBackingInt(300) };
+    var past_heads: FixedPastHeads = .{ .ids = &beyond };
+    const clip_search = try start(
+        gpa,
+        testing.io,
+        results_max,
+        &Probe.onResult,
+        &probe,
+        past_heads.pastHeads(),
+    );
+    defer clip_search.shutdown();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     // One at a time, each answered: narrowed from the one before.
     for (ClipFilter.test_typed) |typed_query| {
-        const generation = try clip_search.submit(corpus, typed_query, &beyond, 7);
+        const generation = try clip_search.submit(corpus, typed_query, 7);
         const result = try probe.waitFor(generation);
         defer result.destroy(gpa);
         try testing.expectEqualStrings(typed_query, result.query);
@@ -370,7 +418,7 @@ test "the worker answers as the filter scores in place, the newest query only (M
     // those is older than the last, which answers as in place.
     var last_generation: u32 = 0;
     for (ClipFilter.test_typed) |typed_query| {
-        last_generation = try clip_search.submit(corpus, typed_query, &beyond, 0);
+        last_generation = try clip_search.submit(corpus, typed_query, 0);
     }
     const last = try probe.waitFor(last_generation);
     defer last.destroy(gpa);
@@ -388,13 +436,17 @@ test "the worker answers as the filter scores in place, the newest query only (M
     // Nothing newer than the last comes after it.
     probe.pump(20);
     for (probe.results.items) |result| try testing.expect(result.generation != last_generation);
+    // The entries past the text scored were looked up by the worker, not
+    // on this (the GTK) thread (MYP-727).
+    const lookup_thread = past_heads.thread_id.load(.acquire);
+    try testing.expect(lookup_thread != 0 and lookup_thread != std.Thread.getCurrentId());
 }
 
 test "entries the view loads again stay for the worker scoring them (MYP-613)" {
     const gpa = testing.allocator;
     var probe: Probe = .{};
     defer probe.deinit();
-    const clip_search = try start(gpa, testing.io, 50, &Probe.onResult, &probe);
+    const clip_search = try start(gpa, testing.io, 50, &Probe.onResult, &probe, null);
     defer clip_search.shutdown();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -402,7 +454,7 @@ test "entries the view loads again stay for the worker scoring them (MYP-613)" {
     // The view lets go of the entries (an entry deleted, the view loaded
     // again) right after asking: the worker still reads them.
     const corpus = try ClipFilter.testCorpus(gpa, 3000, 11);
-    const generation = try clip_search.submit(corpus, "user tok", &.{}, 0);
+    const generation = try clip_search.submit(corpus, "user tok", 0);
     corpus.release();
     const result = try probe.waitFor(generation);
     defer result.destroy(gpa);
@@ -420,7 +472,7 @@ test "entries the view loads again stay for the worker scoring them (MYP-613)" {
 
     // Dropped: nothing answers, and the entries go with the request.
     const dropped = try ClipFilter.testCorpus(gpa, 3000, 12);
-    _ = try clip_search.submit(dropped, "request zig", &.{}, 0);
+    _ = try clip_search.submit(dropped, "request zig", 0);
     dropped.release();
     clip_search.cancel();
 }
@@ -430,9 +482,9 @@ test "shutting down with a query being scored or answered is clean (MYP-613)" {
     for ([_]u64{ 0, 50 }) |wait_ms| {
         var probe: Probe = .{};
         defer probe.deinit();
-        const clip_search = try start(gpa, testing.io, 200, &Probe.onResult, &probe);
+        const clip_search = try start(gpa, testing.io, 200, &Probe.onResult, &probe, null);
         const corpus = try ClipFilter.testCorpus(gpa, 5000, 3);
-        _ = try clip_search.submit(corpus, "cfg tok req", &.{}, 0);
+        _ = try clip_search.submit(corpus, "cfg tok req", 0);
         corpus.release();
         // Not delivered: an answer left on the main loop is dropped.
         if (wait_ms > 0) _ = std.os.linux.poll(&[0]std.os.linux.pollfd{}, 0, @intCast(wait_ms));

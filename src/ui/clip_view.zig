@@ -5,7 +5,9 @@
 //! (MYP-613): a keystroke only asks, the rows on screen stay until the
 //! answer comes (`answerPending`), and then they are built again
 //! (`onResult`). A short one is scored in place, in less than a
-//! millisecond. Answers name entries by id: rows built from an answer to
+//! millisecond, unless an entry is longer than what is scored: finding the
+//! query past that reads the database, on the worker's own connection
+//! (MYP-727). Answers name entries by id: rows built from an answer to
 //! entries loaded before (an entry deleted since) list only those still
 //! there. Main thread only.
 
@@ -56,6 +58,8 @@ pub const State = struct {
     corpus: ?*Corpus = null,
     /// Started for the first long history filtered.
     search: ?*ClipSearch = null,
+    /// `search`'s connection to the database; null with no file to open.
+    past_heads: ?*PastHeadsReader = null,
     /// The worker could not start, or has shut down: every query is scored
     /// in place.
     worker_off: bool = false,
@@ -131,6 +135,9 @@ pub fn shutdown(ui: *Ui) void {
     const search = state.search orelse return;
     state.search = null;
     search.shutdown();
+    // The worker has stopped: nothing reads through it any more.
+    if (state.past_heads) |reader| reader.destroy(ui.gpa);
+    state.past_heads = null;
     if (state.query.forget()) |latest| latest.destroy(ui.gpa);
 }
 
@@ -146,7 +153,7 @@ pub fn answerPending(ui: *Ui, query_text: []const u8, start_ns: u64) bool {
     const corpus = state.corpus orelse return false;
     const search = worker(ui, corpus) orelse return false;
     if (answered(state, corpus, clipped)) return false;
-    return ask(ui, search, corpus, ui.query_arena.allocator(), clipped, start_ns);
+    return ask(ui, search, corpus, clipped, start_ns);
 }
 
 /// Nothing typed: every entry is listed, and a query in flight is not
@@ -177,7 +184,7 @@ pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns:
     const search = worker(ui, corpus) orelse {
         const hits = ClipFilter.run(corpus, arena, .{
             .query_text = clipped,
-            .beyond = clipsMatchingPastScored(ui, arena, clipped),
+            .beyond = clipsMatchingPastScored(ui, corpus, arena, clipped),
             .results_max = results_max,
         }) catch |err| switch (err) {
             error.OutOfMemory => {
@@ -193,7 +200,7 @@ pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns:
         stopAsking(state);
         return addHits(ui, corpus, state.query.latest.?.hits);
     }
-    _ = ask(ui, search, corpus, arena, clipped, start_ns);
+    _ = ask(ui, search, corpus, clipped, start_ns);
     if (state.query.latest) |latest| {
         if (std.mem.eql(u8, latest.query, clipped)) return addHits(ui, corpus, latest.hits);
     }
@@ -242,12 +249,32 @@ pub fn onResult(result: *ClipSearch.Result, context: ?*anyopaque) void {
 /// place. The same for a corpus all its life: never both scoring it.
 fn worker(ui: *Ui, corpus: *const Corpus) ?*ClipSearch {
     const state = &ui.clip;
-    if (corpus.scored_bytes <= in_place_bytes_max) return null;
+    // An entry longer than is scored: the search past its head scans every
+    // such entry in the database, too slow for the GTK thread (MYP-727).
+    const in_place = corpus.scored_bytes <= in_place_bytes_max and
+        !ClipSearch.cutsScoredText(corpus);
+    if (in_place) return null;
     if (state.search) |search| return search;
     if (state.worker_off) return null;
-    state.search = ClipSearch.start(ui.gpa, ui.io, results_max, &onResult, ui) catch |err| {
+    // A database in memory (the tests') has no file for a second
+    // connection: nothing is found past the heads.
+    if (ui.db.filename()) |path| {
+        state.past_heads = PastHeadsReader.create(ui.gpa, path) catch |err| {
+            log.warn("clipboard filter worker: {t}; filtering in place", .{err});
+            state.worker_off = true;
+            return null;
+        };
+    }
+    const past_heads: ?ClipSearch.PastHeads = if (state.past_heads) |reader|
+        reader.pastHeads()
+    else
+        null;
+    const started = ClipSearch.start(ui.gpa, ui.io, results_max, &onResult, ui, past_heads);
+    state.search = started catch |err| {
         log.warn("clipboard filter worker: {t}; filtering in place", .{err});
         state.worker_off = true;
+        if (state.past_heads) |reader| reader.destroy(ui.gpa);
+        state.past_heads = null;
         return null;
     };
     return state.search;
@@ -265,14 +292,12 @@ fn ask(
     ui: *Ui,
     search: *ClipSearch,
     corpus: *Corpus,
-    arena: std.mem.Allocator,
     query_text: []const u8,
     start_ns: u64,
 ) bool {
     const state = &ui.clip;
     if (state.query.asking(query_text) and state.asked_serial == corpus.serial) return true;
-    const beyond = clipsMatchingPastScored(ui, arena, query_text);
-    const generation = search.submit(corpus, query_text, beyond, start_ns) catch |err| {
+    const generation = search.submit(corpus, query_text, start_ns) catch |err| {
         log.warn("clipboard filter: {t}", .{err});
         return false;
     };
@@ -310,13 +335,29 @@ fn listsHits(ui: *const Ui, corpus: *const Corpus, hits: []const ClipFilter.Hit)
 }
 
 /// The entries longer than the filter scores (`detail_bytes_max`) that
-/// hold `query_text` further on, sorted (`ClipFilter.Job.beyond`). Asked
-/// of the database only when an entry that long is listed (MYP-491).
-fn clipsMatchingPastScored(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8) []Db.ClipId {
-    for (ui.base) |item| {
-        if (item.action == .clip and item.detail.len >= detail_bytes_max) break;
-    } else return &.{};
-    const ids = ui.db.clipsContaining(arena, query_text, detail_bytes_max) catch |err| {
+/// hold `query_text` further on, sorted (`ClipFilter.Job.beyond`), for a
+/// history scored in place: only when the worker is off, since any such
+/// entry sends the search to it. Asked of the database only when an entry
+/// that long is listed (MYP-491).
+fn clipsMatchingPastScored(
+    ui: *Ui,
+    corpus: *const Corpus,
+    arena: std.mem.Allocator,
+    query_text: []const u8,
+) []Db.ClipId {
+    if (!ClipSearch.cutsScoredText(corpus)) return &.{};
+    return clipsContainingSorted(&ui.db, arena, query_text, corpus.detail_bytes_max);
+}
+
+/// `Db.clipsContaining`, sorted for `ClipFilter.Job.beyond`; empty on an
+/// error (logged).
+fn clipsContainingSorted(
+    db: *Db,
+    arena: std.mem.Allocator,
+    query_text: []const u8,
+    scored_bytes: usize,
+) []Db.ClipId {
+    const ids = db.clipsContaining(arena, query_text, scored_bytes) catch |err| {
         log.warn("clipboard search past each entry's head: {t}", .{err});
         return &.{};
     };
@@ -326,6 +367,88 @@ fn clipsMatchingPastScored(ui: *Ui, arena: std.mem.Allocator, query_text: []cons
         }
     }.lessThan);
     return ids;
+}
+
+/// The worker's own read-only connection to the database, for the entries
+/// that hold a query past their scored text (`ClipSearch.PastHeads`): one
+/// Db per thread. Opened by the worker at its first lookup, closed once the
+/// worker has stopped.
+const PastHeadsReader = struct {
+    /// The database's file, owned.
+    path: [:0]const u8,
+    db: ?Db = null,
+    /// Opening it failed (logged): nothing more is looked up.
+    unavailable: bool = false,
+
+    fn create(gpa: std.mem.Allocator, path: [:0]const u8) std.mem.Allocator.Error!*PastHeadsReader {
+        const reader = try gpa.create(PastHeadsReader);
+        errdefer gpa.destroy(reader);
+        reader.* = .{ .path = try gpa.dupeSentinel(u8, path, 0) };
+        return reader;
+    }
+
+    /// Not while the worker may call `find`.
+    fn destroy(reader: *PastHeadsReader, gpa: std.mem.Allocator) void {
+        if (reader.db) |*db| db.close();
+        gpa.free(reader.path);
+        gpa.destroy(reader);
+    }
+
+    fn pastHeads(reader: *PastHeadsReader) ClipSearch.PastHeads {
+        return .{ .context = reader, .find_fn = &find };
+    }
+
+    /// The worker thread's only.
+    fn find(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        query_text: []const u8,
+        scored_bytes: usize,
+    ) []Db.ClipId {
+        const reader: *PastHeadsReader = @ptrCast(@alignCast(context));
+        if (reader.db == null) {
+            if (reader.unavailable) return &.{};
+            reader.db = Db.openReadOnly(reader.path) catch |err| {
+                log.warn("clipboard search past each entry's head: {t}", .{err});
+                reader.unavailable = true;
+                return &.{};
+            };
+        }
+        return clipsContainingSorted(&reader.db.?, arena, query_text, scored_bytes);
+    }
+};
+
+test "the worker's own connection finds entries past their heads (MYP-727)" {
+    const gpa = std.testing.allocator;
+    var test_dir: @import("os").TestDir = try .init();
+    defer test_dir.deinit();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try test_dir.path(&path_buffer, "lumen.db");
+    var db = try Db.open(path);
+    defer db.close();
+    try std.testing.expectEqualStrings(path, db.filename().?);
+    const long = try gpa.alloc(u8, detail_bytes_max + "\nquokka".len);
+    defer gpa.free(long);
+    @memset(long[0..detail_bytes_max], 'a');
+    @memcpy(long[detail_bytes_max..], "\nquokka");
+    try db.addClip(long, 1, Db.clip_entries_max);
+    try db.addClip("short quokka", 2, Db.clip_entries_max);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const clips = try db.recentClips(arena, 10);
+
+    const reader = try PastHeadsReader.create(gpa, db.filename().?);
+    defer reader.destroy(gpa);
+    const past_heads = reader.pastHeads();
+    const found = past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max);
+    try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found);
+    try std.testing.expectEqual(0, past_heads.find_fn(past_heads.context, arena, "x", 2000).len);
+
+    // In memory: no file for another connection.
+    var in_memory = try Db.open(Db.in_memory);
+    defer in_memory.close();
+    try std.testing.expect(in_memory.filename() == null);
 }
 
 test "clipQuery bounds long queries at UTF-8 character boundaries" {
