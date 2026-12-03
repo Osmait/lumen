@@ -165,16 +165,18 @@ pub fn openLibs(L: *State) void {
     c.lua_pushcclosure(L, wrap(armThreadHook), 0);
     c.lua_pushcclosure(L, wrap(checkDeadline), 0);
     c.lua_pushcclosure(L, wrap(guardShortStringFn), 0);
-    c.lua_pushcclosure(L, wrap(runCoroutine), 0);
-    c.lua_callk(L, 6, 0, 0, null);
+    c.lua_pushcclosure(L, wrap(resumeCoroutine), 0);
+    c.lua_pushcclosure(L, wrap(closeCoroutine), 0);
+    c.lua_callk(L, 7, 0, 0, null);
     luart_cloexec_io_input(L);
 }
 
 /// Run by `openLibs` once the libraries are open, with `refuseOpen`,
-/// `isTimedOut`, `armThreadHook`, `checkDeadline`, `guardShortStringFn` and
-/// `runCoroutine` as its arguments: what it replaces and why is said there.
+/// `isTimedOut`, `armThreadHook`, `checkDeadline`, `guardShortStringFn`,
+/// `resumeCoroutine` and `closeCoroutine` as its arguments: what it
+/// replaces and why is said there.
 const sandbox_prelude =
-    \\local refuse, timed_out, arm_hook, check_deadline, guard_short_str, run_co = ...
+    \\local refuse, timed_out, arm_hook, check_deadline, guard_short_str, resume_co, close_co = ...
     \\debug = nil; package.loaded.debug = nil
     \\os.exit, os.execute, os.setlocale = nil, nil, nil
     \\io.popen = nil
@@ -368,8 +370,7 @@ const sandbox_prelude =
     \\  return rethrow_if_timed_out(raw_xpcall(f, guarded_msgh, ...))
     \\end
     \\if type(coroutine) == "table" then
-    \\  local raw_create, raw_resume, raw_close = coroutine.create, coroutine.resume, coroutine.close
-    \\  local raw_status = coroutine.status
+    \\  local raw_create, raw_status = coroutine.create, coroutine.status
     \\  local timed_out_coroutines = setmt({}, { __mode = "k" })
     \\  function coroutine.create(f)
     \\    local co = raw_create(f)
@@ -383,8 +384,8 @@ const sandbox_prelude =
     \\      if not ok then
     \\        -- As Lua's own wrap: closed only when it died of an error, not
     \\        -- when it was dead or running already (the message says so).
-    \\        if raw_close and was_suspended and raw_status(co) == "dead" then
-    \\          local closed, cerr = run_co(timed_out_coroutines, co, raw_close, co)
+    \\        if was_suspended and raw_status(co) == "dead" then
+    \\          local closed, cerr = close_co(timed_out_coroutines, co)
     \\          if not closed then error(cerr, 2) end
     \\        end
     \\        error((...), 2)
@@ -394,23 +395,19 @@ const sandbox_prelude =
     \\    return function(...)
     \\      if timed_out() then error("timed out", 0) end
     \\      local was_suspended = raw_status(co) == "suspended"
-    \\      return unwrap(was_suspended, run_co(timed_out_coroutines, co, raw_resume, co, ...))
+    \\      return unwrap(was_suspended, resume_co(timed_out_coroutines, co, ...))
     \\    end
     \\  end
     \\  function coroutine.resume(...)
     \\    if timed_out() then error("timed out", 0) end
-    \\    local co = (...)
-    \\    return run_co(timed_out_coroutines, co, raw_resume, ...)
+    \\    return resume_co(timed_out_coroutines, ...)
     \\  end
-    \\  if raw_close then
-    \\    function coroutine.close(...)
-    \\      if timed_out() then error("timed out", 0) end
-    \\      local co = (...)
-    \\      if co ~= nil and timed_out_coroutines[co] then
-    \\        return false, "timed out"
-    \\      end
-    \\      return run_co(timed_out_coroutines, co, raw_close, ...)
+    \\  function coroutine.close(co)
+    \\    if timed_out() then error("timed out", 0) end
+    \\    if co ~= nil and timed_out_coroutines[co] then
+    \\      return false, "timed out"
     \\    end
+    \\    return close_co(timed_out_coroutines, co)
     \\  end
     \\end
     \\local function guarded(fn)
@@ -466,10 +463,27 @@ const sandbox_prelude =
     \\  return raw_remove(list, pos)
     \\end
     \\local getmt = getmetatable
+    \\-- Whether sorting `list` in C alone stays short: numbers and short
+    \\-- strings only. One comparison of long strings runs over their whole
+    \\-- length, where the hook never does (256 copies of a 10 MB string held
+    \\-- the worker for 10 s).
+    \\local function sorts_in_c(list, len)
+    \\  for i = 1, len do
+    \\    local v = list[i]
+    \\    local t = type(v)
+    \\    if t == "string" then
+    \\      if #v >= 4096 then return false end
+    \\    elseif t ~= "number" then
+    \\      return false
+    \\    end
+    \\  end
+    \\  return true
+    \\end
     \\function table.sort(list, comp)
     \\  check_deadline()
-    \\  if type(list) == "table" and getmt(list) == nil and comp == nil and #list <= 256 then
-    \\    return raw_sort(list)
+    \\  if type(list) == "table" and getmt(list) == nil and comp == nil then
+    \\    local len = #list
+    \\    if len <= 256 and sorts_in_c(list, len) then return raw_sort(list) end
     \\  end
     \\  if comp == nil then
     \\    return raw_sort(list, function(a, b) return a < b end)
@@ -615,14 +629,85 @@ fn armThreadHook(L: *State) Error!c_int {
     return 0;
 }
 
-/// `run_co(timed_out_coroutines, co, raw_fn, ...)`: runs `raw_resume` or
-/// `raw_close` inside a protected C call so `watchdog.running` is always
-/// restored to the caller even on non-timeout errors (stack overflow, OOM),
-/// `__close` metamethods on `co` run under the watchdog, and timeouts mark
-/// `timed_out_coroutines[co]` atomically before raising.
-fn runCoroutine(L: *State) Error!c_int {
-    const top = c.lua_gettop(L);
-    assert(top >= 3);
+/// `resume_co(timed_out_coroutines, co, ...)`: Lua's `coroutine.resume`
+/// (lcorolib.c's `auxresume`) with `watchdog.running` on `co` while it
+/// runs. `lua_resume` is protected, so `running` comes back to the caller
+/// even when `co` fails (stack overflow, out of memory) without a
+/// `lua_pcall` around it: that would cost each nested coroutine a second C
+/// level and halve how deep they nest (MYP-689). Raises "timed out" when
+/// the state timed out meanwhile, marking `co` first when it failed.
+fn resumeCoroutine(L: *State) Error!c_int {
+    const budget = try notTimedOut(L);
+    const co = c.lua_tothread(L, 2) orelse {
+        return fail(L, "bad argument #1 to 'resume' (thread expected, got {s})", .{
+            typeName(L, 2),
+        });
+    };
+    armCoroutineHook(co, budget);
+    const arguments_count = c.lua_gettop(L) - 2;
+    if (c.lua_checkstack(co, arguments_count) == 0) {
+        c.lua_settop(L, 2);
+        c.lua_pushboolean(L, 0);
+        pushString(L, "too many arguments to resume");
+        return 2;
+    }
+    // Nothing below raises in `L` until `running` is back.
+    c.lua_xmove(L, co, arguments_count);
+    const prev = watchdog.getRunning();
+    if (prev != null) watchdog.setRunning(co);
+    var results_count: c_int = 0;
+    const status = c.lua_resume(co, L, arguments_count, &results_count);
+    watchdog.setRunning(prev);
+
+    const resumed = status == c.LUA_OK or status == c.LUA_YIELD;
+    if (resumed and c.lua_checkstack(L, results_count + 1) != 0) {
+        c.lua_xmove(co, L, results_count);
+        c.lua_pushboolean(L, 1);
+        c.lua_rotate(L, -results_count - 1, 1);
+    } else if (resumed) {
+        c.lua_settop(co, -results_count - 1);
+        c.lua_pushboolean(L, 0);
+        pushString(L, "too many results to resume");
+    } else {
+        // The message; a no-op when `co` is `L` (resuming itself).
+        c.lua_xmove(co, L, 1);
+        c.lua_pushboolean(L, 0);
+        c.lua_rotate(L, -2, 1);
+    }
+    try raiseIfTimedOut(L, budget, c.lua_toboolean(L, 3) == 0);
+    return c.lua_gettop(L) - 2;
+}
+
+/// `close_co(timed_out_coroutines, co)`: Lua's `coroutine.close`
+/// (lcorolib.c's `luaB_close`) with `watchdog.running` on `co` while its
+/// `__close` metamethods run; see `resumeCoroutine`.
+fn closeCoroutine(L: *State) Error!c_int {
+    const budget = try notTimedOut(L);
+    const co = c.lua_tothread(L, 2) orelse {
+        return fail(L, "bad argument #1 to 'close' (thread expected, got {s})", .{
+            typeName(L, 2),
+        });
+    };
+    switch (coroutineStatus(L, co)) {
+        .dead, .suspended => {},
+        .running, .normal => |status| return fail(L, "cannot close a {t} coroutine", .{status}),
+    }
+    armCoroutineHook(co, budget);
+    c.lua_settop(L, 2);
+    const prev = watchdog.getRunning();
+    if (prev != null) watchdog.setRunning(co);
+    const status = closeThread(co, L);
+    watchdog.setRunning(prev);
+
+    c.lua_pushboolean(L, @intFromBool(status == c.LUA_OK));
+    if (status != c.LUA_OK) c.lua_xmove(co, L, 1);
+    try raiseIfTimedOut(L, budget, status != c.LUA_OK);
+    return c.lua_gettop(L) - 2;
+}
+
+/// The state's budget, or "timed out" raised (and the hook armed) when it
+/// is past its deadline.
+fn notTimedOut(L: *State) Error!*Budget {
     const budget = budgetOf(L);
     if (budget.expired()) {
         budget.timed_out = true;
@@ -630,32 +715,51 @@ fn runCoroutine(L: *State) Error!c_int {
         pushString(L, "timed out");
         return error.Raise;
     }
-    const target = c.lua_tothread(L, 2);
-    if (target) |co| armCoroutineHook(co, budget);
+    return budget;
+}
 
-    const prev = watchdog.getRunning();
-    if (prev != null and target != null) watchdog.setRunning(target);
-    const nargs = top - 3;
-    const status = c.lua_pcallk(L, nargs, c.LUA_MULTRET, 0, 0, null);
-    watchdog.setRunning(prev);
-
+/// After a coroutine ran (argument 2), raises "timed out" when the state
+/// timed out meanwhile, marking the coroutine in `timed_out_coroutines`
+/// (argument 1) when it `failed`: `coroutine.close` must not run its
+/// `__close` metamethods then, with the hook off.
+fn raiseIfTimedOut(L: *State, budget: *Budget, failed: bool) Error!void {
     if (budget.expired()) budget.timed_out = true;
-    if (budget.timed_out) {
-        const failed = status != c.LUA_OK or
-            c.lua_gettop(L) < 3 or
-            c.lua_toboolean(L, 3) == 0;
-        armTimeoutHook(L);
-        c.lua_settop(L, 2);
-        if (failed and c.lua_type(L, 1) == c.LUA_TTABLE and !isNoneOrNil(L, 2)) {
-            c.lua_pushvalue(L, 2);
-            c.lua_pushboolean(L, 1);
-            c.lua_rawset(L, 1);
-        }
-        pushString(L, "timed out");
-        return error.Raise;
+    if (!budget.timed_out) return;
+    armTimeoutHook(L);
+    c.lua_settop(L, 2);
+    if (failed and c.lua_type(L, 1) == c.LUA_TTABLE) {
+        c.lua_pushvalue(L, 2);
+        c.lua_pushboolean(L, 1);
+        c.lua_rawset(L, 1);
     }
-    if (status != c.LUA_OK) return error.Raise;
-    return c.lua_gettop(L) - 2;
+    pushString(L, "timed out");
+    return error.Raise;
+}
+
+const CoroutineStatus = enum { running, dead, suspended, normal };
+
+/// What `coroutine.status` says of `co` as seen from `L` (lcorolib.c's
+/// `auxstatus`).
+fn coroutineStatus(L: *State, co: *State) CoroutineStatus {
+    if (co == L) return .running;
+    return switch (c.lua_status(co)) {
+        c.LUA_YIELD => .suspended,
+        c.LUA_OK => {
+            var frame: c.lua_Debug = undefined;
+            if (c.lua_getstack(co, 0, &frame) != 0) return .normal;
+            // Not started yet while its function is still there.
+            return if (c.lua_gettop(co) == 0) .dead else .suspended;
+        },
+        else => .dead,
+    };
+}
+
+/// Closes `co`'s pending to-be-closed variables, protected; on error the
+/// message is on `co`'s stack. `lua_closethread` came in Lua 5.4.6, and a
+/// distribution may link an older 5.4 (`-Dsystem-libs`).
+fn closeThread(co: *State, from: *State) c_int {
+    if (@hasDecl(c, "lua_closethread")) return c.lua_closethread(co, from);
+    return c.lua_resetthread(co);
 }
 
 /// For the sandbox's io.open and the others that open a file by name: a
@@ -835,20 +939,22 @@ pub const Capped = struct {
     /// When set, allocations are also charged live against this Lua state budget
     /// so peak temporary Zig + Lua allocations cannot exceed `budget.bytes_max`.
     budget: ?*Budget = null,
+    /// The state `budget` belongs to: collected in full once before an
+    /// allocation is refused for the budget, as Lua's own allocator does at
+    /// its cap. Its count holds garbage not collected yet, up to about as
+    /// much again as what is live (MYP-719).
+    state: ?*State = null,
+    /// `state` was collected in full already.
+    collected: bool = false,
     /// An allocation was refused for going over `bytes_max`.
     refused: bool = false,
 
-    /// What is left under the state's own cap: whatever the work makes has
-    /// to fit in there in the end.
-    pub fn leftIn(L: *State, child: std.mem.Allocator) Capped {
-        const budget = budgetOf(L);
-        return .{ .child = child, .bytes_max = budget.bytes_max -| budget.used_bytes };
-    }
-
     /// Charges allocations directly against `L`'s live `Budget` while alive.
+    /// Only from a function `L` called (not inside Lua's own allocator): an
+    /// allocation may collect `L`'s garbage.
     pub fn chargedTo(L: *State, child: std.mem.Allocator) Capped {
         const budget = budgetOf(L);
-        return .{ .child = child, .bytes_max = budget.bytes_max, .budget = budget };
+        return .{ .child = child, .bytes_max = budget.bytes_max, .budget = budget, .state = L };
     }
 
     pub fn allocator(self: *Capped) std.mem.Allocator {
@@ -875,16 +981,27 @@ pub const Capped = struct {
             return false;
         }
         if (self.budget) |budget| {
-            const budget_after = std.math.add(usize, budget.used_bytes, delta) catch {
-                self.refused = true;
-                return false;
-            };
-            if (budget_after > budget.bytes_max) {
+            if (!fitsBudget(budget, delta) and !self.fitsBudgetCollected(budget, delta)) {
                 self.refused = true;
                 return false;
             }
         }
         return true;
+    }
+
+    fn fitsBudget(budget: *const Budget, delta: usize) bool {
+        const budget_after = std.math.add(usize, budget.used_bytes, delta) catch return false;
+        return budget_after <= budget.bytes_max;
+    }
+
+    /// Whether `delta` more bytes fit once the state's garbage is gone,
+    /// collecting it the first time only: later refusals are for live data.
+    fn fitsBudgetCollected(self: *Capped, budget: *const Budget, delta: usize) bool {
+        const L = self.state orelse return false;
+        if (self.collected) return false;
+        self.collected = true;
+        _ = c.lua_gc(L, c.LUA_GCCOLLECT, @as(c_int, 0));
+        return fitsBudget(budget, delta);
     }
 
     fn recordDelta(self: *Capped, old_bytes: usize, new_bytes: usize) void {
@@ -2176,6 +2293,26 @@ test "deadline stops loops of expensive C functions (table.sort, string.rep)" {
     try testing.expect(std.mem.find(u8, sort_err, "timed out") != null);
     try testing.expect(os.monotonicNs() - start_ns < std.time.ns_per_s);
 
+    // A short list of long strings: each comparison runs over the whole
+    // string, so it cannot be sorted in one C call (MYP-722).
+    var long_sort_budget: Budget = .{ .bytes_max = 32 << 20 };
+    const long_sort_state = try testState(&long_sort_budget);
+    defer c.lua_close(long_sort_state);
+    try testing.expect(runCode(
+        long_sort_state,
+        arena_state.allocator(),
+        "long_strings = {} local s = ('a'):rep(1 << 23) for i = 1, 256 do long_strings[i] = s end",
+    ) == null);
+    long_sort_budget.deadline_ns = os.monotonicNs() + 50 * std.time.ns_per_ms;
+    const long_start_ns = os.monotonicNs();
+    const long_sort_err = runCode(
+        long_sort_state,
+        arena_state.allocator(),
+        "table.sort(long_strings)",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, long_sort_err, "timed out") != null);
+    try testing.expect(os.monotonicNs() - long_start_ns < 500 * std.time.ns_per_ms);
+
     var rep_budget: Budget = .{
         .bytes_max = 16 << 20,
         .deadline_ns = os.monotonicNs() + 100 * std.time.ns_per_ms,
@@ -2457,6 +2594,98 @@ test "coroutine.wrap reports resuming a dead or running coroutine as Lua does" {
         "local g = coroutine.wrap(function() end) g() g()",
     ) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, uncaught, "cannot resume dead coroutine") != null);
+}
+
+test "nested coroutines cost one C level each, as in Lua (MYP-689)" {
+    var budget: Budget = .{ .bytes_max = 8 << 20 };
+    const L = try testState(&budget);
+    defer c.lua_close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A recursive generator (one coroutine per level, as a tree walk) went
+    // only ~98 levels deep when each resume also took a protected call.
+    const checks =
+        \\local function wrapped(n)
+        \\  if n == 0 then return 0 end
+        \\  return coroutine.wrap(function() return wrapped(n - 1) + 1 end)()
+        \\end
+        \\assert(wrapped(180) == 180)
+        \\local function resumed(n)
+        \\  if n == 0 then return 0 end
+        \\  local ok, depth = coroutine.resume(coroutine.create(function()
+        \\    return resumed(n - 1) + 1
+        \\  end))
+        \\  assert(ok, depth)
+        \\  return depth
+        \\end
+        \\assert(resumed(180) == 180)
+        \\local ok, err = pcall(wrapped, 400)
+        \\assert(not ok and err:find('C stack overflow', 1, true), tostring(err))
+    ;
+    if (runCode(L, arena, checks)) |message| {
+        std.debug.print("{s}\n", .{message});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "coroutine.resume and coroutine.close answer as Lua's own" {
+    var budget: Budget = .{ .bytes_max = 8 << 20 };
+    const L = try testState(&budget);
+    defer c.lua_close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const checks =
+        \\local co = coroutine.create(function(a, b)
+        \\  local c, d = coroutine.yield(a + b, 'x')
+        \\  return c .. d
+        \\end)
+        \\local ok, sum, x = coroutine.resume(co, 1, 2)
+        \\assert(ok and sum == 3 and x == 'x')
+        \\local ok2, joined = coroutine.resume(co, 'p', 'q')
+        \\assert(ok2 and joined == 'pq' and coroutine.status(co) == 'dead')
+        \\local ok3, err = coroutine.resume(co)
+        \\assert(not ok3 and err == 'cannot resume dead coroutine', err)
+        \\assert(coroutine.close(co) == true)
+        \\local main_ok, main_err = coroutine.resume(coroutine.running())
+        \\assert(not main_ok and main_err:find('non%-suspended'), tostring(main_err))
+        \\local bad_ok, bad_err = pcall(coroutine.resume, 42)
+        \\assert(not bad_ok and bad_err:find("bad argument #1 to 'resume'", 1, true), bad_err)
+        \\bad_ok, bad_err = pcall(coroutine.close, nil)
+        \\assert(not bad_ok and bad_err:find("bad argument #1 to 'close'", 1, true), bad_err)
+        \\local closed = false
+        \\local held = coroutine.create(function()
+        \\  local guard <close> = setmetatable({}, { __close = function() closed = true end })
+        \\  coroutine.yield()
+        \\end)
+        \\assert(coroutine.resume(held))
+        \\assert(coroutine.close(held) == true and closed and coroutine.status(held) == 'dead')
+        \\local failing = coroutine.create(function()
+        \\  local guard <close> = setmetatable({}, { __close = function() error('in close') end })
+        \\  coroutine.yield()
+        \\end)
+        \\assert(coroutine.resume(failing))
+        \\local closed_ok, close_err = coroutine.close(failing)
+        \\assert(not closed_ok and close_err:find('in close'), tostring(close_err))
+        \\local outer
+        \\outer = coroutine.create(function()
+        \\  local running_ok, running_err = pcall(coroutine.close, outer)
+        \\  assert(not running_ok and running_err:find('cannot close a running coroutine'))
+        \\  local inner = coroutine.create(function()
+        \\    local normal_ok, normal_err = pcall(coroutine.close, outer)
+        \\    assert(not normal_ok and normal_err:find('cannot close a normal coroutine'))
+        \\  end)
+        \\  assert(coroutine.resume(inner))
+        \\end)
+        \\assert(coroutine.resume(outer))
+    ;
+    if (runCode(L, arena, checks)) |message| {
+        std.debug.print("{s}\n", .{message});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "loading a huge file stops at the deadline: loadfile and loadFile" {
