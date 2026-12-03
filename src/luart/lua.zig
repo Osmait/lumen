@@ -165,7 +165,9 @@ pub fn openLibs(L: *State) void {
     c.lua_pushcclosure(L, wrap(armThreadHook), 0);
     c.lua_pushcclosure(L, wrap(checkDeadline), 0);
     c.lua_pushcclosure(L, wrap(guardShortStringFn), 0);
-    c.lua_pushcclosure(L, wrap(resumeCoroutine), 0);
+    // Kept alive for `lua_resume` to find interned (`resumeCoroutine`).
+    pushString(L, "C stack overflow");
+    c.lua_pushcclosure(L, wrap(resumeCoroutine), 1);
     c.lua_pushcclosure(L, wrap(closeCoroutine), 0);
     c.lua_callk(L, 7, 0, 0, null);
     luart_cloexec_io_input(L);
@@ -643,15 +645,25 @@ fn resumeCoroutine(L: *State) Error!c_int {
             typeName(L, 2),
         });
     };
+    // `lua_resume` pushes its own refusals on `co` before its protected
+    // call: out of memory there, the raise went past restoring `running`,
+    // left on a coroutine the caller could then collect. So they are told
+    // here, in `L`, before `running` changes; "C stack overflow", which
+    // cannot be told beforehand, is this function's upvalue: interned
+    // already, Lua finds it without allocating.
+    switch (coroutineStatus(L, co)) {
+        .suspended => {},
+        .dead => return resumeRefused(L, budget, "cannot resume dead coroutine"),
+        .running, .normal => {
+            return resumeRefused(L, budget, "cannot resume non-suspended coroutine");
+        },
+    }
     armCoroutineHook(co, budget);
     const arguments_count = c.lua_gettop(L) - 2;
     if (c.lua_checkstack(co, arguments_count) == 0) {
-        c.lua_settop(L, 2);
-        c.lua_pushboolean(L, 0);
-        pushString(L, "too many arguments to resume");
-        return 2;
+        return resumeRefused(L, budget, "too many arguments to resume");
     }
-    // Nothing below raises in `L` until `running` is back.
+    // Nothing below raises in `L` or `co` until `running` is back.
     c.lua_xmove(L, co, arguments_count);
     const prev = watchdog.getRunning();
     if (prev != null) watchdog.setRunning(co);
@@ -676,6 +688,15 @@ fn resumeCoroutine(L: *State) Error!c_int {
     }
     try raiseIfTimedOut(L, budget, c.lua_toboolean(L, 3) == 0);
     return c.lua_gettop(L) - 2;
+}
+
+/// `false, message` for a resume that never ran the coroutine.
+fn resumeRefused(L: *State, budget: *Budget, message: []const u8) Error!c_int {
+    c.lua_settop(L, 2);
+    c.lua_pushboolean(L, 0);
+    pushString(L, message);
+    try raiseIfTimedOut(L, budget, true);
+    return 2;
 }
 
 /// `close_co(timed_out_coroutines, co)`: Lua's `coroutine.close`
@@ -2623,6 +2644,67 @@ test "nested coroutines cost one C level each, as in Lua (MYP-689)" {
         \\assert(resumed(180) == 180)
         \\local ok, err = pcall(wrapped, 400)
         \\assert(not ok and err:find('C stack overflow', 1, true), tostring(err))
+    ;
+    if (runCode(L, arena, checks)) |message| {
+        std.debug.print("{s}\n", .{message});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resume refused out of memory leaves the watchdog on the caller" {
+    var budget: Budget = .{ .bytes_max = 16 << 20 };
+    const L = try testState(&budget);
+    defer c.lua_close(L);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Helpers = struct {
+        const bytes_max = 16 << 20;
+        /// No memory left, even once the garbage is collected.
+        fn squeeze(state: *State) Error!c_int {
+            const squeezed = budgetOf(state);
+            squeezed.bytes_max = squeezed.used_bytes -| (64 << 10);
+            return 0;
+        }
+        fn unsqueeze(state: *State) Error!c_int {
+            budgetOf(state).bytes_max = bytes_max;
+            return 0;
+        }
+        fn watchdogOnCaller(state: *State) Error!c_int {
+            c.lua_pushboolean(state, @intFromBool(watchdog.getRunning() == state));
+            return 1;
+        }
+        fn register(state: *State, _: *u8) void {
+            c.lua_pushcclosure(state, wrap(squeeze), 0);
+            c.lua_setglobal(state, "squeeze");
+            c.lua_pushcclosure(state, wrap(unsqueeze), 0);
+            c.lua_setglobal(state, "unsqueeze");
+            c.lua_pushcclosure(state, wrap(watchdogOnCaller), 0);
+            c.lua_setglobal(state, "watchdog_on_caller");
+        }
+    };
+    var unused: u8 = 0;
+    try testing.expect(protect(L, arena, u8, &unused, Helpers.register) == null);
+
+    // `lua_resume` made its "dead coroutine" message outside its protected
+    // call: out of memory, the raise skipped giving `running` back.
+    const checks =
+        \\local dead = coroutine.create(function() end)
+        \\assert(coroutine.resume(dead))
+        \\local other = coroutine.create(function() coroutine.yield() end)
+        \\collectgarbage("collect")
+        \\collectgarbage("stop")
+        \\pcall(coroutine.resume, other)
+        \\squeeze()
+        \\local refused = pcall(coroutine.resume, dead)
+        \\unsqueeze()
+        \\assert(not refused, "resumed with no memory left")
+        \\assert(watchdog_on_caller(), "the watchdog was left on the coroutine")
+        \\local ok, err = coroutine.resume(dead)
+        \\-- Not the whole message as a constant: that would intern it.
+        \\assert(not ok and err == "cannot resume " .. "dead coroutine", err)
+        \\collectgarbage("restart")
     ;
     if (runCode(L, arena, checks)) |message| {
         std.debug.print("{s}\n", .{message});

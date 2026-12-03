@@ -540,18 +540,6 @@ fn theme(L: *lua.State) lua.Error!c_int {
             return lua.fail(L, "theme.id \"{s}\" is a built-in theme", .{id});
         }
     }
-    // Only the style's theme can be the one replaced: themes come from no
-    // other file, and init.lua runs after the style.
-    const replaced: ?usize = for (load.themes.items, 0..) |declared, index| {
-        if (!std.mem.eql(u8, declared.id, id)) continue;
-        if (from_style or !declared.from_style) {
-            return lua.fail(L, "two themes named \"{s}\"", .{id});
-        }
-        break index;
-    } else null;
-    if (replaced == null and load.themes.items.len >= themes_max) {
-        return lua.fail(L, "lumen.theme: at most {d} themes", .{themes_max});
-    }
     const name = lua.fieldStringMax(L, arena, 1, "name", "theme", api_text_bytes_max) orelse
         return lua.fail(L, "theme.name is missing", .{});
     const background = try color(L, "bg", null);
@@ -567,6 +555,19 @@ fn theme(L: *lua.State) lua.Error!c_int {
         .accent = try color(L, "accent", null),
         .from_style = from_style,
     };
+    // Only now: reading the fields above can run Lua (an `__index`) that
+    // declares themes too. Only the style's theme can be the one replaced:
+    // themes come from no other file, and init.lua runs after the style.
+    const replaced: ?usize = for (load.themes.items, 0..) |declared, index| {
+        if (!std.mem.eql(u8, declared.id, id)) continue;
+        if (from_style or !declared.from_style) {
+            return lua.fail(L, "two themes named \"{s}\"", .{id});
+        }
+        break index;
+    } else null;
+    if (replaced == null and load.themes.items.len >= themes_max) {
+        return lua.fail(L, "lumen.theme: at most {d} themes", .{themes_max});
+    }
     if (replaced) |index| {
         load.replaceTheme(index, new_theme) catch return lua.failOom(L);
     } else {

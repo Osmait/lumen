@@ -2005,6 +2005,20 @@ test "init.lua replaces the style's theme of the same id, and long style names l
         \\local ok, why = pcall(lumen.theme,
         \\  { id = "paper", name = "Again", bg = "#ffffff", fg = "#000000", accent = "#000000" })
         \\assert(not ok and why:find('two themes named "paper"', 1, true), why)
+        \\-- A field read that declares the same theme first: still two.
+        \\local inner_ok
+        \\local sneaky = setmetatable({ id = "ink", name = "Outer", bg = "#000000", fg = "#ffffff" }, {
+        \\  __index = function(_, key)
+        \\    if key ~= "accent" then return nil end
+        \\    if inner_ok == nil then
+        \\      inner_ok = pcall(lumen.theme,
+        \\        { id = "ink", name = "Inner", bg = "#ffffff", fg = "#000000", accent = "#000000" })
+        \\    end
+        \\    return "#123456"
+        \\  end,
+        \\})
+        \\ok, why = pcall(lumen.theme, sneaky)
+        \\assert(inner_ok and not ok and why:find('two themes named "ink"', 1, true), why)
     );
 
     var probe: Probe = .{};
@@ -2025,7 +2039,8 @@ test "init.lua replaces the style's theme of the same id, and long style names l
     try testing.expectEqualStrings("My Paper", adjusted.themes[0].name);
     try testing.expect(!adjusted.themes[0].from_style);
     try testing.expectEqualStrings("ink", adjusted.themes[1].id);
-    try testing.expect(adjusted.themes[1].from_style);
+    try testing.expectEqualStrings("Inner", adjusted.themes[1].name);
+    try testing.expect(!adjusted.themes[1].from_style);
 
     // An init.lua that fails after replacing it leaves the style's theme.
     try writeTestFile(folder, "init.lua",
