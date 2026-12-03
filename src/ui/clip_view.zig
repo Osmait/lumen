@@ -17,6 +17,7 @@ const core = @import("core");
 const item_mod = @import("../item.zig");
 const Item = item_mod.Item;
 const Db = @import("../sys/Db.zig");
+const os = @import("os");
 const settings_mod = @import("../settings.zig");
 const stats = @import("../stats.zig");
 const Inflight = @import("inflight.zig").Inflight;
@@ -377,8 +378,13 @@ const PastHeadsReader = struct {
     /// The database's file, owned.
     path: [:0]const u8,
     db: ?Db = null,
-    /// Opening it failed (logged): nothing more is looked up.
-    unavailable: bool = false,
+    /// Opening it failed (logged): nothing is looked up before this
+    /// (`os.monotonicNs`), when it is tried again.
+    retry_ns: u64 = 0,
+
+    /// How long a failed open waits before the next try: a lookup each
+    /// keystroke would otherwise log each time.
+    const retry_delay_ns = 30 * std.time.ns_per_s;
 
     fn create(gpa: std.mem.Allocator, path: [:0]const u8) std.mem.Allocator.Error!*PastHeadsReader {
         const reader = try gpa.create(PastHeadsReader);
@@ -407,10 +413,11 @@ const PastHeadsReader = struct {
     ) []Db.ClipId {
         const reader: *PastHeadsReader = @ptrCast(@alignCast(context));
         if (reader.db == null) {
-            if (reader.unavailable) return &.{};
+            const now_ns = os.monotonicNs();
+            if (now_ns < reader.retry_ns) return &.{};
             reader.db = Db.openReadOnly(reader.path) catch |err| {
                 log.warn("clipboard search past each entry's head: {t}", .{err});
-                reader.unavailable = true;
+                reader.retry_ns = now_ns + retry_delay_ns;
                 return &.{};
             };
         }
@@ -420,10 +427,22 @@ const PastHeadsReader = struct {
 
 test "the worker's own connection finds entries past their heads (MYP-727)" {
     const gpa = std.testing.allocator;
-    var test_dir: @import("os").TestDir = try .init();
+    var test_dir: os.TestDir = try .init();
     defer test_dir.deinit();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try test_dir.path(&path_buffer, "lumen.db");
+
+    // Opened when first needed: a database not there yet is tried again
+    // after a while, not given up on.
+    const early = try PastHeadsReader.create(gpa, path);
+    defer early.destroy(gpa);
+    const early_heads = early.pastHeads();
+    var early_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer early_arena.deinit();
+    const nothing = early_heads.find_fn(early_heads.context, early_arena.allocator(), "q", 2000);
+    try std.testing.expectEqual(0, nothing.len);
+    try std.testing.expect(early.db == null and early.retry_ns > os.monotonicNs());
+
     var db = try Db.open(path);
     defer db.close();
     try std.testing.expectEqualStrings(path, db.filename().?);
@@ -444,6 +463,10 @@ test "the worker's own connection finds entries past their heads (MYP-727)" {
     const found = past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max);
     try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found);
     try std.testing.expectEqual(0, past_heads.find_fn(past_heads.context, arena, "x", 2000).len);
+    // Once the wait is over, the failed one opens and finds it too.
+    early.retry_ns = 0;
+    const found_late = early_heads.find_fn(early_heads.context, arena, "quokka", detail_bytes_max);
+    try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found_late);
 
     // In memory: no file for another connection.
     var in_memory = try Db.open(Db.in_memory);

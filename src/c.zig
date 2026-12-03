@@ -954,6 +954,9 @@ pub extern fn gdk_pixbuf_new_from_stream_at_scale(
     err: ?*?*GError,
 ) ?*GdkPixbuf;
 pub extern fn gdk_pixbuf_apply_embedded_orientation(src: *GdkPixbuf) ?*GdkPixbuf;
+pub extern fn gdk_pixbuf_get_option(pixbuf: *GdkPixbuf, key: [*:0]const u8) ?[*:0]const u8;
+pub extern fn gdk_pixbuf_get_width(pixbuf: *const GdkPixbuf) c_int;
+pub extern fn gdk_pixbuf_get_height(pixbuf: *const GdkPixbuf) c_int;
 pub extern fn gtk_box_remove(box: *GtkBox, child: *GtkWidget) void;
 pub extern fn gtk_box_prepend(box: *GtkBox, child: *GtkWidget) void;
 pub extern fn gtk_widget_get_parent(widget: *GtkWidget) ?*GtkWidget;

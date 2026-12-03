@@ -728,22 +728,33 @@ fn heifTurnsQuarter(data: []const u8) bool {
         return false;
     const ipco = IsoBoxes.find(data, iprp.body, iprp.end, iso_box.property_container) orelse
         return false;
-    const ipma = IsoBoxes.find(data, iprp.body, iprp.end, iso_box.property_association) orelse
-        return false;
     const primary = heifItemId(data, pitm.body, pitm.body + iso_box.primary_item_id_offset) orelse
         return false;
-    // Entries in `ipma`: an item id, a count, then that many indexes.
-    const version = if (ipma.body < data.len) data[ipma.body] else return false;
-    const flags = int(u24, data, ipma.body + iso_box.ipma_flags_offset, .big) orelse return false;
+    // One `ipma` per version and flags may follow, an item in one of them
+    // only: the first that lists the primary item has its properties.
+    var boxes: IsoBoxes = .{ .data = data, .at = iprp.body, .end = iprp.end };
+    while (boxes.next()) |box| {
+        if (!std.mem.eql(u8, box.kind, iso_box.property_association)) continue;
+        if (ipmaTurnsQuarter(data, box, ipco, primary)) |turns| return turns;
+    }
+    return false;
+}
+
+/// Whether `ipma` gives item `primary` an `irot` of an odd number of
+/// quarters; null when it does not list the item.
+fn ipmaTurnsQuarter(data: []const u8, ipma: IsoBoxes.Box, ipco: IsoBoxes.Box, primary: u32) ?bool {
+    // Entries: an item id, a count, then that many indexes.
+    const version = if (ipma.body < data.len) data[ipma.body] else return null;
+    const flags = int(u24, data, ipma.body + iso_box.ipma_flags_offset, .big) orelse return null;
     const wide = flags & iso_box.ipma_wide_index_flag != 0;
     const index_bytes: usize = if (wide) 2 else 1;
     const entry_count = int(u32, data, ipma.body + iso_box.ipma_entry_count_offset, .big) orelse
-        return false;
+        return null;
     var at = ipma.body + iso_box.ipma_entries_offset;
     for (0..entry_count) |_| {
-        const item = heifItemIdOfVersion(data, version, at) orelse return false;
+        const item = heifItemIdOfVersion(data, version, at) orelse return null;
         at += if (version == 0) 2 else 4;
-        const association_count = if (at < ipma.end) data[at] else return false;
+        const association_count = if (at < ipma.end) data[at] else return null;
         at += 1;
         if (item != primary) {
             at += @as(usize, association_count) * index_bytes;
@@ -759,7 +770,7 @@ fn heifTurnsQuarter(data: []const u8) bool {
         }
         return false;
     }
-    return false;
+    return null;
 }
 
 /// The item id at `at` in a full box whose version byte is at `version_at`.
@@ -967,6 +978,17 @@ test "PNG, WebP, TIFF and HEIF turns are read as their decoders apply them (MYP-
         /// A half turn keeps the sides.
         const half_turned = file("\x02", "\x00\x00\x00\x00\x00\x00\x00\x01" ++
             "\x00\x01\x02\x81\x82");
+        /// Two `ipma`: the thumbnail's (8-bit indexes), then the primary
+        /// item's (16-bit, flag 1).
+        const second_ipma_turned = blk: {
+            const ipco = testIsoBox("ipco", ispe ++ testIsoBox("irot", "\x01"));
+            const thumbnail = testIsoBox("ipma", "\x00\x00\x00\x00\x00\x00\x00\x01" ++
+                "\x00\x02\x01\x81");
+            const primary = testIsoBox("ipma", "\x00\x00\x00\x01\x00\x00\x00\x01" ++
+                "\x00\x01\x02\x80\x01\x80\x02");
+            const iprp = testIsoBox("iprp", ipco ++ thumbnail ++ primary);
+            break :blk ftyp ++ testIsoBox("meta", "\x00\x00\x00\x00" ++ pitm ++ iprp);
+        };
     };
     try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.primary_turned));
     const heif_size = read(Heif.primary_turned).?;
@@ -974,6 +996,7 @@ test "PNG, WebP, TIFF and HEIF turns are read as their decoders apply them (MYP-
     try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.wide_turned));
     try testing.expectEqual(Turn.none, quarterTurn(Heif.thumbnail_turned));
     try testing.expectEqual(Turn.none, quarterTurn(Heif.half_turned));
+    try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.second_ipma_turned));
 }
 
 test "jpegSize handles maximum-length segments without overflowing u16" {

@@ -110,6 +110,20 @@ pub const Pixbuf = opaque {
         return @ptrCast(c.gdk_pixbuf_apply_embedded_orientation(@ptrCast(self)) orelse return null);
     }
 
+    /// Whether the decoder found an EXIF orientation that turns the image a
+    /// quarter (5 to 8): `applyEmbeddedOrientation` swaps its sides.
+    pub fn orientationSwapsSides(self: *Pixbuf) bool {
+        const option = c.gdk_pixbuf_get_option(@ptrCast(self), "orientation") orelse return false;
+        const orientation = std.mem.span(option);
+        if (orientation.len != 1) return false;
+        return orientation[0] >= '5' and orientation[0] <= '8';
+    }
+
+    /// Width and height, in pixels.
+    pub fn size(self: *Pixbuf) [2]c_int {
+        return .{ c.gdk_pixbuf_get_width(@ptrCast(self)), c.gdk_pixbuf_get_height(@ptrCast(self)) };
+    }
+
     pub fn unref(self: *Pixbuf) void {
         glib.object.unref(self);
     }
