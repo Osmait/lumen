@@ -182,6 +182,33 @@ pub fn adoptLegacy(cache: TextCache, doc: DocIn) bool {
     return false;
 }
 
+/// Gives `to` the text cached for `from`, the same file found under
+/// another path (its folder renamed): true when `to` has a text now. A text
+/// `to` has already is never replaced; `from`'s then goes with `from`
+/// (`dropStale`).
+pub fn adoptMoved(cache: TextCache, from: DocIn, to: DocIn) bool {
+    var from_buffer: paths.Buffer = undefined;
+    const from_path = cache.path(&from_buffer, from) orelse return false;
+    var to_buffer: paths.Buffer = undefined;
+    const to_path = cache.path(&to_buffer, to) orelse return false;
+    const result = linux.renameat2(
+        linux.AT.FDCWD,
+        from_path,
+        linux.AT.FDCWD,
+        to_path,
+        .{ .NOREPLACE = true },
+    );
+    switch (linux.errno(result)) {
+        .SUCCESS, .EXIST => return true,
+        // Never extracted, or deleted: extracted for `to`.
+        .NOENT => return false,
+        else => |errno| {
+            log.warn("renaming {s}: {t}", .{ from_path, errno });
+            return false;
+        },
+    }
+}
+
 /// Reads the cached text of `doc` into `text`, up to `content.extracted_bytes_max`
 /// bytes: `.none` when there is none (not extracted yet, or nothing to
 /// extract), `.unavailable` when it is there but could not be read (EMFILE,
@@ -342,6 +369,9 @@ pub const SweepOptions = struct {
 /// of memory, or deleted before they could be), half-written ones. A text
 /// cached under a name an older version used (`legacyName`) is renamed
 /// instead, not extracted again. Names starting with a dot are not texts.
+/// Nothing is touched when `index` is damaged: its file truncated under the
+/// mapping reads as zeros, no document looks extracted, and every text was
+/// deleted.
 pub fn sweep(
     cache: TextCache,
     gpa: std.mem.Allocator,
@@ -351,6 +381,8 @@ pub fn sweep(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const keep = namesKept(arena_state.allocator(), index) catch return;
+    // After reading the doc table: reading it is what finds the damage.
+    if (index.damaged()) return;
     var directory_buffer: paths.Buffer = undefined;
     const directory = std.mem.printSentinel(&directory_buffer, "{s}", .{cache.directory}, 0) catch
         return;
@@ -508,6 +540,62 @@ test "sweep renames a text named with the mtime in seconds instead of deleting i
     try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[0]));
     cache.sweep(testing.allocator, &index, .{ .delete = true });
     try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[0]));
+}
+
+test "sweep deletes nothing while the index file is truncated under its mapping" {
+    // MYP-694: `cp`/`rsync --inplace` over content.idx during a long
+    // extraction. The doc table then read as zeros: no live extracted
+    // document, and every cached text was deleted.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var cache_dir = try sys.TestDir.init();
+    defer cache_dir.deinit();
+    var cache: TextCache = try .init(gpa, cache_dir.absolute);
+    defer cache.deinit(gpa);
+    // Enough documents for the doc table to run past the first page.
+    const docs_count = 2000;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try arena.alloc(DocIn, docs_count);
+    for (docs, 0..) |*doc, i| doc.* = .{
+        .path = try std.fmt.allocPrint(arena, "/home/u/doc{d:0>4}.pdf", .{i}),
+        .mtime = 1_700_000_000_000_000_000 + @as(i64, @intCast(i)),
+        .size = 100,
+        .source = .extracted,
+    };
+    const pool = try @import("Pool.zig").create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const NoText = struct {
+        fn read(
+            _: *anyopaque,
+            _: DocIn,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!content.ReadOutcome {
+            return .none;
+        }
+    };
+    var context: u8 = 0;
+    const reader: content.TextReader = .{ .read = NoText.read, .context = &context };
+    var built = try content.build(gpa, pool, docs, reader, null);
+    defer built.deinit(gpa);
+    var index_path_buffer: paths.Buffer = undefined;
+    const index_path = try cache_dir.path(&index_path_buffer, "content.idx");
+    try built.save(index_path);
+    var mapped = try Index.open(index_path);
+    defer mapped.deinit(gpa);
+    try testing.expect(mapped.bytes.len > 4096);
+    var path_buffer: paths.Buffer = undefined;
+    for ([_]usize{ 0, docs_count - 1 }) |i| {
+        try sys.writeFile(cache.path(&path_buffer, docs[i]).?, "pdf words");
+    }
+
+    try sys.writeFile(index_path, built.bytes[0..4096]);
+    cache.sweep(gpa, &mapped, .{ .delete = true });
+    try testing.expect(mapped.damaged());
+    try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[0]));
+    try testing.expectEqual(@as(u64, "pdf words".len), cache.size(docs[docs_count - 1]));
 }
 
 test "read: a cached text that cannot be read is unavailable, not empty" {
