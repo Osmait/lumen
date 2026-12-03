@@ -194,8 +194,9 @@ settings_stamp: settings_mod.Stamp = .none,
 /// watcher).
 on_settings_changed: ?*const fn () void = null,
 appearance: config.Appearance = .{},
-/// A style was chosen: its lumen.set applies when its registry arrives.
-style_defaults_pending: bool = false,
+/// The style chosen last, whose lumen.set applies when a registry loaded
+/// with it arrives (`ext_view.styleDefaults`); empty when none is due.
+style_defaults_pending: ExtHost.Registry.StyleName = .{},
 /// ~/.config/lumen/icons as last read (row_look.renamed points into it).
 icon_arena: ?std.heap.ArenaAllocator = null,
 icon_dir_stamp: os.Stamp = .none,
@@ -286,6 +287,22 @@ const Navigation = struct {
         ext_command: ExtHost.CommandIndex = .gone,
         form_command: ExtHost.CommandIndex = .gone,
         prefs_ext: core.FixedStr(extension_id_bytes_max) = .{},
+        /// What an input view edited, put back on the way back to it.
+        /// Going back used whatever was edited last: a secret typed for
+        /// one preference showed in clear as another's value, and was
+        /// saved there (MYP-701).
+        input: Edited = .{ .pref = .gone },
+        /// What a choose view listed values for, put back the same way.
+        choosing: Chosen = .none,
+    };
+
+    /// What a view needs, besides its row and query, to show again.
+    const State = struct {
+        ext_command: ExtHost.CommandIndex = .gone,
+        form_command: ExtHost.CommandIndex = .gone,
+        prefs_ext: []const u8 = "",
+        input: Edited = .{ .pref = .gone },
+        choosing: Chosen = .none,
     };
 
     fn push(
@@ -293,9 +310,7 @@ const Navigation = struct {
         view: View,
         selected_key: []const u8,
         query_text: []const u8,
-        ext_command: ExtHost.CommandIndex,
-        form_command: ExtHost.CommandIndex,
-        prefs_ext: []const u8,
+        state: State,
     ) void {
         assert(navigation.count <= capacity);
         if (navigation.count == capacity) {
@@ -311,13 +326,15 @@ const Navigation = struct {
             .view = view,
             .key = .{},
             .query = .{},
-            .ext_command = ext_command,
-            .form_command = form_command,
+            .ext_command = state.ext_command,
+            .form_command = state.form_command,
             .prefs_ext = .{},
+            .input = state.input,
+            .choosing = state.choosing,
         };
         entry.key.set(selected_key);
         entry.query.set(query_text);
-        entry.prefs_ext.set(prefs_ext);
+        entry.prefs_ext.set(state.prefs_ext);
         navigation.count += 1;
         assert(navigation.count <= capacity);
     }
@@ -331,23 +348,34 @@ const Navigation = struct {
 
     /// The newest view that can still show. A command, form, preference or
     /// extension an extension reload took away (`ext_view.remap` marks it
-    /// `.gone` or clears `prefs_ext`) is passed over (MYP-617, MYP-654).
-    fn popLive(navigation: *Navigation, input: Edited, choosing: Choosing) ?Entry {
+    /// `.gone` or clears `prefs_ext`) is passed over (MYP-617, MYP-654), and
+    /// so are Open With for a file other than the one `choosing` now, and
+    /// dmenu views.
+    fn popLive(navigation: *Navigation, choosing: Choosing) ?Entry {
         while (navigation.pop()) |entry| {
             const gone = switch (entry.view) {
                 .ext => entry.ext_command == .gone,
                 .form => entry.form_command == .gone,
                 .prefs => entry.prefs_ext.len == 0,
-                .input => switch (input) {
+                .input => switch (entry.input) {
                     .pref => |pref_index| pref_index == .gone,
-                    .field => |field_index| field_index == .gone,
+                    .field => |field_index| field_index == .gone or
+                        entry.form_command == .gone,
                 },
-                .choose => switch (choosing) {
+                .choose => switch (entry.choosing) {
                     .none => true,
                     .pref => |pref_index| pref_index == .gone,
-                    .field => |field_index| field_index == .gone,
-                    .setting, .kind, .file => false,
+                    .field => |field_index| field_index == .gone or
+                        entry.form_command == .gone,
+                    // The entry does not own the path to choose for it
+                    // again.
+                    .file => !std.meta.eql(Chosen.of(choosing), entry.choosing),
+                    .setting, .kind => false,
                 },
+                // Leaving a dmenu view answered its script: the session is
+                // over, and its view came back as an empty list that only
+                // Esc left (MYP-703).
+                .dmenu => true,
                 else => false,
             };
             if (!gone) return entry;
@@ -357,6 +385,41 @@ const Navigation = struct {
 
     fn clear(navigation: *Navigation) void {
         navigation.count = 0;
+    }
+};
+
+/// What the choose view lists values for (`Choosing`), kept without owning
+/// anything: a file by a hash of its path.
+pub const Chosen = union(enum) {
+    none,
+    setting: settings_mod.Choice,
+    kind: Kind,
+    file: u64,
+    pref: ExtHost.PreferenceIndex,
+    field: ExtHost.FieldIndex,
+
+    pub fn of(choosing: Choosing) Chosen {
+        return switch (choosing) {
+            .none => .none,
+            .setting => |choice| .{ .setting = choice },
+            .kind => |kind| .{ .kind = kind },
+            .file => |file| .{ .file = std.hash.Wyhash.hash(0, file.path) },
+            .pref => |pref_index| .{ .pref = pref_index },
+            .field => |field_index| .{ .field = field_index },
+        };
+    }
+
+    /// What to choose for again; null for a file, which `Chosen` does not
+    /// hold.
+    pub fn restored(chosen: Chosen) ?Choosing {
+        return switch (chosen) {
+            .none => .none,
+            .setting => |choice| .{ .setting = choice },
+            .kind => |kind| .{ .kind = kind },
+            .file => null,
+            .pref => |pref_index| .{ .pref = pref_index },
+            .field => |field_index| .{ .field = field_index },
+        };
     }
 };
 
@@ -650,25 +713,32 @@ fn resolveShowView(self: *Ui, view: View) View {
 /// setting `ext_command`, `form_command` or `prefs_ext` (MYP-439).
 pub fn rememberView(self: *Ui) void {
     const selected_key = if (self.selectedItem()) |item| item.key else "";
-    self.navigation.push(
-        self.view,
-        selected_key,
-        self.query(),
-        self.ext_command,
-        self.form_command,
-        self.prefs_ext.slice(),
-    );
+    self.navigation.push(self.view, selected_key, self.query(), .{
+        .ext_command = self.ext_command,
+        .form_command = self.form_command,
+        .prefs_ext = self.prefs_ext.slice(),
+        .input = self.input,
+        .choosing = .of(self.choosing),
+    });
 }
 
 /// Back to the previous view, on the row and query it was left from.
 pub fn goBack(self: *Ui) void {
-    const entry = self.navigation.popLive(self.input, self.choosing) orelse return self.setView(.root);
+    const entry = self.navigation.popLive(self.choosing) orelse return self.setView(.root);
     // The values belong to the form left: any return to another form starts over.
     const form_changed = entry.form_command != self.form_command;
     self.ext_command = entry.ext_command;
     self.form_command = entry.form_command;
     self.prefs_ext = entry.prefs_ext;
     if (form_changed) form_view.reset(self);
+    switch (entry.view) {
+        .input => self.input = entry.input,
+        // A file is still the one chosen for (`popLive`).
+        .choose => if (entry.choosing.restored()) |choosing| {
+            choose_view.setChoosing(self, choosing);
+        },
+        else => {},
+    }
     self.reselect = entry.key;
     self.setViewWithQuery(entry.view, entry.query.slice());
 }
@@ -1025,7 +1095,7 @@ pub fn perform(self: *Ui, operation: item_mod.Operation) void {
         .setting => |setting_action| {
             settings_view.performSetting(self, setting_action.setting, setting_action.operation);
         },
-        .choose_app => |path| choose_view.chooseAppFor(self, path),
+        .choose_app => |file| choose_view.chooseAppFor(self, file.path, file.entry),
         .failed => |message| self.showFailure(message),
     }
 }
@@ -1119,9 +1189,11 @@ test "Navigation forgets the oldest view when it is full" {
             view,
             try std.fmt.bufPrint(&key_buffer, "row{d}", .{i}),
             try std.fmt.bufPrint(&query_buffer, "q{d}", .{i}),
-            .from(i),
-            .from(i + 1),
-            try std.fmt.bufPrint(&ext_buffer, "ext{d}", .{i}),
+            .{
+                .ext_command = .from(i),
+                .form_command = .from(i + 1),
+                .prefs_ext = try std.fmt.bufPrint(&ext_buffer, "ext{d}", .{i}),
+            },
         );
     }
     try std.testing.expectEqual(Navigation.capacity, navigation.count);
@@ -1153,28 +1225,55 @@ test "Navigation forgets the oldest view when it is full" {
 
 test "going back passes over stale commands, forms, prefs, inputs and choices" {
     var navigation: Navigation = .{};
-    navigation.push(.root, "", "", .gone, .gone, "");
-    navigation.push(.prefs, "p", "kept-pref", .gone, .gone, "notes");
-    navigation.push(.ext, "row", "kept", .from(3), .gone, "");
-    navigation.push(.prefs, "", "", .gone, .gone, "");
-    navigation.push(.input, "", "", .gone, .gone, "");
-    navigation.push(.choose, "", "", .gone, .gone, "");
-    navigation.push(.form, "", "", .from(3), .gone, "");
-    navigation.push(.ext, "", "", .gone, .gone, "");
-    const input: Edited = .{ .pref = .gone };
-    const choosing: Choosing = .none;
-    const ext_entry = navigation.popLive(input, choosing).?;
+    navigation.push(.root, "", "", .{});
+    navigation.push(.prefs, "p", "kept-pref", .{ .prefs_ext = "notes" });
+    navigation.push(.ext, "row", "kept", .{ .ext_command = .from(3) });
+    navigation.push(.input, "", "", .{ .input = .{ .pref = .gone } });
+    navigation.push(.input, "", "", .{ .input = .{ .field = .from(0) } });
+    navigation.push(.choose, "", "", .{ .choosing = .{ .pref = .gone } });
+    navigation.push(.form, "", "", .{ .ext_command = .from(3) });
+    navigation.push(.ext, "", "", .{});
+    const ext_entry = navigation.popLive(.none).?;
     try std.testing.expectEqual(View.ext, ext_entry.view);
     try std.testing.expectEqual(ExtHost.CommandIndex.from(3), ext_entry.ext_command);
     try std.testing.expectEqualStrings("kept", ext_entry.query.slice());
-    const prefs_entry = navigation.popLive(input, choosing).?;
+    const prefs_entry = navigation.popLive(.none).?;
     try std.testing.expectEqual(View.prefs, prefs_entry.view);
     try std.testing.expectEqualStrings("notes", prefs_entry.prefs_ext.slice());
-    try std.testing.expectEqual(View.root, navigation.popLive(input, choosing).?.view);
-    try std.testing.expect(navigation.popLive(input, choosing) == null);
+    try std.testing.expectEqual(View.root, navigation.popLive(.none).?.view);
+    try std.testing.expect(navigation.popLive(.none) == null);
     // Only gone entries left: nothing to go back to (the caller opens root).
-    navigation.push(.form, "", "", .gone, .gone, "");
-    try std.testing.expect(navigation.popLive(input, choosing) == null);
+    navigation.push(.form, "", "", .{});
+    try std.testing.expect(navigation.popLive(.none) == null);
+}
+
+test "going back restores what an input or choose view was for (MYP-701, MYP-703)" {
+    var navigation: Navigation = .{};
+    navigation.push(.root, "", "", .{});
+    navigation.push(.input, "", "s3cr3t", .{ .input = .{ .pref = .from(1) } });
+    navigation.push(.choose, "", "", .{ .choosing = .{ .setting = .width } });
+    navigation.push(.dmenu, "", "", .{});
+    var path = "/home/user/notes.md".*;
+    var mime = "text/markdown".*;
+    const file: Choosing = .{ .file = .{ .path = &path, .mime = &mime } };
+    navigation.push(.choose, "", "", .{ .choosing = .of(file) });
+    navigation.push(.choose, "", "", .{ .choosing = .of(file) });
+
+    // Open With for the file chosen now comes back; for another, it does not.
+    try std.testing.expectEqual(View.choose, navigation.popLive(file).?.view);
+    var other_path = "/home/user/other.md".*;
+    const other: Choosing = .{ .file = .{ .path = &other_path, .mime = &mime } };
+    // A dmenu view is over once left.
+    const choose_entry = navigation.popLive(other).?;
+    try std.testing.expectEqual(View.choose, choose_entry.view);
+    try std.testing.expectEqual(Choosing{ .setting = .width }, choose_entry.choosing.restored().?);
+    // The input view edits the preference it was left on, whatever is
+    // edited now.
+    const input_entry = navigation.popLive(.none).?;
+    try std.testing.expectEqual(View.input, input_entry.view);
+    try std.testing.expectEqual(Edited{ .pref = .from(1) }, input_entry.input);
+    try std.testing.expectEqualStrings("s3cr3t", input_entry.query.slice());
+    try std.testing.expectEqual(View.root, navigation.popLive(.none).?.view);
 }
 
 test "resolveShowView protects uninitialized internal subviews and defaults indices to gone" {

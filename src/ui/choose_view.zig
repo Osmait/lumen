@@ -514,40 +514,57 @@ pub const OpenWithChoice = enum { once, as_default };
 pub fn openWith(ui: *Ui, id: [:0]const u8, choice: OpenWithChoice) void {
     if (ui.choosing != .file) return;
     const file = ui.choosing.file;
-    if (choice == .as_default) {
-        const name = std.Io.Dir.path.basename(file.path);
-        var extension_bytes: [16]u8 = undefined;
-        const key: []const u8 = if (core.file_kind.of(file.mime, name, .file)) |kind|
-            @tagName(kind)
-        else
-            core.file_kind.extensionKey(&extension_bytes, name);
-        if (key.len > 0) {
-            if (ui.settings.setOpenWith(key, id)) {
-                if (config.saveSettingsPatch(
-                    ui,
-                    .{ .open_with = .{ .key = key, .value = id } },
-                )) |message| {
-                    return ui.showFailure(message);
-                }
-            } else |err| {
-                log.warn("default app for {s}: {t}", .{ key, err });
-                return ui.showFailure("Could not save the settings");
-            }
-        }
-    }
+    // The file opens even when the app could not be saved as its default:
+    // a settings.conf that could not be written lost what was asked first
+    // (MYP-688).
+    const save_failure = if (choice == .as_default)
+        saveDefaultApp(ui, file.path, file.mime, id)
+    else
+        null;
     if (!run.openWith(file.path, id)) return ui.showFailure("Could not open it");
+    // The window stays to say what was not saved.
+    if (save_failure) |message| return ui.showFailure(message);
     ui.hide();
 }
 
-/// Open With for a file from the files or contents view.
-pub fn chooseAppFor(ui: *Ui, path: [:0]const u8) void {
-    const guessed = glib.gio.guessContentType(path);
+/// Saves app `id` as the default for the kind of the file at `path` (or
+/// its extension). Null when saved, or when there is nothing to save it
+/// for; else what failed, to show.
+fn saveDefaultApp(ui: *Ui, path: []const u8, mime: []const u8, id: [:0]const u8) ?[:0]const u8 {
+    var extension_bytes: [16]u8 = undefined;
+    const key = defaultAppKey(&extension_bytes, mime, std.Io.Dir.path.basename(path));
+    if (key.len == 0) return null;
+    ui.settings.setOpenWith(key, id) catch |err| {
+        log.warn("default app for {s}: {t}", .{ key, err });
+        return "Could not save the settings";
+    };
+    return config.saveSettingsPatch(ui, .{ .open_with = .{ .key = key, .value = id } });
+}
+
+/// The `[open-with]` key a default app for a file named `name` of type
+/// `mime` is saved under: its kind ("text"), else its extension (".log",
+/// in `extension_buffer`); empty when it has neither.
+fn defaultAppKey(extension_buffer: []u8, mime: []const u8, name: []const u8) []const u8 {
+    if (core.file_kind.of(mime, name, .file)) |kind| return @tagName(kind);
+    return core.file_kind.extensionKey(extension_buffer, name);
+}
+
+/// The type Open With lists apps for: a folder's own, whatever its name
+/// (`guessed` is the type its name suggests, null when none).
+fn openWithMime(entry: core.file_kind.Entry, guessed: ?[]const u8) []const u8 {
+    // A folder's name says nothing of what it holds: "chart.js" was taken
+    // for a script, its Recommended apps were editors, and Always Use made
+    // the file manager the default for text (MYP-717).
+    if (entry == .folder) return core.file_kind.Kind.folder.sampleMime();
+    return guessed orelse labels.mime_unknown;
+}
+
+/// Open With for a file or folder from the files or contents view.
+pub fn chooseAppFor(ui: *Ui, path: [:0]const u8, entry: core.file_kind.Entry) void {
+    const guessed = if (entry == .file) glib.gio.guessContentType(path) else null;
     defer if (guessed) |guessed_type| guessed_type.deinit();
-    const mime = ui.gpa.dupeSentinel(
-        u8,
-        if (guessed) |guessed_type| guessed_type.slice() else labels.mime_unknown,
-        0,
-    ) catch return;
+    const guessed_text = if (guessed) |guessed_type| guessed_type.slice() else null;
+    const mime = ui.gpa.dupeSentinel(u8, openWithMime(entry, guessed_text), 0) catch return;
     const owned = ui.gpa.dupeSentinel(u8, path, 0) catch {
         ui.gpa.free(mime);
         return;
@@ -570,4 +587,22 @@ test "every listed choice is a value Settings accepts" {
             try std.testing.expect(settings.setChoice(choice, option.value));
         }
     }
+}
+
+test "Open With on a folder lists and saves for Folders, whatever its name (MYP-717)" {
+    var extension_bytes: [16]u8 = undefined;
+    for ([_][]const u8{ "chart.js", "conf.d", "Photos.jpg", "site.html", "Projects" }) |name| {
+        const mime = openWithMime(.folder, "text/javascript");
+        try std.testing.expectEqualStrings("inode/directory", mime);
+        try std.testing.expectEqualStrings("folder", defaultAppKey(&extension_bytes, mime, name));
+    }
+    // Files still go by their type, then their extension.
+    try std.testing.expectEqualStrings("text/javascript", openWithMime(.file, "text/javascript"));
+    try std.testing.expectEqualStrings(labels.mime_unknown, openWithMime(.file, null));
+    const image_key = defaultAppKey(&extension_bytes, "image/jpeg", "a.jpg");
+    try std.testing.expectEqualStrings("image", image_key);
+    try std.testing.expectEqualStrings(
+        ".xyz",
+        defaultAppKey(&extension_bytes, labels.mime_unknown, "notes.xyz"),
+    );
 }
