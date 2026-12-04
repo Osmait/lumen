@@ -180,9 +180,12 @@ pub extern fn gdk_display_translate_key(
     consumed: ?*GdkModifierType,
 ) gboolean;
 
+pub const GTK_ALIGN_FILL: c_int = 0;
 pub const GTK_ALIGN_START: c_int = 1;
 pub const GTK_ALIGN_END: c_int = 2;
 pub const GTK_ALIGN_CENTER: c_int = 3;
+pub const GTK_ALIGN_BASELINE_FILL: c_int = 4;
+pub const GTK_ALIGN_BASELINE_CENTER: c_int = 5;
 pub const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 pub const GTK_ORIENTATION_VERTICAL: c_int = 1;
 pub const GTK_PHASE_CAPTURE: c_int = 1;
@@ -209,21 +212,6 @@ pub const PANGO_WRAP_WORD_CHAR: c_int = 2;
 pub const SIGHUP: c_int = 1;
 pub const SIGINT: c_int = 2;
 pub const SIGTERM: c_int = 15;
-pub const PR_SET_PDEATHSIG: c_int = 1;
-
-/// glibc's locale categories.
-pub const LC_NUMERIC: c_int = 1;
-pub const LC_ALL: c_int = 6;
-
-// ------------------------------------------------------------------ libc
-
-/// struct lconv, only its first field (the rest is never read).
-pub const lconv = extern struct { decimal_point: [*:0]const u8 };
-pub extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
-pub extern fn localeconv() *const lconv;
-pub extern fn kill(pid: c_int, signal: c_int) c_int;
-pub extern fn prctl(option: c_int, ...) c_int;
-pub extern fn read(fd: c_int, buffer: *anyopaque, count: usize) isize;
 
 // ------------------------------------------------------------------ glib
 
@@ -362,6 +350,9 @@ pub extern fn g_app_info_launch_uris(
 pub extern fn g_desktop_app_info_new(desktop_id: [*:0]const u8) ?*GDesktopAppInfo;
 pub extern fn g_desktop_app_info_get_type() GType;
 pub extern fn g_type_check_instance_is_a(instance: *anyopaque, iface_type: GType) gboolean;
+pub extern fn g_type_class_ref(class_type: GType) *anyopaque;
+pub extern fn g_type_class_unref(class: *anyopaque) void;
+pub extern fn g_object_class_find_property(class: *anyopaque, name: [*:0]const u8) ?*anyopaque;
 pub extern fn g_settings_schema_source_get_default() ?*GSettingsSchemaSource;
 pub extern fn g_settings_schema_source_lookup(
     source: *GSettingsSchemaSource,
@@ -746,6 +737,7 @@ pub const GdkPixbuf = opaque {};
 pub extern fn gtk_flow_box_new() *GtkWidget;
 pub extern fn gtk_flow_box_append(box: *GtkFlowBox, child: *GtkWidget) void;
 pub extern fn gtk_flow_box_remove_all(box: *GtkFlowBox) void;
+pub extern fn gtk_flow_box_remove(box: *GtkFlowBox, widget: *GtkWidget) void;
 pub extern fn gtk_flow_box_get_child_at_index(box: *GtkFlowBox, index: c_int) ?*GtkFlowBoxChild;
 pub extern fn gtk_flow_box_select_child(box: *GtkFlowBox, child: *GtkFlowBoxChild) void;
 pub extern fn gtk_flow_box_unselect_all(box: *GtkFlowBox) void;
@@ -872,6 +864,8 @@ pub extern fn gtk_box_reorder_child_after(
 pub extern fn gtk_box_set_spacing(box: *GtkBox, spacing: c_int) void;
 pub const GtkSettings = opaque {};
 pub extern fn gtk_settings_get_default() ?*GtkSettings;
+pub extern fn gtk_settings_get_type() GType;
+pub extern fn gtk_get_minor_version() c_uint;
 pub extern fn g_get_system_data_dirs() [*:null]const ?[*:0]const u8;
 pub extern fn gtk_settings_reset_property(settings: *GtkSettings, name: [*:0]const u8) void;
 pub extern fn g_object_set(object: *anyopaque, first: [*:0]const u8, ...) void;
@@ -942,7 +936,6 @@ pub extern fn g_task_return_pointer(
     destroy: ?GDestroyNotify,
 ) void;
 pub extern fn g_task_propagate_pointer(task: *GTask, err: ?*?*GError) ?*anyopaque;
-pub extern fn gdk_texture_new_from_filename(path: [*:0]const u8, err: ?*?*GError) ?*GdkTexture;
 pub extern fn gtk_picture_set_paintable(picture: *GtkPicture, paintable: ?*anyopaque) void;
 
 // ------------------------------------- pictures decoded from bytes (widgets.zig)
@@ -961,6 +954,9 @@ pub extern fn gdk_pixbuf_new_from_stream_at_scale(
     err: ?*?*GError,
 ) ?*GdkPixbuf;
 pub extern fn gdk_pixbuf_apply_embedded_orientation(src: *GdkPixbuf) ?*GdkPixbuf;
+pub extern fn gdk_pixbuf_get_option(pixbuf: *GdkPixbuf, key: [*:0]const u8) ?[*:0]const u8;
+pub extern fn gdk_pixbuf_get_width(pixbuf: *const GdkPixbuf) c_int;
+pub extern fn gdk_pixbuf_get_height(pixbuf: *const GdkPixbuf) c_int;
 pub extern fn gtk_box_remove(box: *GtkBox, child: *GtkWidget) void;
 pub extern fn gtk_box_prepend(box: *GtkBox, child: *GtkWidget) void;
 pub extern fn gtk_widget_get_parent(widget: *GtkWidget) ?*GtkWidget;

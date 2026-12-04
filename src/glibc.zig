@@ -1,5 +1,6 @@
-//! glibc/libc allocator tuning, heap statistics, trimming and path canonicalization.
-//! Kept out of `src/os` so the static `lumen` client stays completely libc-free.
+//! glibc/libc allocator tuning, heap statistics, trimming, path canonicalization
+//! and the locale. Kept out of `src/os` so the static `lumen` client stays
+//! completely libc-free, and out of `c` (GLib/GTK bindings only).
 
 const std = @import("std");
 
@@ -49,9 +50,40 @@ pub fn heapStats() HeapStats {
     };
 }
 
+/// glibc's locale categories.
+const LC_NUMERIC: c_int = 1;
+const LC_ALL: c_int = 6;
+
+/// struct lconv, only its first field (the rest is never read).
+const Lconv = extern struct { decimal_point: [*:0]const u8 };
+extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
+extern fn localeconv() *const Lconv;
+
+/// Formats and reads numbers as the C locale does, whatever the rest is.
+/// Not thread-safe (setlocale): call it before other threads format numbers.
+pub fn setNumericLocaleC() void {
+    _ = setlocale(LC_NUMERIC, "C");
+}
+
+/// Switches every locale category to `name`; false when it is not installed.
+/// Not thread-safe (setlocale).
+pub fn setAllLocale(name: [*:0]const u8) bool {
+    return setlocale(LC_ALL, name) != null;
+}
+
+/// The current numeric locale's decimal point (its first byte).
+pub fn decimalPoint() u8 {
+    return localeconv().decimal_point[0];
+}
+
 pub fn realpath(path: [:0]const u8, buffer: *[path_max:0]u8) ?[:0]const u8 {
     const resolved = std.c.realpath(path, buffer) orelse return null;
     return std.mem.span(resolved);
+}
+
+test "setNumericLocaleC keeps '.' as decimal point" {
+    setNumericLocaleC();
+    try std.testing.expectEqual(@as(u8, '.'), decimalPoint());
 }
 
 test "trimHeap, heapStats and realpath work against glibc" {

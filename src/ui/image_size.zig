@@ -41,6 +41,13 @@ const png = struct {
     const width_offset = 16;
     const height_offset = 20;
     const header_bytes = 24;
+    /// A chunk: its data's length, its type, the data, then a CRC.
+    const chunk_type_offset = 4;
+    const chunk_header_bytes = 8;
+    const chunk_crc_bytes = 4;
+    /// EXIF's TIFF header and directories, without APP1's "Exif" prefix.
+    const exif_type = "eXIf";
+    const end_type = "IEND";
 };
 
 const bmp = struct {
@@ -70,6 +77,11 @@ const riff = struct {
     /// The first chunk's type (VP8, VP8L or VP8X) follows the form.
     const chunk_type_offset = 12;
     const chunk_type_bytes = 4;
+    /// A chunk: its type, its data's little-endian length, the data, then a
+    /// pad byte when the length is odd.
+    const chunk_header_bytes = 8;
+    /// EXIF's TIFF header and directories, without APP1's "Exif" prefix.
+    const exif_chunk = "EXIF";
 };
 
 /// ISO base media (HEIF, AVIF): a box's size, then its type.
@@ -101,12 +113,30 @@ const iso_box = struct {
     const item_properties = "iprp";
     const property_container = "ipco";
     const spatial_extent = "ispe";
+    /// The primary item (`pitm`, a full box): its id, 16-bit in version 0.
+    const primary_item = "pitm";
+    const primary_item_id_offset = 4;
+    /// Which properties each item has (`ipma`, a full box): an entry count,
+    /// then per item its id (16-bit in version 0), an association count
+    /// and the associations, 1-based indexes into `ipco` (15 bits of 16
+    /// when flag 1 is set, else 7 bits of 8).
+    const property_association = "ipma";
+    const ipma_flags_offset = 1;
+    const ipma_entry_count_offset = 4;
+    const ipma_entries_offset = 8;
+    const ipma_wide_index_flag = 1;
+    const ipma_wide_index_mask = 0x7fff;
+    const ipma_index_mask = 0x7f;
+    /// `irot`: one byte, its low two bits a turn anticlockwise in quarters.
+    const rotation = "irot";
+    const rotation_angle_mask = 3;
     /// Boxes nest at most this deep before `ispe` (meta, iprp, ipco): a
     /// deeper file is cut short, not followed.
     const depth_max = 4;
 };
 
-fn formatOf(data: []const u8) ?Format {
+/// The format `data` starts as, from its first bytes alone (at most 12).
+pub fn formatOf(data: []const u8) ?Format {
     const starts = std.mem.startsWith;
     if (starts(u8, data, png.signature)) return .png;
     if (starts(u8, data, jpeg.start_of_image)) return .jpeg;
@@ -287,21 +317,82 @@ const JpegSegments = struct {
     }
 };
 
-/// Whether a JPEG's EXIF orientation (5 to 8) turns it a quarter: shown
-/// upright, its width and height swap. The decoder leaves the pixels as
-/// stored (MYP-553).
-pub fn swapsSides(data: []const u8) bool {
-    if (!std.mem.startsWith(u8, data, jpeg.start_of_image)) return false;
+/// Whether an image is shown turned a quarter from the size `read` gives,
+/// its width and height swapped, and where the decoder turns it.
+pub const Turn = enum {
+    none,
+    /// An EXIF orientation of 5 to 8 (JPEG, PNG `eXIf`, WebP `EXIF`, TIFF):
+    /// gdk-pixbuf decodes and scales the pixels as stored and the caller
+    /// turns them after (MYP-553, MYP-720).
+    after_scaling,
+    /// HEIF/AVIF `irot` of a quarter on the primary image: the decoder turns
+    /// it before it scales, so the size to scale is the turned one
+    /// (MYP-720).
+    before_scaling,
+};
+
+/// The quarter turn `data`'s metadata asks for, as its decoder applies it.
+/// Formats without one (GIF, BMP, QOI) are shown as stored.
+pub fn quarterTurn(data: []const u8) Turn {
+    const format = formatOf(data) orelse return .none;
+    const orientation: ?u16 = switch (format) {
+        .jpeg => jpegOrientation(data),
+        .png => pngOrientation(data),
+        .webp => webpOrientation(data),
+        .tiff => exifOrientation(data),
+        .heif => return if (heifTurnsQuarter(data)) .before_scaling else .none,
+        .gif, .bmp, .qoi => null,
+    };
+    const swapped = if (orientation) |value|
+        value >= exif.orientation_swapped_first and value <= exif.orientation_swapped_last
+    else
+        false;
+    return if (swapped) .after_scaling else .none;
+}
+
+/// The orientation in a JPEG's EXIF (APP1 before the frame header), or null.
+fn jpegOrientation(data: []const u8) ?u16 {
     var segments: JpegSegments = .{ .data = data };
     while (segments.next()) |segment| {
-        if (isJpegFrame(segment.marker)) return false;
+        if (isJpegFrame(segment.marker)) return null;
         if (segment.marker != jpeg.app1) continue;
         if (!std.mem.startsWith(u8, segment.body, exif.signature)) continue;
-        const orientation = exifOrientation(segment.body[exif.signature.len..]) orelse return false;
-        return orientation >= exif.orientation_swapped_first and
-            orientation <= exif.orientation_swapped_last;
+        return exifOrientation(segment.body[exif.signature.len..]);
     }
-    return false;
+    return null;
+}
+
+/// The orientation in a PNG's `eXIf` chunk, wherever it is: the decoder
+/// takes one after the image data too.
+fn pngOrientation(data: []const u8) ?u16 {
+    var at: usize = png.signature.len;
+    while (true) {
+        const length = int(u32, data, at, .big) orelse return null;
+        const body_at = at + png.chunk_header_bytes;
+        if (body_at > data.len or length > data.len - body_at) return null;
+        const kind = data[at + png.chunk_type_offset .. body_at];
+        if (std.mem.eql(u8, kind, png.exif_type)) {
+            return exifOrientation(data[body_at..][0..length]);
+        }
+        if (std.mem.eql(u8, kind, png.end_type)) return null;
+        at = body_at + length + png.chunk_crc_bytes;
+    }
+}
+
+/// The orientation in a WebP's `EXIF` chunk. The decoder takes it whether
+/// or not VP8X's flags say it is there.
+fn webpOrientation(data: []const u8) ?u16 {
+    var at: usize = riff.chunk_type_offset;
+    while (true) {
+        const length = int(u32, data, at + riff.chunk_type_bytes, .little) orelse return null;
+        const body_at = at + riff.chunk_header_bytes;
+        if (length > data.len - body_at) return null;
+        const kind = data[at..][0..riff.chunk_type_bytes];
+        if (std.mem.eql(u8, kind, riff.exif_chunk)) {
+            return exifOrientation(data[body_at..][0..length]);
+        }
+        at = body_at + length + (length & 1);
+    }
 }
 
 const exif = struct {
@@ -562,36 +653,156 @@ fn heifSize(data: []const u8) Size {
 /// each `ispe` found in them.
 fn heifSizes(data: []const u8, from: usize, end: usize, depth: u8, size: *Size) void {
     if (depth > iso_box.depth_max) return;
-    var at = from;
-    while (at + iso_box.header_bytes <= end) {
-        var box_bytes: u64 = int(u32, data, at, .big) orelse return;
-        var header_bytes: usize = iso_box.header_bytes;
-        if (box_bytes == iso_box.large_size_marker) {
-            box_bytes = int(u64, data, at + iso_box.header_bytes, .big) orelse return;
-            header_bytes = iso_box.large_header_bytes;
-        } else if (box_bytes == iso_box.to_end_marker) {
-            box_bytes = end - at;
-        }
-        if (box_bytes < header_bytes or box_bytes > end - at) return;
-        const kind = data[at + iso_box.type_offset .. at + iso_box.header_bytes];
-        const body = at + header_bytes;
-        const next = at + @as(usize, @intCast(box_bytes));
-        const container = std.mem.eql(u8, kind, iso_box.item_properties) or
-            std.mem.eql(u8, kind, iso_box.property_container);
-        const spatial_extent = std.mem.eql(u8, kind, iso_box.spatial_extent) and
-            next >= body + iso_box.ispe_bytes;
-        if (std.mem.eql(u8, kind, iso_box.meta)) {
-            heifSizes(data, body + iso_box.full_box_bytes, next, depth + 1, size);
+    var boxes: IsoBoxes = .{ .data = data, .at = from, .end = end };
+    while (boxes.next()) |box| {
+        const container = std.mem.eql(u8, box.kind, iso_box.item_properties) or
+            std.mem.eql(u8, box.kind, iso_box.property_container);
+        const spatial_extent = std.mem.eql(u8, box.kind, iso_box.spatial_extent) and
+            box.end >= box.body + iso_box.ispe_bytes;
+        if (std.mem.eql(u8, box.kind, iso_box.meta)) {
+            heifSizes(data, box.body + iso_box.full_box_bytes, box.end, depth + 1, size);
         } else if (container) {
-            heifSizes(data, body, next, depth + 1, size);
+            heifSizes(data, box.body, box.end, depth + 1, size);
         } else if (spatial_extent) {
-            const width = int(u32, data, body + iso_box.ispe_width_offset, .big).?;
-            const height = int(u32, data, body + iso_box.ispe_height_offset, .big).?;
+            const width = int(u32, data, box.body + iso_box.ispe_width_offset, .big).?;
+            const height = int(u32, data, box.body + iso_box.ispe_height_offset, .big).?;
             size.width_px = @max(size.width_px, width);
             size.height_px = @max(size.height_px, height);
         }
-        at = next;
     }
+}
+
+/// The ISO boxes one after another between `at` and `end` (`end` within
+/// `data`), up to one whose size does not fit.
+const IsoBoxes = struct {
+    data: []const u8,
+    at: usize,
+    end: usize,
+
+    const Box = struct {
+        kind: *const [4]u8,
+        /// Where its contents start, past its header.
+        body: usize,
+        /// Where the next box starts.
+        end: usize,
+    };
+
+    fn next(boxes: *IsoBoxes) ?Box {
+        const at = boxes.at;
+        if (at + iso_box.header_bytes > boxes.end) return null;
+        var box_bytes: u64 = int(u32, boxes.data, at, .big) orelse return null;
+        var header_bytes: usize = iso_box.header_bytes;
+        if (box_bytes == iso_box.large_size_marker) {
+            box_bytes = int(u64, boxes.data, at + iso_box.header_bytes, .big) orelse return null;
+            header_bytes = iso_box.large_header_bytes;
+        } else if (box_bytes == iso_box.to_end_marker) {
+            box_bytes = boxes.end - at;
+        }
+        if (box_bytes < header_bytes or box_bytes > boxes.end - at) return null;
+        boxes.at = at + @as(usize, @intCast(box_bytes));
+        return .{
+            .kind = boxes.data[at + iso_box.type_offset ..][0..4],
+            .body = at + header_bytes,
+            .end = boxes.at,
+        };
+    }
+
+    /// The first box of type `kind` between `from` and `end`.
+    fn find(data: []const u8, from: usize, end: usize, kind: []const u8) ?Box {
+        var boxes: IsoBoxes = .{ .data = data, .at = from, .end = end };
+        while (boxes.next()) |box| {
+            if (std.mem.eql(u8, box.kind, kind)) return box;
+        }
+        return null;
+    }
+};
+
+/// Whether the primary image of a HEIF/AVIF file has an `irot` of a
+/// quarter or three among its properties. Another item's (a thumbnail's)
+/// does not turn what is shown.
+fn heifTurnsQuarter(data: []const u8) bool {
+    const meta = IsoBoxes.find(data, 0, data.len, iso_box.meta) orelse return false;
+    const children = meta.body + iso_box.full_box_bytes;
+    const pitm = IsoBoxes.find(data, children, meta.end, iso_box.primary_item) orelse return false;
+    const iprp = IsoBoxes.find(data, children, meta.end, iso_box.item_properties) orelse
+        return false;
+    const ipco = IsoBoxes.find(data, iprp.body, iprp.end, iso_box.property_container) orelse
+        return false;
+    const primary = heifItemId(data, pitm.body, pitm.body + iso_box.primary_item_id_offset) orelse
+        return false;
+    // One `ipma` per version and flags may follow, an item in one of them
+    // only: the first that lists the primary item has its properties.
+    var boxes: IsoBoxes = .{ .data = data, .at = iprp.body, .end = iprp.end };
+    while (boxes.next()) |box| {
+        if (!std.mem.eql(u8, box.kind, iso_box.property_association)) continue;
+        if (ipmaTurnsQuarter(data, box, ipco, primary)) |turns| return turns;
+    }
+    return false;
+}
+
+/// Whether `ipma` gives item `primary` an `irot` of an odd number of
+/// quarters; null when it does not list the item.
+fn ipmaTurnsQuarter(data: []const u8, ipma: IsoBoxes.Box, ipco: IsoBoxes.Box, primary: u32) ?bool {
+    // Entries: an item id, a count, then that many indexes.
+    const version = if (ipma.body < data.len) data[ipma.body] else return null;
+    const flags = int(u24, data, ipma.body + iso_box.ipma_flags_offset, .big) orelse return null;
+    const wide = flags & iso_box.ipma_wide_index_flag != 0;
+    const index_bytes: usize = if (wide) 2 else 1;
+    const entry_count = int(u32, data, ipma.body + iso_box.ipma_entry_count_offset, .big) orelse
+        return null;
+    var at = ipma.body + iso_box.ipma_entries_offset;
+    for (0..entry_count) |_| {
+        const item = heifItemIdOfVersion(data, version, at) orelse return null;
+        at += if (version == 0) 2 else 4;
+        const association_count = if (at < ipma.end) data[at] else return null;
+        at += 1;
+        if (item != primary) {
+            at += @as(usize, association_count) * index_bytes;
+            continue;
+        }
+        for (0..association_count) |_| {
+            const index: u16 = if (wide)
+                (int(u16, data, at, .big) orelse return false) & iso_box.ipma_wide_index_mask
+            else
+                (int(u8, data, at, .big) orelse return false) & iso_box.ipma_index_mask;
+            at += index_bytes;
+            if (heifPropertyTurnsQuarter(data, ipco, index)) return true;
+        }
+        return false;
+    }
+    return null;
+}
+
+/// The item id at `at` in a full box whose version byte is at `version_at`.
+fn heifItemId(data: []const u8, version_at: usize, at: usize) ?u32 {
+    const version = if (version_at < data.len) data[version_at] else return null;
+    return heifItemIdOfVersion(data, version, at);
+}
+
+/// An item id: 16-bit in a version 0 box, 32-bit after.
+fn heifItemIdOfVersion(data: []const u8, version: u8, at: usize) ?u32 {
+    if (version == 0) {
+        const id = int(u16, data, at, .big) orelse return null;
+        return id;
+    }
+    return int(u32, data, at, .big);
+}
+
+/// Whether property `index` (1-based; 0 is none) in `ipco` is an `irot`
+/// of an odd number of quarters.
+fn heifPropertyTurnsQuarter(data: []const u8, ipco: IsoBoxes.Box, index: u16) bool {
+    if (index == 0) return false;
+    var properties: IsoBoxes = .{ .data = data, .at = ipco.body, .end = ipco.end };
+    var property_index: u16 = 1;
+    while (properties.next()) |property| : (property_index += 1) {
+        // The loop returns at `index`, so the count never passes it.
+        if (property_index < index) continue;
+        if (!std.mem.eql(u8, property.kind, iso_box.rotation)) return false;
+        if (property.body >= property.end) return false;
+        const angle = data[property.body] & iso_box.rotation_angle_mask;
+        return angle % 2 == 1;
+    }
+    return false;
 }
 
 test "image sizes are read from headers" {
@@ -675,27 +886,117 @@ test "a JPEG's EXIF orientation says whether its sides swap (MYP-553)" {
     const exif_little = "Exif\x00\x00II*\x00\x08\x00\x00\x00\x01\x00" ++
         "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
     const app1_little = "\xff\xe1\x00" ++ [_]u8{2 + exif_little.len} ++ exif_little;
-    try testing.expect(swapsSides("\xff\xd8" ++ app1_little ++ sof0));
+    try testing.expectEqual(Turn.after_scaling, quarterTurn("\xff\xd8" ++ app1_little ++ sof0));
     const exif_big = "Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01" ++
         "\x01\x12\x00\x03\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00\x00";
     const app1_big = "\xff\xe1\x00" ++ [_]u8{2 + exif_big.len} ++ exif_big;
-    try testing.expect(swapsSides("\xff\xd8" ++ app1_big ++ sof0));
+    try testing.expectEqual(Turn.after_scaling, quarterTurn("\xff\xd8" ++ app1_big ++ sof0));
     // Upright (1) or turned a half (3): the sides stay.
     var upright = ("\xff\xd8" ++ app1_little ++ sof0).*;
     const orientation_at = std.mem.find(u8, &upright, "\x12\x01\x03\x00").? + 8;
     for ([_]u8{ 1, 3 }) |orientation| {
         upright[orientation_at] = orientation;
-        try testing.expect(!swapsSides(&upright));
+        try testing.expectEqual(Turn.none, quarterTurn(&upright));
     }
     // No EXIF, or after the frame header, or not a JPEG.
-    try testing.expect(!swapsSides("\xff\xd8" ++ sof0));
-    try testing.expect(!swapsSides("\xff\xd8" ++ sof0 ++ app1_little));
-    try testing.expect(!swapsSides(exif_little));
+    try testing.expectEqual(Turn.none, quarterTurn("\xff\xd8" ++ sof0));
+    try testing.expectEqual(Turn.none, quarterTurn("\xff\xd8" ++ sof0 ++ app1_little));
+    try testing.expectEqual(Turn.none, quarterTurn(exif_little));
     // The size read stays the stored one.
     try testing.expectEqual(
         Size{ .width_px = 200, .height_px = 100 },
         read("\xff\xd8" ++ app1_little ++ sof0).?,
     );
+}
+
+/// An ISO box of type `kind` around `body`, for tests.
+fn testIsoBox(comptime kind: *const [4]u8, comptime body: []const u8) []const u8 {
+    comptime {
+        var size: [4]u8 = undefined;
+        std.mem.writeInt(u32, &size, iso_box.header_bytes + body.len, .big);
+        const box = size ++ kind.* ++ body[0..body.len].*;
+        return &box;
+    }
+}
+
+test "PNG, WebP, TIFF and HEIF turns are read as their decoders apply them (MYP-720)" {
+    const testing = std.testing;
+    // A TIFF header and one directory with Orientation 6, as EXIF keeps it.
+    const tiff_exif = "II*\x00\x08\x00\x00\x00\x01\x00" ++
+        "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    const exif_length = [_]u8{ 0, 0, 0, tiff_exif.len };
+    // PNG: an `eXIf` chunk, before the image data or after it; not after
+    // IEND, nor with APP1's "Exif" prefix, which the decoder ignores.
+    const ihdr = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x0f\xc0\x00\x00\x0b\xd0" ++
+        "\x08\x02\x00\x00\x00" ++ "crc!";
+    const idat = "\x00\x00\x00\x01IDAT\x00crc!";
+    const iend = "\x00\x00\x00\x00IENDcrc!";
+    const png_exif = exif_length ++ "eXIf" ++ tiff_exif ++ "crc!";
+    try testing.expectEqual(Turn.after_scaling, quarterTurn(ihdr ++ png_exif ++ idat ++ iend));
+    try testing.expectEqual(Turn.after_scaling, quarterTurn(ihdr ++ idat ++ png_exif ++ iend));
+    try testing.expectEqual(Turn.none, quarterTurn(ihdr ++ idat ++ iend ++ png_exif));
+    const prefixed_length = [_]u8{ 0, 0, 0, tiff_exif.len + 6 };
+    const png_prefixed = prefixed_length ++ "eXIfExif\x00\x00" ++ tiff_exif ++ "crc!";
+    try testing.expectEqual(Turn.none, quarterTurn(ihdr ++ png_prefixed ++ idat ++ iend));
+    try testing.expectEqual(Turn.none, quarterTurn(ihdr ++ idat ++ iend));
+    // WebP: an `EXIF` chunk after an odd-length one (padded to even).
+    const vp8l = "VP8L\x05\x00\x00\x00\x2f\x63\x00\x19\x00" ++ "\x00";
+    const webp_exif = "EXIF" ++ [_]u8{ tiff_exif.len, 0, 0, 0 } ++ tiff_exif;
+    const webp_file = "RIFF\x00\x00\x00\x00WEBP" ++ vp8l ++ webp_exif;
+    try testing.expectEqual(Turn.after_scaling, quarterTurn(webp_file));
+    try testing.expectEqual(Size{ .width_px = 100, .height_px = 101 }, read(webp_file).?);
+    try testing.expectEqual(Turn.none, quarterTurn("RIFF\x00\x00\x00\x00WEBP" ++ vp8l));
+    // TIFF: Orientation in the first directory, next to the size.
+    const tiff_file = "II*\x00\x08\x00\x00\x00" ++ "\x03\x00" ++
+        "\x00\x01\x03\x00\x01\x00\x00\x00\xc0\x0f\x00\x00" ++
+        "\x01\x01\x03\x00\x01\x00\x00\x00\xd0\x0b\x00\x00" ++
+        "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    try testing.expectEqual(Turn.after_scaling, quarterTurn(tiff_file));
+    try testing.expectEqual(Size{ .width_px = 4032, .height_px = 3024 }, read(tiff_file).?);
+    // HEIF: `irot` of a quarter among the primary item's properties (1 is
+    // `ispe`, 2 is `irot`), in 8- or 16-bit associations; on another item
+    // only (a thumbnail), it does not turn what is shown.
+    const Heif = struct {
+        const ftyp = "\x00\x00\x00\x10ftypheic\x00\x00\x00\x00";
+        const ispe = testIsoBox("ispe", "\x00\x00\x00\x00\x00\x00\x0f\xc0\x00\x00\x0b\xd0");
+        const pitm = testIsoBox("pitm", "\x00\x00\x00\x00\x00\x01");
+
+        fn file(comptime angle: []const u8, comptime ipma_body: []const u8) []const u8 {
+            comptime {
+                const ipco = testIsoBox("ipco", ispe ++ testIsoBox("irot", angle));
+                const iprp = testIsoBox("iprp", ipco ++ testIsoBox("ipma", ipma_body));
+                return ftyp ++ testIsoBox("meta", "\x00\x00\x00\x00" ++ pitm ++ iprp);
+            }
+        }
+
+        const primary_turned = file("\x01", "\x00\x00\x00\x00\x00\x00\x00\x02" ++
+            "\x00\x01\x02\x81\x82" ++ "\x00\x02\x01\x01");
+        const wide_turned = file("\x01", "\x00\x00\x00\x01\x00\x00\x00\x01" ++
+            "\x00\x01\x02\x80\x01\x80\x02");
+        const thumbnail_turned = file("\x01", "\x00\x00\x00\x00\x00\x00\x00\x02" ++
+            "\x00\x01\x01\x81" ++ "\x00\x02\x02\x01\x82");
+        /// A half turn keeps the sides.
+        const half_turned = file("\x02", "\x00\x00\x00\x00\x00\x00\x00\x01" ++
+            "\x00\x01\x02\x81\x82");
+        /// Two `ipma`: the thumbnail's (8-bit indexes), then the primary
+        /// item's (16-bit, flag 1).
+        const second_ipma_turned = blk: {
+            const ipco = testIsoBox("ipco", ispe ++ testIsoBox("irot", "\x01"));
+            const thumbnail = testIsoBox("ipma", "\x00\x00\x00\x00\x00\x00\x00\x01" ++
+                "\x00\x02\x01\x81");
+            const primary = testIsoBox("ipma", "\x00\x00\x00\x01\x00\x00\x00\x01" ++
+                "\x00\x01\x02\x80\x01\x80\x02");
+            const iprp = testIsoBox("iprp", ipco ++ thumbnail ++ primary);
+            break :blk ftyp ++ testIsoBox("meta", "\x00\x00\x00\x00" ++ pitm ++ iprp);
+        };
+    };
+    try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.primary_turned));
+    const heif_size = read(Heif.primary_turned).?;
+    try testing.expectEqual(Size{ .width_px = 4032, .height_px = 3024 }, heif_size);
+    try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.wide_turned));
+    try testing.expectEqual(Turn.none, quarterTurn(Heif.thumbnail_turned));
+    try testing.expectEqual(Turn.none, quarterTurn(Heif.half_turned));
+    try testing.expectEqual(Turn.before_scaling, quarterTurn(Heif.second_ipma_turned));
 }
 
 test "jpegSize handles maximum-length segments without overflowing u16" {
@@ -724,9 +1025,10 @@ fn fuzzImageSize(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [4096]u8 = undefined;
     const bytes = buffer[0..smith.slice(&buffer)];
     _ = read(bytes);
+    _ = quarterTurn(bytes);
 }
 
-test "fuzz: image_size.read never panics on arbitrary headers" {
+test "fuzz: image_size.read and quarterTurn never panic on arbitrary headers" {
     const corpus = [_][]const u8{
         "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x4e\x20\x00\x00\x4e\x20\x08\x02",
         "\xff\xd8\xff\xe2\xff\xff",

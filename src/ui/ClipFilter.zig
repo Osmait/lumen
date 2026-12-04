@@ -69,6 +69,10 @@ pub const Job = struct {
     /// otherwise. One that holds a query must hold each start of it too (a
     /// substring search does).
     beyond: []const ClipId = &.{},
+    /// False when looking `beyond` up failed (it may lack some): the next
+    /// query is not narrowed from this one's matches, which would leave out
+    /// what a lookup that works finds then.
+    beyond_complete: bool = true,
     /// Hits kept at most, the best.
     results_max: usize,
     cancel: ?*const Cancel = null,
@@ -275,9 +279,10 @@ fn score(
     }
     std.mem.swap([]u32, &filter.matched, &filter.matching);
     filter.matched_len = kept;
-    // A query longer than kept is not narrowed from.
+    // A query longer than kept is not narrowed from, nor one whose
+    // `beyond` may lack entries.
     const kept_whole = job.query_text.len <= filter.query_buffer.len;
-    filter.query_len = if (kept_whole) job.query_text.len else 0;
+    filter.query_len = if (kept_whole and job.beyond_complete) job.query_text.len else 0;
     @memcpy(filter.query_buffer[0..filter.query_len], job.query_text[0..filter.query_len]);
     assert(query.folded.len <= filter.folded_buffer.len);
     @memcpy(filter.folded_buffer[0..query.folded.len], query.folded);
@@ -430,6 +435,32 @@ test "a query stopped half way leaves the last one to narrow from (MYP-613)" {
         const want = try plainHits(arena, corpus.items, test_detail_bytes_max, typed_query, &.{}, 1000);
         try expectHits(want, got);
     }
+}
+
+test "matches with entries a failed lookup left out of beyond are not narrowed from (PR #68)" {
+    const gpa = std.testing.allocator;
+    const corpus = try testCorpus(gpa, 300, 68);
+    defer corpus.release();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Entry 5 holds "zzq" past its scored text only.
+    const beyond = [_]ClipId{@fromBackingInt(5)};
+    const failed = try run(corpus, arena, .{
+        .query_text = "zzq",
+        .beyond_complete = false,
+        .results_max = 10,
+    });
+    try std.testing.expectEqual(0, failed.len);
+    // The lookup works again for the next keystroke: entry 5 is found.
+    const found = try run(corpus, arena, .{
+        .query_text = "zzqq",
+        .beyond = &beyond,
+        .results_max = 10,
+    });
+    try std.testing.expectEqual(1, found.len);
+    try std.testing.expectEqual(beyond[0], found[0].id);
+    try std.testing.expectEqual(beyond_score, found[0].score);
 }
 
 test "a corpus is freed with its last reference" {

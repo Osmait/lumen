@@ -11,7 +11,6 @@ pub const app = @import("app.zig");
 pub const datetime = @import("datetime.zig");
 pub const text = @import("text.zig");
 pub const object = @import("object.zig");
-pub const locale = @import("locale.zig");
 const errors = @import("error.zig");
 
 pub const warnError = errors.warnError;
@@ -32,6 +31,7 @@ pub const AppInfo = gio.AppInfo;
 pub const DesktopAppInfo = gio.DesktopAppInfo;
 pub const AppList = gio.AppList;
 pub const Icon = gio.Icon;
+pub const OwnedIcon = gio.OwnedIcon;
 pub const LaunchContext = gio.LaunchContext;
 pub const File = gio.File;
 pub const Dir = gio.Dir;
@@ -40,7 +40,6 @@ pub const SubprocessFlags = spawn.SubprocessFlags;
 pub const SubprocessHandle = spawn.SubprocessHandle;
 pub const SubprocessLauncher = spawn.SubprocessLauncher;
 pub const Pid = spawn.Pid;
-pub const AsyncFlags = spawn.AsyncFlags;
 pub const Cancellable = io.Cancellable;
 pub const InputStream = io.InputStream;
 pub const CommandLine = app.CommandLine;
@@ -65,5 +64,4 @@ test {
     std.testing.refAllDecls(datetime);
     std.testing.refAllDecls(text);
     std.testing.refAllDecls(object);
-    std.testing.refAllDecls(locale);
 }

@@ -1,6 +1,7 @@
 //! GApplication, GApplicationCommandLine and GLib print-handler wrappers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const io = @import("io.zig");
 
@@ -70,8 +71,16 @@ pub const CommandLine = struct {
         return .{ .ptr = @ptrCast(raw_ptr) };
     }
 
-    pub fn fromAddressForTest(addr: usize) CommandLine {
-        return .{ .ptr = @ptrFromInt(addr) };
+    /// A `CommandLine` that points at no GApplicationCommandLine, for tests
+    /// that need one as a value and never call into it. Referencing it outside
+    /// a test build is a compile error, so the daemon cannot forge one.
+    pub const fromAddressForTest = if (builtin.is_test)
+        fromAddress
+    else
+        @compileError("CommandLine.fromAddressForTest is for tests only");
+
+    fn fromAddress(address: usize) CommandLine {
+        return .{ .ptr = @ptrFromInt(address) };
     }
 
     pub fn ref(self: CommandLine) CommandLine {

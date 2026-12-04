@@ -1,13 +1,12 @@
 //! GLib process spawning and GIO subprocess wrappers.
 
 const std = @import("std");
+const linux = std.os.linux;
 const c = @import("c");
 const errors = @import("error.zig");
 const io = @import("io.zig");
 
 pub const Pid = c.GPid;
-
-pub const AsyncFlags = Flags;
 
 pub const Flags = struct {
     search_path: bool = false,
@@ -85,15 +84,6 @@ pub fn spawnAsyncWithStdout(
     return .{ .pid = pid, .stdout_fd = stdout_fd };
 }
 
-pub fn addChildWatch(pid: Pid, comptime callback: fn (Pid) void) void {
-    const Trampoline = struct {
-        fn call(child_pid: Pid, _: c_int, _: ?*anyopaque) callconv(.c) void {
-            callback(child_pid);
-        }
-    };
-    _ = c.g_child_watch_add(pid, &Trampoline.call, null);
-}
-
 pub fn closePid(pid: Pid) void {
     c.g_spawn_close_pid(pid);
 }
@@ -163,12 +153,15 @@ pub fn spawnSync(
     return @intCast(wait_status);
 }
 
+/// Asks the kernel to send this process SIGTERM when its parent dies. A
+/// raw syscall: it runs in a child between fork and exec.
 pub fn setParentDeathSignalTerm() void {
-    _ = c.prctl(c.PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM));
+    const signal: usize = @backingInt(linux.SIG.TERM);
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), signal, 0, 0, 0);
 }
 
 pub fn terminatePid(pid: Pid) void {
-    _ = c.kill(pid, c.SIGTERM);
+    _ = linux.kill(pid, .TERM);
 }
 
 pub const Subprocess = struct {

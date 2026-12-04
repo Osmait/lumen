@@ -13,11 +13,15 @@ shortcut used to pay that before every window. The client connects to
 other's uid, and the daemon refuses a folder it does not own), sends its
 arguments, prints the answer: under 1 ms. The daemon never waits on a
 client: each connection is read and answered from its own fd watch, with a
-deadline. What
-it cannot pass on (no daemon yet, `--daemon`, `--dmenu`, installs, unknown
-flags) it hands to `lumen-gtk` with `execve`, where GApplication forwards
-the command line to the running instance as before. Both paths run the
-same handler in `main.zig`. The clipboard watcher runs `lumen
+deadline. With no daemon yet, the client starts `lumen-gtk --daemon`
+itself, apart from the terminal (a session of its own, standard streams on
+/dev/null, working in `$HOME`), and asks again once it listens. What it
+cannot pass on (`--daemon`, `--dmenu`, installs, unknown flags) it hands to
+`lumen-gtk` with `execve`, where GApplication forwards the command line to
+the running instance as before; so does a request whose daemon could not be
+started or has not answered within 10 s, or whose flags only ask a running
+daemon (`--stats`, `--quit`...: lumen-gtk says none runs). Both paths
+run the same handler in `main.zig`. The clipboard watcher runs `lumen
 --clip-store` for every copy, so copies go through the socket too, into the
 daemon's open database. The client reads the whole copy before it connects
 (the app copying may take its time); with no daemon, it hands what it read
@@ -29,7 +33,7 @@ to `lumen-gtk` through a memfd as its stdin.
 src/main.zig      entry point: GApplication, command line, clipboard watcher
 src/client.zig    `lumen`: arguments to the daemon over a socket, else lumen-gtk
 src/ipc.zig       the socket's path and messages (shared by both)
-src/ipc/cli.zig   (via src/cli.zig) the command-line flags and usage text
+src/cli.zig       the command-line flags and usage text (shared by both)
 src/item.zig      row item model, actions, views and operation list
 src/layout.zig    window layout options (`lumen.layout` fields and validation)
 src/stats.zig     daemon latency, index and heap measurements (`lumen --stats`)
@@ -41,7 +45,11 @@ src/os/           the Linux calls Lumen makes itself (std only, no libc, so
                   the client uses it too), one file per topic, mapped in
                   root.zig: stat, folder, file (atomic, append and lock files,
                   mappings), mounts, time, wait, sockets with deadlines
-                  (unix.zig), programs run to a deadline (child.zig)
+                  (unix.zig), programs run to a deadline (child.zig), the
+                  extractors' confinement (sandbox.zig)
+src/glibc.zig     the libc calls the daemon makes: malloc tuning and heap
+                  statistics, realpath, the locale (the client and src/os
+                  stay libc-free)
 src/index/        file index (std + os): store, scan, search (cheap and
                   fine scores in cheap.zig, fine.zig), Live and its Delta,
                   Watcher, Service; content index: content.zig (the map),
@@ -50,7 +58,9 @@ src/index/        file index (std + os): store, scan, search (cheap and
                   extract, TextCache, ContentService
 src/sys/          SQLite store (Db.zig), process spawning (proc.zig), Hyprland
                   IPC sockets (hypr.zig), main-loop queue (MainLoopQueue.zig),
-                  the daemon's end of the socket (ipc_server.zig)
+                  the daemon's end of the socket (ipc_server.zig), the
+                  session's environment for the programs it starts
+                  (session_env.zig)
 src/providers/    apps (GIO), built-in commands, script commands
 src/luart/        Lua 5.4 as a library: lua.zig (the C API and its rules),
                   json.zig (both ways), lfiles.c, lstrmatch.c
@@ -72,7 +82,14 @@ src/ui/           the window: Ui.zig (state and flow), window_layout
                   their sizes from headers), themes, the stylesheet
 src/actions.zig   what each action does to the system
 src/settings.zig  the settings file
-src/c.zig         hand-written GTK/GLib/gtk4-layer-shell bindings
+src/glib/         typed Zig wrappers over GLib and GIO: the main loop and its
+                  sources, spawning, GObject, GSettings, apps and files,
+                  D-Bus, GDK key names
+src/gtk/          typed Zig wrappers over GTK4, GDK, Pango and
+                  gtk4-layer-shell; signal connectors whose C trampolines are
+                  checked at comptime against each signal's signature
+src/c.zig         hand-written GTK/GLib/gtk4-layer-shell bindings (no libc),
+                  imported only by src/glib and src/gtk
 ```
 
 `src/c.zig` declares only the C functions Lumen calls: Zig 0.16's
@@ -168,14 +185,18 @@ stdin with GIO's async reads, so lines show as they arrive; git runs as a
   greedy cheap score (`cheap.zig`) with a per-chunk top-K → optimal
   alignment (fzf-style, in `fine.zig`) on the finalists → recency (`statx`) on the head of the list
   only.
-- **Live**: inotify watches armed in batches, deletes are a zeroed mask,
+- **Live**: inotify watches armed by each rescan as it reads the folders
+  (the rescan always runs first on start), deletes are a zeroed mask,
   additions go to a small delta, rescans build unlocked on half the cores and
   swap in microseconds. Events lost to an error or a queue overflow trigger a
   rescan instead; rescans asked for in a row back off from 1 s to 60 s. A new
   folder is read with the lock released (one over 20 k entries asks for a
   rescan instead), and the watches of a folder that left the tree are
-  removed. Recency is not looked up under network or FUSE mounts below the
-  root (a home that is one keeps it), so a hung one cannot stall a search.
+  removed. A file system mounted or unmounted under the root has just that
+  folder read again (a slow one is never opened); automounts stacked or
+  nested on a share change nothing. Recency is not looked up under network
+  or FUSE mounts below the root (a home that is one keeps it), so a hung one
+  cannot stall a search.
 - **Words and names**: spaces separate words (`cargo toml`), a name without
   its extension counts as exact (`readme` → `README.md`), directories named
   `*cache*` rank as noise, and after each rescan the heap copy is replaced by
@@ -261,8 +282,8 @@ directory (2.8 s cold) and every core.
   .config), and while that count has not moved a check only stats the
   files already indexed (75 ms on one core, 49 k files), which finds edits
   in place. New files move the count, so the next check lists; it also
-  lists on start, while the name index is still arming its watches or has
-  folders it could not watch, and at least every 30 minutes (a .gitignore
+  lists on start, while the name index is rescanning (its watches are not
+  all armed yet) or has folders it could not watch, and at least every 30 minutes (a .gitignore
   edited in place). Changed and new files are read and added in a segment of their own,
   the old versions and deleted files are flagged removed (queries skip
   them). The update is appended to the file (`content.appendFile`): the new

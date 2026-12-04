@@ -37,6 +37,18 @@ pub const picture_limits: Limits = .{
 /// metadata than this (then the whole file is read and looked at again).
 const header_probe_bytes = 64 << 10;
 
+/// How many bytes of a file to read in all, from its first
+/// `header_probe_bytes`: up to `limits.bytes` (one more to tell a file
+/// over it) for a format `image_size` knows, up to `limits.svg_bytes` for
+/// what starts like an SVG, and null for anything else, which no length
+/// would make an image (MYP-726): a PSD or a camera RAW was read whole
+/// before it was refused.
+fn bytesToRead(probe: []const u8, limits: Limits) ?usize {
+    if (image_size.formatOf(probe) != null) return limits.bytes + 1;
+    if (isSvg(probe)) return @min(limits.bytes, limits.svg_bytes) + 1;
+    return null;
+}
+
 /// How a picture is to fill its box: whole inside it (`contain`), or
 /// covering all of it, cropped where it overflows (`cover`, as a grid
 /// cell's GtkPicture draws it: decoded to fit, a portrait was drawn
@@ -71,11 +83,14 @@ pub fn decodeImage(
             if (image_size.read(data.items)) |size| {
                 if (size.width_px * size.height_px > limits.pixels) return null;
             }
-            os.readUpTo(gpa, fd, &data, limits.bytes + 1) catch return null;
+            const file_bytes = bytesToRead(data.items, limits) orelse return null;
+            os.readUpTo(gpa, fd, &data, file_bytes) catch return null;
         }
     }
     if (data.items.len > limits.bytes) return null;
-    const size = decodeSize(data.items, width_px, height_px, fit, limits) orelse return null;
+    const turn = image_size.quarterTurn(data.items);
+    const box: Box = .{ .width_px = width_px, .height_px = height_px, .fit = fit };
+    const size = decodeSizeTurned(data.items, box, limits, turn) orelse return null;
     // The size was read as one format (or sniffed as SVG); the decoder picks
     // its own from the bytes: a polyglot made to look like two formats (e.g.
     // TGA+SVG) could otherwise bypass pixel limits (MYP-608, MYP-626).
@@ -84,14 +99,43 @@ pub fn decodeImage(
     else
         null;
     if (!decoderReadsAs(format, data.items)) return null;
-    const stream = glib.InputStream.memoryInputStreamFromData(data.items);
-    defer stream.unref();
-    const stored = gtk.gdk.Pixbuf.fromStreamAtScale(stream, size[0], size[1], true) orelse
-        return null;
+    const stored = decodeAt(data.items, size) orelse return null;
     defer stored.unref();
+    const decoder_turns = stored.orientationSwapsSides();
+    if (sizeUnturned(data.items, box, limits, turn, size, decoder_turns)) |unturned_size| {
+        const unturned = decodeAt(data.items, unturned_size) orelse return null;
+        defer unturned.unref();
+        return unturned.applyEmbeddedOrientation();
+    }
     // The pixels as stored; a photo taken upright says how to turn them in
     // its EXIF (MYP-553).
     return stored.applyEmbeddedOrientation();
+}
+
+/// The size to decode `data` at again when it was decoded at `size` for a
+/// box turned by its EXIF and the decoder turns nothing (`decoder_turns`
+/// false: gdk-pixbuf's own PNG and WebP loaders, without glycin): shown as
+/// stored, it is decoded for the box as it is. Null when what was decoded
+/// will do, the same size included.
+fn sizeUnturned(
+    data: []const u8,
+    box: Box,
+    limits: Limits,
+    turn: image_size.Turn,
+    size: [2]c_int,
+    decoder_turns: bool,
+) ?[2]c_int {
+    if (turn != .after_scaling or decoder_turns) return null;
+    const unturned_size = decodeSizeTurned(data, box, limits, .none) orelse return null;
+    if (std.mem.eql(c_int, &unturned_size, &size)) return null;
+    return unturned_size;
+}
+
+/// `data` decoded at `size` (its aspect kept), as stored.
+fn decodeAt(data: []const u8, size: [2]c_int) ?*gtk.gdk.Pixbuf {
+    const stream = glib.InputStream.memoryInputStreamFromData(data);
+    defer stream.unref();
+    return gtk.gdk.Pixbuf.fromStreamAtScale(stream, size[0], size[1], true);
 }
 
 /// Whether gdk-pixbuf, which picks a decoder by the content type the bytes
@@ -115,6 +159,9 @@ fn decoderReadsAs(format: ?image_size.Format, data: []const u8) bool {
     return false;
 }
 
+/// What a picture is decoded for.
+const Box = struct { width_px: c_int, height_px: c_int, fit: Fit };
+
 /// Width and height to decode `data` at, for a box of `width_px`×`height_px`
 /// filled as `fit` says; null: not to be decoded.
 fn decodeSize(
@@ -124,12 +171,31 @@ fn decodeSize(
     fit: Fit,
     limits: Limits,
 ) ?[2]c_int {
+    const box: Box = .{ .width_px = width_px, .height_px = height_px, .fit = fit };
+    return decodeSizeTurned(data, box, limits, image_size.quarterTurn(data));
+}
+
+/// `decodeSize`, for a decoder that turns `data` as `turn` says.
+fn decodeSizeTurned(
+    data: []const u8,
+    box_asked: Box,
+    limits: Limits,
+    turn: image_size.Turn,
+) ?[2]c_int {
+    const width_px = box_asked.width_px;
+    const height_px = box_asked.height_px;
+    const fit = box_asked.fit;
     if (width_px <= 0 or height_px <= 0) return null;
-    if (image_size.read(data)) |size| {
-        if (size.width_px * size.height_px > limits.pixels) return null;
-        // Decoded as stored and turned after: a photo whose EXIF turns it
-        // a quarter fits the box turned too.
-        const box: [2]c_int = if (image_size.swapsSides(data))
+    if (image_size.read(data)) |stored| {
+        if (stored.width_px * stored.height_px > limits.pixels) return null;
+        // A photo turned a quarter by its metadata: decoded as stored and
+        // turned after (EXIF), it fits the box turned too; turned by the
+        // decoder before it scales (HEIF), its size is the turned one.
+        const size: image_size.Size = if (turn == .before_scaling)
+            .{ .width_px = stored.height_px, .height_px = stored.width_px }
+        else
+            stored;
+        const box: [2]c_int = if (turn == .after_scaling)
             .{ height_px, width_px }
         else
             .{ width_px, height_px };
@@ -478,6 +544,93 @@ test "a photo turned a quarter by its EXIF fits the box turned (MYP-553)" {
     const turned = "\xff\xd8\xff\xe1\x00" ++ [_]u8{2 + exif.len} ++ exif ++ sof0;
     try std.testing.expectEqual([2]c_int{ 300, 400 }, decodeSize(turned, 400, 300, .contain, limits).?);
     try std.testing.expectEqual([2]c_int{ 400, 300 }, decodeSize("\xff\xd8" ++ sof0, 400, 300, .contain, limits).?);
+}
+
+test "a photo turned a quarter by HEIF or PNG metadata covers its cell (MYP-720)" {
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 4096 * 4096, .svg_bytes = 64 << 10 };
+    // Both stored 4032×3024 and shown 3024×4032, in a 132×82 cell.
+    const tiff_exif = "II*\x00\x08\x00\x00\x00\x01\x00" ++
+        "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x0f\xc0\x00\x00\x0b\xd0" ++
+        "\x08\x02\x00\x00\x00" ++ "crc!" ++ [_]u8{ 0, 0, 0, tiff_exif.len } ++ "eXIf" ++
+        tiff_exif ++ "crc!";
+    // Scaled as stored, turned after: 176×132, then 132×176.
+    try std.testing.expectEqual([2]c_int{ 176, 132 }, decodeSize(png, 132, 82, .cover, limits).?);
+    // HEIF: meta > pitm (item 1), iprp > ipco (ispe, irot 1) and ipma
+    // (item 1 has both). The decoder turns it before it scales.
+    const heif = "\x00\x00\x00\x10ftypheic\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x5cmeta\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x0epitm\x00\x00\x00\x00\x00\x01" ++
+        "\x00\x00\x00\x42iprp" ++
+        "\x00\x00\x00\x25ipco" ++
+        "\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x0f\xc0\x00\x00\x0b\xd0" ++
+        "\x00\x00\x00\x09irot\x01" ++
+        "\x00\x00\x00\x15ipma\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01\x02\x81\x82";
+    try std.testing.expectEqual([2]c_int{ 132, 176 }, decodeSize(heif, 132, 82, .cover, limits).?);
+}
+
+test "a PNG turned by its eXIf is decoded for the turned box (MYP-720)" {
+    const testing = std.testing;
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 4096 * 4096, .svg_bytes = 64 << 10 };
+    // 8×4, gray, with an eXIf of orientation 6: shown 4×8.
+    const png = "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00" ++
+        "\x00\x08\x00\x00\x00\x04\x08\x00\x00\x00\x00\x96\xa6\x21\x2c\x00\x00\x00\x1a\x65" ++
+        "\x58\x49\x66\x49\x49\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00" ++
+        "\x00\x06\x00\x00\x00\x00\x00\x00\x00\xb7\x48\x11\x29\x00\x00\x00\x0e\x49\x44\x41" ++
+        "\x54\x78\xda\x63\x68\x80\x02\x06\xdc\x0c\x00\x20\x33\x10\x01\xde\x9d\x44\x0d\x00" ++
+        "\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    var path_bytes: [4096]u8 = undefined;
+    try test_dir.write("turned.png", png);
+    const path = try test_dir.path(&path_bytes, "turned.png");
+    // A container without the decoder's sandbox (glycin's bwrap) decodes
+    // nothing.
+    const picture = decodeImage(testing.allocator, path, 4, 8, .contain, limits) orelse
+        return error.SkipZigTest;
+    defer picture.unref();
+    // Turned at full size by a decoder that reads eXIf; by one that does
+    // not, decoded again as stored (4×2), not left at the turned box's 8×4.
+    const decoded = picture.size();
+    const turned = std.mem.eql(c_int, &decoded, &.{ 4, 8 });
+    const as_stored = std.mem.eql(c_int, &decoded, &.{ 4, 2 });
+    try testing.expect(turned or as_stored);
+}
+
+test "a decoder that turns nothing decodes again only for another size (PR #68)" {
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 8192 * 8192, .svg_bytes = 64 << 10 };
+    // A 6000×4000 PNG whose eXIf turns it a quarter.
+    const tiff_exif = "II*\x00\x08\x00\x00\x00\x01\x00" ++
+        "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x17\x70\x00\x00\x0f\xa0" ++
+        "\x08\x02\x00\x00\x00" ++ "crc!" ++ [_]u8{ 0, 0, 0, tiff_exif.len } ++ "eXIf" ++
+        tiff_exif ++ "crc!";
+    const turn = image_size.quarterTurn(png);
+    try std.testing.expectEqual(image_size.Turn.after_scaling, turn);
+    // A square box asks for the same size turned or not: decoded once.
+    const square: Box = .{ .width_px = 256, .height_px = 256, .fit = .contain };
+    const square_size = decodeSizeTurned(png, square, limits, turn).?;
+    try std.testing.expect(sizeUnturned(png, square, limits, turn, square_size, false) == null);
+    // A grid cell does not.
+    const cell: Box = .{ .width_px = 132, .height_px = 82, .fit = .cover };
+    const cell_size = decodeSizeTurned(png, cell, limits, turn).?;
+    const again = sizeUnturned(png, cell, limits, turn, cell_size, false).?;
+    try std.testing.expectEqual([2]c_int{ 132, 88 }, again);
+    // A decoder that turns it needs nothing more.
+    try std.testing.expect(sizeUnturned(png, cell, limits, turn, cell_size, true) == null);
+}
+
+test "only a file that could be an image is read past its first bytes (MYP-726)" {
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 4096 * 4096, .svg_bytes = 64 << 10 };
+    // A JPEG whose metadata outgrows the probe: read up to `bytes`.
+    try std.testing.expectEqual(limits.bytes + 1, bytesToRead("\xff\xd8\xff\xe1\xff\xff", limits).?);
+    // An SVG: no more than an SVG may have.
+    const svg = "<?xml version=\"1.0\"?>\n<svg width=\"16\" height=\"16\"/>";
+    try std.testing.expectEqual(limits.svg_bytes + 1, bytesToRead(svg, limits).?);
+    // A PSD, a camera RAW, text: not at all.
+    try std.testing.expect(bytesToRead("8BPS\x00\x01\x00\x00", limits) == null);
+    try std.testing.expect(bytesToRead("FUJIFILMCCD-RAW ", limits) == null);
+    try std.testing.expect(bytesToRead("hello", limits) == null);
 }
 
 test "a grid picture is decoded to cover its cell, not to fit in it (MYP-561)" {

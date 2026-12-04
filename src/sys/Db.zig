@@ -37,22 +37,8 @@ pub fn open(path: [:0]const u8) Error!Db {
 
 pub fn openWith(path: [:0]const u8, options: OpenOptions) Error!Db {
     if (!std.mem.eql(u8, path, in_memory)) try makePrivate(path);
-    var handle: ?*c.sqlite3 = null;
-    if (c.sqlite3_open(path.ptr, &handle) != c.SQLITE_OK) {
-        // SQLite gives a handle even when opening fails, but not when it
-        // runs out of memory first.
-        if (handle) |failed_handle| {
-            log.warn("open {s}: {s}", .{ path, c.sqlite3_errmsg(failed_handle) });
-            _ = c.sqlite3_close(failed_handle);
-        }
-        return error.DbOpen;
-    }
-    var db: Db = .{ .handle = handle.? };
+    var db = try openHandle(path, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, options);
     errdefer db.close();
-    if (c.sqlite3_busy_timeout(db.handle, options.busy_timeout_ms) != c.SQLITE_OK) {
-        log.warn("busy timeout: {s}", .{c.sqlite3_errmsg(db.handle)});
-        return error.DbOpen;
-    }
     // secure_delete: what is deleted (an entry, the history cleared) is
     // overwritten with zeros, not left readable in the free pages (MYP-450).
     try db.exec(
@@ -83,6 +69,41 @@ pub fn openWith(path: [:0]const u8, options: OpenOptions) Error!Db {
     );
     if (migrated) db.compact();
     return db;
+}
+
+/// A second connection to the database `open` made at `path`, that only
+/// reads: for another thread (one Db per thread). Nothing is created or
+/// migrated; WAL lets it read while the first one writes.
+pub fn openReadOnly(path: [:0]const u8) Error!Db {
+    return openHandle(path, c.SQLITE_OPEN_READONLY, .{});
+}
+
+fn openHandle(path: [:0]const u8, flags: c_int, options: OpenOptions) Error!Db {
+    var handle: ?*c.sqlite3 = null;
+    if (c.sqlite3_open_v2(path.ptr, &handle, flags, null) != c.SQLITE_OK) {
+        // SQLite gives a handle even when opening fails, but not when it
+        // runs out of memory first.
+        if (handle) |failed_handle| {
+            log.warn("open {s}: {s}", .{ path, c.sqlite3_errmsg(failed_handle) });
+            _ = c.sqlite3_close(failed_handle);
+        }
+        return error.DbOpen;
+    }
+    var db: Db = .{ .handle = handle.? };
+    errdefer db.close();
+    if (c.sqlite3_busy_timeout(db.handle, options.busy_timeout_ms) != c.SQLITE_OK) {
+        log.warn("busy timeout: {s}", .{c.sqlite3_errmsg(db.handle)});
+        return error.DbOpen;
+    }
+    return db;
+}
+
+/// The file the database is in, as SQLite holds it (valid while `db` is
+/// open); null for one in memory.
+pub fn filename(db: *Db) ?[:0]const u8 {
+    const name: [*:0]const u8 = c.sqlite3_db_filename(db.handle, "main") orelse return null;
+    const path = std.mem.span(name);
+    return if (path.len == 0) null else path;
 }
 
 fn hasColumn(db: *Db, table: [:0]const u8, column: []const u8) Error!bool {

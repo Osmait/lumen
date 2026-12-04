@@ -5,19 +5,28 @@ const c = @import("c");
 const errors = @import("error.zig");
 const OwnedString = errors.OwnedString;
 
+/// A GIcon borrowed from what holds it (an `AppInfo`, an `OwnedIcon`): valid
+/// while its holder is, and never unreffed through this handle (GIO's
+/// "transfer none").
 pub const Icon = struct {
     ptr: *c.GIcon,
 
     pub fn raw(self: Icon) *c.GIcon {
         return self.ptr;
     }
+};
 
-    pub fn unref(self: Icon) void {
-        c.g_object_unref(self.ptr);
+/// A GIcon reference the caller owns and drops with `unref` (GIO's
+/// "transfer full").
+pub const OwnedIcon = struct {
+    icon: Icon,
+
+    pub fn forContentType(content_type: [*:0]const u8) OwnedIcon {
+        return .{ .icon = .{ .ptr = c.g_content_type_get_icon(content_type) } };
     }
 
-    pub fn forContentType(content_type: [*:0]const u8) Icon {
-        return .{ .ptr = c.g_content_type_get_icon(content_type) };
+    pub fn unref(self: OwnedIcon) void {
+        c.g_object_unref(self.icon.ptr);
     }
 };
 
@@ -94,6 +103,7 @@ pub const AppInfo = struct {
         return std.mem.span(c.g_app_info_get_executable(self.ptr) orelse return null);
     }
 
+    /// Borrowed: owned by `self`.
     pub fn icon(self: AppInfo) ?Icon {
         return .{ .ptr = c.g_app_info_get_icon(self.ptr) orelse return null };
     }
