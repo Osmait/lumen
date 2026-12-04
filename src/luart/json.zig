@@ -506,6 +506,35 @@ test "json.decode shares Lua Budget across parse tree and pushed Lua values" {
     );
 }
 
+test "json collects the state's garbage before giving up on its budget" {
+    // The state's count holds garbage not collected yet: with the collector
+    // stopped, filled up to just under the cap with it, decode and encode
+    // still fit once it is collected (MYP-719).
+    var budget: lua.Budget = .{ .bytes_max = 16 << 20 };
+    const message = try runIn(&budget,
+        \\local doc = '[' .. string.rep('{"k":"value","n":1},', 20000) .. '{}]'
+        \\local function fill(left_kb)
+        \\  collectgarbage("collect")
+        \\  collectgarbage("stop")
+        \\  while collectgarbage("count") < (16 << 10) - left_kb do
+        \\    local _ = string.rep("g", 32 << 10)
+        \\  end
+        \\end
+        \\fill(256)
+        \\local decoded = json.decode(doc)
+        \\assert(#decoded == 20001 and decoded[1].k == "value")
+        \\decoded = nil
+        \\fill(256)
+        \\local text = json.encode({ doc = doc })
+        \\assert(#text > #doc)
+    );
+    if (message) |text| {
+        defer testing.allocator.free(text);
+        std.debug.print("{s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "json.encode rejects mixed tables so array encoding never drops keys" {
     try expectError("json.encode({ 'item', label = 'user label' })", "mixed table");
     try expectError("json.encode({ [1] = 'a', [0] = 'z' })", "mixed table");

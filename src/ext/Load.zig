@@ -32,6 +32,8 @@ commands: std.ArrayList(Command) = .empty,
 /// Parallel to `commands`: where the worker finds each one.
 worker_commands: std.ArrayList(WorkerCommand) = .empty,
 themes: std.ArrayList(Theme) = .empty,
+/// The themes `replaceTheme` wrote over, put back by `rollback`.
+replaced_themes: std.ArrayList(ReplacedTheme) = .empty,
 keymaps: std.ArrayList(Keymap) = .empty,
 settings: std.ArrayList(SettingOverride) = .empty,
 preferences: std.ArrayList(Preference) = .empty,
@@ -51,12 +53,15 @@ const undone = .{
     "commands",
     "worker_commands",
     "themes",
+    "replaced_themes",
     "keymaps",
     "settings",
     "preferences",
     "icons",
     "style_settings",
 };
+
+const ReplacedTheme = struct { index: usize, theme: Theme };
 
 /// How far each list of `undone` had grown before a file ran.
 pub const Mark = struct {
@@ -77,9 +82,20 @@ pub fn mark(load: *const Load) Mark {
     return saved;
 }
 
-/// Drops what was added since `saved`. Lists only grow while a file
-/// runs, so none can be shorter than it was.
+/// Drops what was added since `saved`, and puts back the themes replaced
+/// since. Lists only grow while a file runs, so none can be shorter than
+/// it was.
 pub fn rollback(load: *Load, saved: Mark) void {
+    const replaced_since = load.replaced_themes.items[saved.lengths[replaced_themes_index]..];
+    // Latest first: a theme replaced twice gets its first value back.
+    var replaced_left = replaced_since.len;
+    while (replaced_left > 0) {
+        replaced_left -= 1;
+        const replaced = replaced_since[replaced_left];
+        // Only a theme an earlier file declared is replaced.
+        assert(replaced.index < saved.lengths[themes_index]);
+        load.themes.items[replaced.index] = replaced.theme;
+    }
     inline for (undone, 0..) |field, index| {
         assert(saved.lengths[index] <= @field(load, field).items.len);
         @field(load, field).shrinkRetainingCapacity(saved.lengths[index]);
@@ -87,6 +103,24 @@ pub fn rollback(load: *Load, saved: Mark) void {
     load.layout = saved.layout;
     load.has_layout = saved.has_layout;
     assert(load.commands.items.len == load.worker_commands.items.len);
+}
+
+/// Writes `theme` over the one at `index` (`lumen.theme` in init.lua over
+/// the style's), so that `rollback` can put it back.
+pub fn replaceTheme(load: *Load, index: usize, theme: Theme) error{OutOfMemory}!void {
+    const replaced: ReplacedTheme = .{ .index = index, .theme = load.themes.items[index] };
+    try load.replaced_themes.append(load.arena, replaced);
+    load.themes.items[index] = theme;
+}
+
+const themes_index = undoneIndex("themes");
+const replaced_themes_index = undoneIndex("replaced_themes");
+
+fn undoneIndex(comptime field: []const u8) usize {
+    inline for (undone, 0..) |name, index| {
+        if (comptime std.mem.eql(u8, name, field)) return index;
+    }
+    @compileError("not in undone: " ++ field);
 }
 
 /// The commands added since `saved`.

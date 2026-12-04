@@ -10,6 +10,7 @@ const themes = @import("../ui/themes.zig");
 const layout_mod = @import("../layout.zig");
 const RegistryGeneration = @import("generation.zig").RegistryGeneration;
 const indexes = @import("indexes.zig");
+const settings_mod = @import("../settings.zig");
 pub const CommandIndex = indexes.CommandIndex;
 pub const PreferenceIndex = indexes.PreferenceIndex;
 pub const FieldIndex = indexes.FieldIndex;
@@ -153,8 +154,9 @@ pub const Registry = struct {
     problems: []const Problem = &.{},
     arena: std.heap.ArenaAllocator,
 
-    /// A style's name, as the host keeps it (Host.style).
-    pub const StyleName = core.FixedStr(64);
+    /// A style's name, as the host keeps it (Host.style): room for any
+    /// name the `style` setting takes (MYP-704).
+    pub const StyleName = core.FixedStr(settings_mod.token_bytes_max);
 
     pub fn destroy(registry: *Registry, gpa: std.mem.Allocator) void {
         registry.arena.deinit();

@@ -45,6 +45,7 @@ const requests = @import("requests.zig");
 const loading = @import("loading.zig");
 const Extension = @import("Extension.zig");
 const item_mod = @import("../item.zig");
+const settings_mod = @import("../settings.zig");
 const Item = item_mod.Item;
 
 const Host = @This();
@@ -89,7 +90,7 @@ request_generation_last: RequestGeneration = .none,
 /// Under `lock`.
 pending: requests.Pending = .{},
 /// The style to load before init.lua; empty is none. Under `lock`.
-style: core.FixedStr(64) = .{},
+style: Style = .{},
 
 // Worker thread only.
 extensions: std.ArrayList(*Extension) = .empty,
@@ -307,13 +308,23 @@ fn waitWorkerDone(host: *const Host) bool {
     return true;
 }
 
+/// Room for any name the `style` setting takes: a shorter one cut a long
+/// name, whose folder then did not exist ("no such style") while the
+/// window loaded its style.css by the whole name (MYP-704).
+const Style = core.FixedStr(settings_mod.token_bytes_max);
+
 /// The style loaded before init.lua from the next reload on: a folder in
 /// <config>/styles, else a built-in one; empty for none. False when it was
-/// that one already.
+/// that one already, or when `name` is longer than a setting can be (it
+/// is not cut: that would name another folder).
 pub fn setStyle(host: *Host, name: []const u8) bool {
+    if (name.len > Style.capacity) {
+        log.warn("style: a name of {d} bytes is longer than {d}", .{ name.len, Style.capacity });
+        return false;
+    }
     host.lock.lockUncancelable(host.io);
     defer host.lock.unlock(host.io);
-    var next: core.FixedStr(64) = .{};
+    var next: Style = .{};
     next.set(name);
     if (host.style.eql(next.slice())) return false;
     host.style = next;
@@ -1968,6 +1979,83 @@ test "worker drops queued submit and list operations cleanly once host.stop is s
     try testing.expect(host.waitWorkerDone());
 
     try testing.expect(!os.isRegular(marker));
+}
+
+test "init.lua replaces the style's theme of the same id, and long style names load" {
+    var test_dir = testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const folder = try os.tmpDirPath(&test_dir, &path_buffer);
+    // Longer than the 64 bytes `style` once held, which cut it (MYP-704).
+    const too_long: [Style.capacity + 1]u8 = @splat('s');
+    const style_name = too_long[0..150];
+    comptime assert(style_name.len > 64);
+    var style_path_buffer: [512]u8 = undefined;
+    const style_path_format = "styles/{s}/init.lua";
+    const style_path = try std.fmt.bufPrint(&style_path_buffer, style_path_format, .{style_name});
+    try writeTestFile(folder, style_path,
+        \\lumen.theme { id = "paper", name = "Paper", dark = false,
+        \\  bg = "#f7f3ea", fg = "#2b2b2b", accent = "#c2410c" }
+        \\lumen.theme { id = "ink", name = "Ink", bg = "#000000", fg = "#ffffff", accent = "#ff0000" }
+    );
+    // The style runs first so that init.lua can adjust it (MYP-691).
+    try writeTestFile(folder, "init.lua",
+        \\lumen.theme { id = "paper", name = "My Paper", dark = false,
+        \\  bg = "#ffffff", fg = "#000000", accent = "#c2410c" }
+        \\local ok, why = pcall(lumen.theme,
+        \\  { id = "paper", name = "Again", bg = "#ffffff", fg = "#000000", accent = "#000000" })
+        \\assert(not ok and why:find('two themes named "paper"', 1, true), why)
+        \\-- A field read that declares the same theme first: still two.
+        \\local inner_ok
+        \\local sneaky = setmetatable({ id = "ink", name = "Outer", bg = "#000000", fg = "#ffffff" }, {
+        \\  __index = function(_, key)
+        \\    if key ~= "accent" then return nil end
+        \\    if inner_ok == nil then
+        \\      inner_ok = pcall(lumen.theme,
+        \\        { id = "ink", name = "Inner", bg = "#ffffff", fg = "#000000", accent = "#000000" })
+        \\    end
+        \\    return "#123456"
+        \\  end,
+        \\})
+        \\ok, why = pcall(lumen.theme, sneaky)
+        \\assert(inner_ok and not ok and why:find('two themes named "ink"', 1, true), why)
+    );
+
+    var probe: Probe = .{};
+    defer probe.deinit();
+    const host = try testHost(&probe, folder);
+    defer host.shutdown();
+    try testing.expect(host.setStyle(style_name));
+    try testing.expect(!host.setStyle(&too_long));
+    host.reload();
+    const adjusted = try probe.take("registry");
+    defer adjusted.destroy(testing.allocator);
+    for (adjusted.problems) |problem_reported| {
+        std.debug.print("{s}: {s}\n", .{ problem_reported.extension, problem_reported.message });
+    }
+    try testing.expectEqual(@as(usize, 0), adjusted.problems.len);
+    try testing.expectEqual(@as(usize, 2), adjusted.themes.len);
+    try testing.expectEqualStrings("paper", adjusted.themes[0].id);
+    try testing.expectEqualStrings("My Paper", adjusted.themes[0].name);
+    try testing.expect(!adjusted.themes[0].from_style);
+    try testing.expectEqualStrings("ink", adjusted.themes[1].id);
+    try testing.expectEqualStrings("Inner", adjusted.themes[1].name);
+    try testing.expect(!adjusted.themes[1].from_style);
+
+    // An init.lua that fails after replacing it leaves the style's theme.
+    try writeTestFile(folder, "init.lua",
+        \\lumen.theme { id = "paper", name = "My Paper", dark = false,
+        \\  bg = "#ffffff", fg = "#000000", accent = "#c2410c" }
+        \\error("broken after the theme")
+    );
+    host.reload();
+    const rolled_back = try probe.take("registry");
+    defer rolled_back.destroy(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), rolled_back.problems.len);
+    try testing.expectEqualStrings(config_extension_id, rolled_back.problems[0].extension);
+    try testing.expectEqual(@as(usize, 2), rolled_back.themes.len);
+    try testing.expectEqualStrings("Paper", rolled_back.themes[0].name);
+    try testing.expect(rolled_back.themes[0].from_style);
 }
 
 test "built-in omarchy style detects light mode and handles unset HOME" {

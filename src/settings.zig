@@ -53,7 +53,7 @@ const clipboard_keep_min = 10;
 const clipboard_keep_default = 1000;
 pub const clipboard_keep_max: u32 = 5000;
 /// A value written back into the file: a word, not a paragraph.
-const token_bytes_max = 200;
+pub const token_bytes_max = 200;
 /// The heading of the file's second part: which app opens each kind.
 const open_with_section = "[open-with]";
 
