@@ -307,9 +307,13 @@ fn addRoots(
     for (roots, 0..) |root, root_index| {
         const id = try builder.push(gpa, root, store_mod.no_parent, store_mod.flag_dir, 0);
         totals.directories += 1;
+        // Copied first: copied inside the append's argument, it leaked when
+        // the append ran out of memory.
+        const path = try gpa.dupeSentinel(u8, root, 0);
+        errdefer gpa.free(path);
         try frontier.append(gpa, .{
             .id = id,
-            .path = try gpa.dupeSentinel(u8, root, 0),
+            .path = path,
             .hidden = false,
             .root = @intCast(root_index),
         });
@@ -882,4 +886,19 @@ test "scan: fd-relative kindAt and CACHEDIR.TAG check do not follow symlinks" {
     defer store.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), ScanTree.named(&store, "skipped.txt"));
     try testing.expectEqual(@as(usize, 0), ScanTree.named(&store, "inside.txt"));
+}
+
+test "scan: the roots leak nothing when memory runs out at any step" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn addBoth(gpa: std.mem.Allocator) !void {
+            var builder: Builder = .empty;
+            defer builder.deinit(gpa);
+            var frontier: std.ArrayList(Frontier) = .empty;
+            defer freeFrontier(gpa, &frontier);
+            var totals: Stats = .{};
+            const roots: []const []const u8 = &.{ "/first/root", "/second/root" };
+            try addRoots(gpa, &builder, roots, &frontier, &totals);
+            try testing.expectEqual(2, frontier.items.len);
+        }
+    }.addBoth, .{});
 }

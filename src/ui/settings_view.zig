@@ -496,7 +496,7 @@ pub fn performSetting(ui: *Ui, setting: item_mod.Setting, operation: item_mod.Op
                 ui,
                 .{ .text = .{ .key = .style, .value = id } },
             );
-            if (ext_view.syncStyle(ui)) ui.style_defaults_pending = true;
+            if (ext_view.syncStyle(ui)) ui.style_defaults_pending.set(id);
             ui.setReselect("style:{s}", .{id});
             ui.rebuild();
             if (failure) |message| ui.showFailure(message);
@@ -540,7 +540,7 @@ fn resetSettings(ui: *Ui) void {
     ui.settings = Settings.init(ui.gpa);
     config.applyOverrides(ui);
     const failure = config.saveSettings(ui);
-    ui.style_defaults_pending = false;
+    ui.style_defaults_pending.clear();
     _ = Ui.ext_view.syncStyle(ui);
     ui.setReselect("set:reset", .{});
     ui.rebuild();

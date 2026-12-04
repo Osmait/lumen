@@ -8,8 +8,9 @@ const os = @import("os");
 const Item = @import("../item.zig").Item;
 const labels = @import("../ui/labels.zig");
 
-/// How much of a script is read for its metadata: script_meta reads at most
-/// 40 lines of header comments, which fit in it.
+/// How much of a script is read for its metadata. A header that runs past
+/// it (a long licence, a long description) leaves the script out: an
+/// argument it needs could be below (`script_meta.Meta.header_cut`).
 const script_header_bytes_max = 4096;
 /// Bound entries inspected/loaded per scripts directory scan.
 const scripts_entries_max = 512;
@@ -47,14 +48,20 @@ pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator) []Item {
     os.assertMainThread();
     if (cache.arena == null) cache.arena = .init(gpa);
     const path = folderPath(arena) orelse return &.{};
+    // A folder that could not be read whole has no stamp: scanned each time.
     const folder_stamp = stamp(path);
-    const cached = if (cache.stamp) |last| std.meta.eql(last, folder_stamp) else false;
+    const cached = if (cache.stamp != null and folder_stamp != null)
+        std.meta.eql(cache.stamp.?, folder_stamp.?)
+    else
+        false;
     if (!cached) {
         const cache_arena = &cache.arena.?;
         _ = cache_arena.reset(.retain_capacity);
         const scanned = scan(cache_arena.allocator(), path);
         cache.items = scanned.items;
-        // Partial scans (OOM) must not poison cache.stamp indefinitely.
+        // A partial scan (out of memory, a read error) is not kept as the
+        // folder's: the next one scans again, rather than missing scripts
+        // until the folder changes.
         cache.stamp = if (scanned.complete) folder_stamp else null;
     }
     const items = arena.alloc(Item, cache.items.len) catch return &.{};
@@ -93,8 +100,9 @@ const FolderStamp = union(enum) {
     hashed: u64,
 };
 
-/// The folder at `path` as it is now.
-fn stamp(path: [:0]const u8) FolderStamp {
+/// The folder at `path` as it is now; null when it could not be read to
+/// the end (an I/O error, a network file system).
+fn stamp(path: [:0]const u8) ?FolderStamp {
     const fd = os.openDir(path.ptr) catch return .missing;
     defer os.close(fd);
     var iter: os.DirIter = .{ .fd = fd };
@@ -103,7 +111,7 @@ fn stamp(path: [:0]const u8) FolderStamp {
     var files_sum: u64 = 0;
     var entries_seen: usize = 0;
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    while (iter.next() catch null) |entry| {
+    while (iter.next() catch return null) |entry| {
         if (entries_seen >= scripts_entries_max) break;
         entries_seen += 1;
         var hasher: std.hash.Wyhash = .init(0);
@@ -151,8 +159,14 @@ fn scan(arena: std.mem.Allocator, path: [:0]const u8) ScanResult {
     var items: std.ArrayList(Item) = .empty;
     var dropped: usize = 0;
     var entries_seen: usize = 0;
+    var read_failed = false;
     defer if (dropped > 0) log.warn("{d} scripts left out: out of memory", .{dropped});
-    while (iter.next() catch null) |entry| {
+    while (iter.next() catch |err| blk: {
+        // The scripts after it are missing: not the end of the folder.
+        log.warn("{s}: {t}; scripts may be missing", .{ path, err });
+        read_failed = true;
+        break :blk null;
+    }) |entry| {
         if (entries_seen >= scripts_entries_max) break;
         entries_seen += 1;
         const name = entry.name;
@@ -170,7 +184,7 @@ fn scan(arena: std.mem.Allocator, path: [:0]const u8) ScanResult {
         dropped += 1;
         break :blk items.items;
     };
-    return .{ .items = owned, .complete = dropped == 0 };
+    return .{ .items = owned, .complete = dropped == 0 and !read_failed };
 }
 
 /// The row for the script `name` in the folder at `path`, or null when the
@@ -194,12 +208,20 @@ fn itemOf(
     if (linux.errno(stat_res) != .SUCCESS) return null;
     if ((stx.mode & linux.S.IFMT) != linux.S.IFREG) return null;
     if ((stx.mode & 0o111) == 0) return null;
-    // Only the header is read: script metadata lives in its comments.
-    var head_buffer: [script_header_bytes_max]u8 = undefined;
-    const head = os.readHead(file_path.ptr, &head_buffer);
-    const metadata = script_meta.parse(head) orelse return null;
+    // Only the header is read: script metadata lives in its comments. One
+    // byte more than that tells a file that is longer.
+    var head_buffer: [script_header_bytes_max + 1]u8 = undefined;
+    const read = os.readHead(file_path.ptr, &head_buffer);
+    const longer = read.len > script_header_bytes_max;
+    const extent: script_meta.Extent = if (longer) .head else .whole_file;
+    const head = read[0..@min(read.len, script_header_bytes_max)];
+    const metadata = script_meta.parse(head, extent) orelse return null;
     if (metadata.needs_arguments) {
         log.info("{s}: left out, it needs arguments (@raycast.argumentN)", .{name});
+        return null;
+    }
+    if (metadata.header_cut) {
+        log.info("{s}: left out, its header runs past what is read of it", .{name});
         return null;
     }
     const title = try labels.displayTextAlloc(arena, metadata.title);
@@ -294,17 +316,17 @@ test "a missing folder and an empty one stamp differently, and edits show" {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
     const missing = try test_dir.path(&path_buffer, "scripts");
-    try std.testing.expectEqual(FolderStamp.missing, stamp(missing));
+    try std.testing.expectEqual(FolderStamp.missing, stamp(missing).?);
 
     try test_dir.mkdir("scripts");
-    const empty = stamp(missing);
+    const empty = stamp(missing).?;
     try std.testing.expect(empty == .hashed);
 
     try test_dir.write("scripts/hello.sh", "#!/bin/sh\n");
-    const one_file = stamp(missing);
+    const one_file = stamp(missing).?;
     try std.testing.expect(one_file == .hashed);
     try std.testing.expect(!std.meta.eql(empty, one_file));
-    try std.testing.expect(std.meta.eql(one_file, stamp(missing)));
+    try std.testing.expect(std.meta.eql(one_file, stamp(missing).?));
 
     // Atomic replacement of same size within the same second alters inode / nsec stamp.
     // Its own buffer: `missing` lives in `path_buffer` (sharing it made
@@ -312,17 +334,17 @@ test "a missing folder and an empty one stamp differently, and edits show" {
     var script_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const script_path = try test_dir.path(&script_path_buffer, "scripts/hello.sh");
     try os.writeFileAtomic(script_path, "#!/bin/ba\n");
-    try std.testing.expect(!std.meta.eql(one_file, stamp(missing)));
+    try std.testing.expect(!std.meta.eql(one_file, stamp(missing).?));
 
     // chmod +x alone changes the stamp: it decides whether the script is
     // a command (MYP-493).
-    const before_chmod = stamp(missing);
+    const before_chmod = stamp(missing).?;
     try std.testing.expect(before_chmod == .hashed);
     try std.testing.expectEqual(
         linux.E.SUCCESS,
         linux.errno(linux.fchmodat(linux.AT.FDCWD, script_path, 0o755)),
     );
-    try std.testing.expect(!std.meta.eql(before_chmod, stamp(missing)));
+    try std.testing.expect(!std.meta.eql(before_chmod, stamp(missing).?));
 }
 
 test "scan skips non-executable files and sanitizes title and subtitle" {
@@ -397,6 +419,50 @@ test "scripts that need arguments are left out; the folder they run in" {
     try std.testing.expect(std.mem.startsWith(u8, projects, home));
     try std.testing.expect(std.mem.endsWith(u8, projects, "/Projects/app"));
     try std.testing.expectEqualStrings(home, try workingFolder(arena, "/s", "~"));
+}
+
+test "a script whose header runs past what is read is left out, a long one is not" {
+    var test_dir = try os.TestDir.init();
+    defer test_dir.deinit();
+    try test_dir.mkdir("scripts");
+    const gpa = std.testing.allocator;
+    // A licence long enough to push argument1 past the bytes read (MYP-705).
+    var hidden: std.ArrayList(u8) = .empty;
+    defer hidden.deinit(gpa);
+    try hidden.appendSlice(gpa, "#!/bin/sh\n# @raycast.title Remove\n");
+    while (hidden.items.len <= script_header_bytes_max) {
+        try hidden.appendSlice(gpa, "# Permission is hereby granted, free of charge, to any person.\n");
+    }
+    try hidden.appendSlice(gpa, "# @raycast.argument1 {\"type\":\"text\"}\nrm -rf \"$HOME/$1\"\n");
+    // As long, its header ended at the top: listed.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    try long.appendSlice(gpa, "#!/bin/sh\n# @raycast.title Long\nset -e\n");
+    while (long.items.len <= script_header_bytes_max) {
+        try long.appendSlice(gpa, "# A comment in the code, where the head stops.\n");
+    }
+    const scripts = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "hidden.sh", .source = hidden.items },
+        .{ .name = "long.sh", .source = long.items },
+    };
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (scripts) |script| {
+        var name_buffer: [64]u8 = undefined;
+        const relative = try std.fmt.bufPrint(&name_buffer, "scripts/{s}", .{script.name});
+        try test_dir.write(relative, script.source);
+        const script_path = try test_dir.path(&path_buffer, relative);
+        const mode_result = linux.fchmodat(linux.AT.FDCWD, script_path, 0o755);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(mode_result));
+    }
+
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const scripts_dir = try test_dir.path(&dir_buffer, "scripts");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const scanned = scan(arena_state.allocator(), scripts_dir);
+    try std.testing.expect(scanned.complete);
+    try std.testing.expectEqual(@as(usize, 1), scanned.items.len);
+    try std.testing.expectEqualStrings("Long", scanned.items[0].title);
 }
 
 test "emoji icons, joined ones included, and names that are not" {

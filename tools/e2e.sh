@@ -188,7 +188,10 @@ expect_not() {
 wait_for() {
     local deadline=$((SECONDS + $(scaled_whole "${2:-15}")))
     while ((SECONDS < deadline)); do
-        L --dump | grep -qE -- "$1" && return 0
+        # Not `L --dump | grep -q`: grep stops at the first match, and a
+        # dump still being written dies of SIGPIPE, which pipefail made a
+        # failure however often the pattern was there.
+        grep -qE -- "$1" <<<"$(L --dump)" && return 0
         nap 0.2
     done
     return 1

@@ -191,7 +191,9 @@ fn reportFileIndex(writer: *std.Io.Writer, file_service: *index.Service) ReportE
     try writer.print("  {d} entries, {d} inotify watches{s}, index {d:.1} MB, ", .{
         status.entries,
         status.watches,
-        if (status.armed) "" else " (arming)",
+        // A rescan arms its watches on a watcher of its own, swapped in
+        // when it ends: until then the count is 0.
+        if (status.rescanning) " (rescanning)" else "",
         mbFromBytes(status.index_bytes),
     });
     try writer.print("{d} rescans (last {d:.0} ms)\n", .{

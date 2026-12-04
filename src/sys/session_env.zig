@@ -298,7 +298,7 @@ fn startedSeconds(signature: []const u8) u64 {
     return std.fmt.parseInt(u64, seconds, 10) catch 0;
 }
 
-/// Runs this program again (`/proc/self/exe`, the same `argv`) with the
+/// Runs this program again (its own file, the same `argv`) with the
 /// session's environment, when `environ` is not it. Returns only when it
 /// is already, or when that failed (logged): the daemon then runs as it
 /// was started. Before any thread that matters starts: exec ends them.
@@ -319,8 +319,48 @@ pub fn reexecInSession(gpa: std.mem.Allocator, environ: std.process.Environ, arg
     for (fixed, envp) |entry, *slot| slot.* = (arena.dupeSentinel(u8, entry, 0) catch return).ptr;
     const argv_z = arena.allocSentinel(?[*:0]const u8, argv.len, null) catch return;
     @memcpy(argv_z, argv);
-    const result = linux.execve("/proc/self/exe", argv_z.ptr, envp.ptr);
+    var self_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const self_path = selfPath(&self_path_buffer);
+    const result = linux.execve(self_path, argv_z.ptr, envp.ptr);
     log.warn("starting again in the session's environment: {t}", .{linux.errno(result)});
+}
+
+/// What to exec to run this program again: the path of its file, which
+/// names the process after it (`lumen-gtk`). Linux names a process after
+/// the basename of the path it was exec'd from, and the daemon run again
+/// from "/proc/self/exe" was `exe`: install.sh and tools/lumen-stats.sh,
+/// which look for `lumen-gtk`, found no daemon to restart or measure
+/// (MYP-700). That path is still the fallback, for a file removed or
+/// replaced since it started (" (deleted)"), which only it still reaches.
+fn selfPath(path_buffer: []u8) [*:0]const u8 {
+    const fallback = "/proc/self/exe";
+    if (path_buffer.len == 0) return fallback;
+    const result = linux.readlink(fallback, path_buffer.ptr, path_buffer.len - 1);
+    if (linux.errno(result) != .SUCCESS) return fallback;
+    // A path that filled the buffer may have been cut short.
+    if (result == 0 or result >= path_buffer.len - 1) return fallback;
+    const path = path_buffer[0..result];
+    if (path[0] != '/' or std.mem.endsWith(u8, path, " (deleted)")) return fallback;
+    path_buffer[result] = 0;
+    return path_buffer[0..result :0].ptr;
+}
+
+test "the daemon runs itself again by its own path, not /proc/self/exe" {
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const self_path = std.mem.span(selfPath(&path_buffer));
+    try testing.expect(!std.mem.eql(u8, self_path, "/proc/self/exe"));
+    try testing.expect(self_path[0] == '/');
+    // The same file this test runs from.
+    var stx_self: linux.Statx = undefined;
+    var stx_path: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .INO = true };
+    const cwd = linux.AT.FDCWD;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.statx(cwd, "/proc/self/exe", 0, mask, &stx_self)));
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.statx(cwd, self_path, 0, mask, &stx_path)));
+    try testing.expectEqual(stx_self.ino, stx_path.ino);
+    // No room for the path: the fallback.
+    var tiny: [4]u8 = undefined;
+    try testing.expectEqualStrings("/proc/self/exe", std.mem.span(selfPath(&tiny)));
 }
 
 const testing = std.testing;

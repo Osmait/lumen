@@ -290,9 +290,11 @@ pub fn editValue(
         .text, .password => {
             ui.input = target;
             ui.rememberView();
-            const value_z = core.utf8.sanitizeAlloc(ui.gpa, value) catch "";
-            defer if (value_z.len > 0) ui.gpa.free(value_z);
-            ui.setViewWithQuery(.input, value_z);
+            // An empty value is a 1-byte allocation too (its NUL): the
+            // copy is freed whatever its length (MYP-692).
+            const value_z: ?[:0]const u8 = core.utf8.sanitizeAlloc(ui.gpa, value) catch null;
+            defer if (value_z) |owned| ui.gpa.free(owned);
+            ui.setViewWithQuery(.input, value_z orelse "");
             gtk.editable(ui.search_bar.entry).setPosition(-1);
         },
     }

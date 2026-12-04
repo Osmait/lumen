@@ -41,8 +41,9 @@ options: Options,
 lock: Io.RwLock = .init,
 /// The index in use, swapped under `lock`. A search takes a reference
 /// (`Shared.acquire`) and lets the lock go before it reads any file: the
-/// swap no longer waits for up to `candidates_verified_max` reads, nor
-/// does every reader queued behind it (`status`, the next query).
+/// swap no longer waits for a query's reads (up to `candidates_budget_max`
+/// files), nor does every reader queued behind it (`status`, the next
+/// query).
 index: ?*Shared = null,
 /// Incremented each time `index` is published (0 while none is ready).
 version: std.atomic.Value(u64) = .init(0),
@@ -80,6 +81,9 @@ pub const Options = struct {
     /// Backoff before retrying extractions once writing the text cache
     /// failed (full, read-only, no access).
     cache_write_backoff_ns: u64 = 10 * 60 * std.time.ns_per_s,
+    /// Backoff before reading again a file whose read failed otherwise than
+    /// denied (`EIO`, `ENOKEY`, `EMFILE`; doubles per failure).
+    read_retry_backoff_ns: u64 = 5 * 60 * std.time.ns_per_s,
 };
 
 pub const OnPublished = struct {
@@ -164,11 +168,13 @@ const Worker = struct {
     retry_arena: std.heap.ArenaAllocator,
     /// Monotonic deadline until which writing the text cache failed.
     cache_unwritable_until_ns: u64 = 0,
-    /// Files the builds could not read (EACCES, EIO: the index marks them
-    /// removed), left out of what a listing adds while they stay as they
-    /// were: one root-owned 0600 file under $HOME made every listing an
-    /// update (two fsyncs, a new version, another removed row). Paths owned
-    /// by `ContentService.gpa`.
+    /// Files the builds could not read (the index marks them removed), left
+    /// out of what a listing adds while they stay as they were: one
+    /// root-owned 0600 file under $HOME made every listing an update (two
+    /// fsyncs, a new version, another removed row). A denied one waits for
+    /// a change; one that failed otherwise (EIO on a bad sector, ENOKEY in a
+    /// locked fscrypt folder, EMFILE) is read again after a backoff
+    /// (`Unreadable.retry_at_ns`). Paths owned by `ContentService.gpa`.
     unreadable: std.ArrayList(Unreadable) = .empty,
     /// Modified files that made a check list every file and that the
     /// listing left out all the same (a .gitignore'd log a dev server
@@ -190,6 +196,30 @@ const Unreadable = struct {
     mtime: i64,
     size: u64,
     ctime: i64,
+    /// Null when the read was denied: left out until the file changes.
+    /// Otherwise, read again once this monotonic time has passed (or the
+    /// file changed): the error may have passed (EMFILE) or not (EIO).
+    retry_at_ns: ?u64 = null,
+    /// Reads of this version that failed otherwise than denied, which the
+    /// backoff doubles with.
+    attempts: u8 = 0,
+
+    fn sameVersion(entry: Unreadable, doc: content.DocIn) bool {
+        return entry.mtime == doc.mtime and entry.size == doc.size and entry.ctime == doc.ctime;
+    }
+};
+
+/// The documents a build could not read, by doc id (`content.TextReader`).
+const ReadFailures = struct {
+    /// `EACCES`, `EPERM`: until the file changes.
+    denied: std.ArrayList(u32) = .empty,
+    /// Any other error: maybe gone by the next read.
+    unavailable: std.ArrayList(u32) = .empty,
+
+    fn deinit(failures: *ReadFailures, gpa: std.mem.Allocator) void {
+        failures.denied.deinit(gpa);
+        failures.unavailable.deinit(gpa);
+    }
 };
 
 /// The thread pools it borrows: they must outlive the service.
@@ -577,12 +607,15 @@ fn priorRetries(arena: std.mem.Allocator, retry: []const RetryEntry) ?PriorRetri
 /// get an empty cache file so they do not thrash every refresh. Unwritable
 /// caches (full, read-only, no access) pause extraction for `cache_write_backoff_ns`.
 /// `indexed`: `docs` are in the index already (`Diff.reextract`), which
-/// the retry entries left say (`RetryEntry.indexed`).
+/// the retry entries left say (`RetryEntry.indexed`). The documents in
+/// `replaced` are extracted again though a text is cached under their key:
+/// it is the text of the file they replaced.
 fn extractMissing(
     service: *ContentService,
     arena: std.mem.Allocator,
     docs: []content.DocIn,
     indexed: bool,
+    replaced: ?*const Replaced,
 ) ?ExtractOutcome {
     const now_ns = sys.monotonicNs();
     const cache_blocked = now_ns < service.worker.cache_unwritable_until_ns;
@@ -598,11 +631,18 @@ fn extractMissing(
     for (docs, 0..) |doc, doc_index| {
         if (doc.source != .extracted) continue;
         const text_path = service.text_cache.path(&path_buffer, doc) orelse continue;
-        if (sys.exists(text_path)) continue;
-        // Cached by an older version under another name: renamed, not
-        // extracted again (an upgrade found no index to sweep by).
-        if (service.text_cache.adoptLegacy(doc)) continue;
-        const prior = prior_retries.get(.of(doc));
+        const is_replaced = if (replaced) |by_path| by_path.contains(doc.path) else false;
+        if (!is_replaced) {
+            if (sys.exists(text_path)) continue;
+            // Cached by an older version under another name: renamed, not
+            // extracted again (an upgrade found no index to sweep by).
+            if (service.text_cache.adoptLegacy(doc)) continue;
+        }
+        // A file that replaced the one that failed under the same key (only
+        // its ctime differs) starts with no attempts and no backoff.
+        const prior_any = prior_retries.get(.of(doc));
+        const same_file = prior_any != null and prior_any.?.doc.ctime == doc.ctime;
+        const prior = if (same_file) prior_any else null;
         const attempts: u8 = if (prior) |p| p.attempts else 0;
         const waiting_backoff = prior != null and now_ns < prior.?.next_retry_ns;
         if (cache_blocked or waiting_backoff) {
@@ -896,6 +936,9 @@ const Diff = struct {
     /// Documents to retry that still wait out their backoff, as they were
     /// (`indexedChanges`): kept for the next check.
     waiting: []const RetryEntry = &.{},
+    /// Of `gone`, the ids whose document is in `added` again as another
+    /// file under the same text cache key (`replacedUnderSameKey`).
+    replaced: []const u32 = &.{},
 };
 
 /// Called on the service thread, the only one that replaces the index, so
@@ -916,11 +959,13 @@ fn diff(
     }
     var unreadable: std.StringHashMapUnmanaged(Unreadable) = .empty;
     for (service.worker.unreadable.items) |entry| try unreadable.put(arena, entry.path, entry);
+    const now_ns = sys.monotonicNs();
     const seen = try arena.alloc(bool, index.docs_count);
     @memset(seen, false);
     var gone: std.ArrayList(u32) = .empty;
     var added: std.ArrayList(content.DocIn) = .empty;
     var reextract: std.ArrayList(content.DocIn) = .empty;
+    var replaced: std.ArrayList(u32) = .empty;
     for (docs) |doc| {
         if (ids.get(doc.path)) |id| {
             seen[id] = true;
@@ -931,9 +976,9 @@ fn diff(
                 continue;
             }
             try gone.append(arena, id);
-            service.forgetReplacedText(index.docIn(id), doc);
+            if (replacedUnderSameKey(index.docIn(id), doc)) try replaced.append(arena, id);
         } else if (unreadable.get(doc.path)) |entry| {
-            if (stillUnreadable(entry, doc)) continue;
+            if (stillUnreadable(entry, doc, now_ns)) continue;
         }
         try added.append(arena, doc);
     }
@@ -943,19 +988,33 @@ fn diff(
         if (seen[id]) continue;
         try gone.append(arena, id);
     }
-    return .{ .gone = gone.items, .added = added.items, .reextract = reextract.items };
+    return .{
+        .gone = gone.items,
+        .added = added.items,
+        .reextract = reextract.items,
+        .replaced = replaced.items,
+    };
 }
 
-/// Whether `doc` is the file a build could not read, unchanged since:
-/// reading it again would fail again.
-fn stillUnreadable(entry: Unreadable, doc: content.DocIn) bool {
-    return entry.mtime == doc.mtime and entry.size == doc.size and entry.ctime == doc.ctime;
+/// Whether `doc` is the file a build could not read, unchanged since and
+/// not due to be read again: reading it would fail again.
+fn stillUnreadable(entry: Unreadable, doc: content.DocIn, now_ns: u64) bool {
+    if (!entry.sameVersion(doc)) return false;
+    const retry_at_ns = entry.retry_at_ns orelse return true;
+    return now_ns < retry_at_ns;
 }
 
-/// Records the plain files the build of `input` failed to open with persistent
-/// permission denial (`denied_ids`): transient failures (`EMFILE`, `EIO`, etc.)
-/// are left out of `worker.unreadable` so the next listing retries them.
-fn commitUnreadable(service: *ContentService, input: BuildInput, denied_ids: []const u32) void {
+/// Records the plain files the build of `input` could not read: denied
+/// ones until they change, the others (`ReadFailures.unavailable`) until a
+/// backoff that doubles each time the same version fails again. Without
+/// it, a `.txt` on a bad sector was added by every listing: an update,
+/// two fsyncs and another removed row each time.
+fn commitUnreadable(
+    service: *ContentService,
+    arena: std.mem.Allocator,
+    input: BuildInput,
+    failures: *const ReadFailures,
+) void {
     service.assertWorkerThread();
     const gpa = service.gpa;
     const added: []const content.DocIn, const first_id = switch (input) {
@@ -963,33 +1022,77 @@ fn commitUnreadable(service: *ContentService, input: BuildInput, denied_ids: []c
         .update => |changed| .{ changed.added, service.current().?.docs_count - changed.added.len },
     };
     const entries = &service.worker.unreadable;
+    // The entries of the files read again, for their attempts. Out of
+    // memory, one is forgotten: its backoff starts over, nothing worse.
+    var read_again: std.StringHashMapUnmanaged(Unreadable) = .empty;
+    defer {
+        var dropped = read_again.valueIterator();
+        while (dropped.next()) |entry| gpa.free(entry.path);
+    }
     var kept_count: usize = 0;
     for (entries.items) |entry| {
-        const read_again = input == .whole or for (added) |doc| {
+        const is_read_again = input == .whole or for (added) |doc| {
             if (std.mem.eql(u8, doc.path, entry.path)) break true;
         } else false;
-        if (read_again) {
-            gpa.free(entry.path);
+        if (is_read_again) {
+            const slot = read_again.getOrPut(arena, entry.path) catch null;
+            if (slot == null or slot.?.found_existing) {
+                gpa.free(entry.path);
+            } else {
+                slot.?.value_ptr.* = entry;
+            }
             continue;
         }
         entries.items[kept_count] = entry;
         kept_count += 1;
     }
     entries.shrinkRetainingCapacity(kept_count);
-    for (denied_ids) |id| {
+    for (failures.denied.items) |id| {
         assert(id >= first_id and id - first_id < added.len);
         const doc = added[id - first_id];
         if (doc.source == .extracted) continue;
         // Out of memory: read again by the next listing, nothing worse.
-        entries.ensureUnusedCapacity(gpa, 1) catch return;
-        const owned = gpa.dupe(u8, doc.path) catch return;
-        entries.appendAssumeCapacity(.{
-            .path = owned,
-            .mtime = doc.mtime,
-            .size = doc.size,
-            .ctime = doc.ctime,
-        });
+        service.addUnreadable(doc, null, 0) catch return;
     }
+    const now_ns = sys.monotonicNs();
+    for (failures.unavailable.items) |id| {
+        assert(id >= first_id and id - first_id < added.len);
+        const doc = added[id - first_id];
+        // Its cached text could not be read: read again by the next listing.
+        if (doc.source == .extracted) continue;
+        const before = read_again.get(doc.path);
+        const failed_before = before != null and before.?.retry_at_ns != null and
+            before.?.sameVersion(doc);
+        // Read before it was due (a whole build reads every file): that
+        // failure does not count, the wait stays as it was.
+        if (failed_before and now_ns < before.?.retry_at_ns.?) {
+            service.addUnreadable(doc, before.?.retry_at_ns, before.?.attempts) catch return;
+            continue;
+        }
+        const attempts: u8 = if (failed_before) before.?.attempts +| 1 else 1;
+        const shift: u3 = @intCast(@min(attempts - 1, 4));
+        const delay_ns = service.options.read_retry_backoff_ns <<| shift;
+        service.addUnreadable(doc, now_ns +| delay_ns, attempts) catch return;
+    }
+}
+
+fn addUnreadable(
+    service: *ContentService,
+    doc: content.DocIn,
+    retry_at_ns: ?u64,
+    attempts: u8,
+) std.mem.Allocator.Error!void {
+    const entries = &service.worker.unreadable;
+    try entries.ensureUnusedCapacity(service.gpa, 1);
+    const owned = try service.gpa.dupe(u8, doc.path);
+    entries.appendAssumeCapacity(.{
+        .path = owned,
+        .mtime = doc.mtime,
+        .size = doc.size,
+        .ctime = doc.ctime,
+        .retry_at_ns = retry_at_ns,
+        .attempts = attempts,
+    });
 }
 
 /// Whether `doc` is the version of document `id` that the index holds.
@@ -1000,20 +1103,16 @@ fn unchanged(index: *const content.Index, id: u32, doc: content.DocIn) bool {
     return index.sources[id] == @backingInt(doc.source);
 }
 
-/// Deletes the cached text of `doc` when the file is another one than the
-/// version `indexed` was, under the same text cache key (mtime and size):
-/// replaced by one that kept both, which only its ctime tells. Its text is
-/// extracted again instead of reused.
-fn forgetReplacedText(service: *ContentService, indexed: content.DocIn, doc: content.DocIn) void {
-    if (doc.source != .extracted or indexed.source != .extracted) return;
-    if (indexed.mtime != doc.mtime or indexed.size != doc.size) return;
-    if (indexed.ctime == doc.ctime) return;
-    var text_path_buffer: paths.Buffer = undefined;
-    const text_path = service.text_cache.path(&text_path_buffer, doc) orelse return;
-    switch (linux.errno(linux.unlink(text_path))) {
-        .SUCCESS, .NOENT => {},
-        else => |errno| log.warn("deleting {s}: {t}", .{ text_path, errno }),
-    }
+/// Whether `doc` is another file than the version `indexed` was, under the
+/// same text cache key (mtime and size): replaced by one that kept both,
+/// which only its ctime tells (a `chmod` looks the same, and costs an
+/// extraction). Its text is extracted again over the cached one
+/// (`extractMissing`), which stays until then: deleted first, a failed
+/// extraction took the document out of the search (`keepReplaced`).
+fn replacedUnderSameKey(indexed: content.DocIn, doc: content.DocIn) bool {
+    if (doc.source != .extracted or indexed.source != .extracted) return false;
+    if (indexed.mtime != doc.mtime or indexed.size != doc.size) return false;
+    return indexed.ctime != doc.ctime;
 }
 
 const ListingStamp = struct {
@@ -1072,6 +1171,7 @@ fn indexedChanges(
     var gone: std.ArrayList(u32) = .empty;
     var added: std.ArrayList(content.DocIn) = .empty;
     var reextract: std.ArrayList(content.DocIn) = .empty;
+    var replaced: std.ArrayList(u32) = .empty;
     var path_buffer: paths.Buffer = undefined;
     for (0..index.docs_count) |doc_index| {
         const id: u32 = @intCast(doc_index);
@@ -1116,7 +1216,7 @@ fn indexedChanges(
             .source = doc.source,
             .ctime = stat.ctime,
         };
-        service.forgetReplacedText(doc, now);
+        if (replacedUnderSameKey(doc, now)) try replaced.append(arena, id);
         try added.append(arena, now);
     }
     // Not in the index (`extractMissing` left them out): as they are now,
@@ -1151,6 +1251,7 @@ fn indexedChanges(
         .added = added.items,
         .reextract = reextract.items,
         .waiting = waiting.items,
+        .replaced = replaced.items,
     };
 }
 
@@ -1209,7 +1310,7 @@ fn refresh(service: *ContentService) void {
     const name_changes = if (service.options.names) |names| names.nameChanges() else null;
     var docs: ?[]content.DocIn = null;
     var listed: ?ListingStamp = null;
-    var changed = service.changes(arena, name_changes, &docs, &listed) orelse return;
+    const changed = service.changes(arena, name_changes, &docs, &listed) orelse return;
     if (service.stop.load(.acquire)) return;
     // content.idx truncated under its mapping (it reads as zeros where it
     // lost pages): rebuilt whole, not updated.
@@ -1221,10 +1322,7 @@ fn refresh(service: *ContentService) void {
         changed.added.len == 0 and
         changed.reextract.len == 0)
     {
-        service.commitListing(listed);
-        if (service.worker.unsaved) service.retrySave();
-        if (listed != null) service.sweepText(.{ .delete = true });
-        return;
+        return service.finishUnbuilt(listed, null, false);
     }
 
     service.counters.building.store(true, .release);
@@ -1234,33 +1332,63 @@ fn refresh(service: *ContentService) void {
     // back into TextCache without rebuilding or deleting them via dropStale.
     if (service.index != null and !damaged and changed.gone.len == 0 and changed.added.len == 0) {
         const extract_start_ns = sys.monotonicNs();
-        const reextracted = service.extractMissing(arena, changed.reextract, true) orelse return;
+        const reextracted = service.extractMissing(arena, changed.reextract, true, null) orelse
+            return;
         service.counters.extract_ns_last.store(sys.monotonicNs() - extract_start_ns, .monotonic);
         if (service.stop.load(.acquire)) return;
-        service.commitListing(listed);
-        service.commitRetry(&.{ reextracted.retry, changed.waiting });
-        if (reextracted.docs.len > 0) service.publishVersionBump();
-        if (service.worker.unsaved) service.retrySave();
-        if (listed != null) service.sweepText(.{ .delete = true });
-        return;
+        const retry = [_][]const RetryEntry{ reextracted.retry, changed.waiting };
+        return service.finishUnbuilt(listed, &retry, reextracted.docs.len > 0);
     }
-    const whole = service.wantsWhole(changed);
+    service.rebuild(arena, .{
+        .changed = changed,
+        .docs = docs,
+        .listed = listed,
+        .name_changes = name_changes,
+    });
+}
+
+/// What a check found, for `rebuild`.
+const Found = struct {
+    changed: Diff,
+    /// Every file, when the check listed them.
+    docs: ?[]content.DocIn,
+    listed: ?ListingStamp,
+    name_changes: ?u64,
+};
+
+/// The part of a check that builds a new index from what it found:
+/// extracts the texts missing, then updates the index or builds it whole.
+fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) void {
+    service.assertWorkerThread();
+    var changed = found.changed;
+    var docs = found.docs;
+    var listed = found.listed;
+    var whole = service.wantsWhole(changed);
     // A whole build indexes every file: they must be listed.
     if (whole and docs == null) {
-        docs = service.listAll(arena, name_changes, &listed) orelse return;
+        docs = service.listAll(arena, found.name_changes, &listed) orelse return;
         changed = service.diff(arena, docs.?) catch return logOutOfMemory("comparing the listing");
     }
-    var start_ns = sys.monotonicNs();
-    const extracted = if (whole)
-        service.extractMissing(arena, docs.?, false) orelse return
-    else
-        service.extractMissing(arena, changed.added, false) orelse return;
-    if (whole) docs = extracted.docs else changed.added = extracted.docs;
+    // The first build: what needs no extraction is searchable meanwhile.
+    if (whole and service.index == null) {
+        if (service.publishReady(arena, docs.?)) |pending| {
+            whole = false;
+            changed = .{ .gone = &.{}, .added = pending };
+        }
+    }
+    service.adoptMoved(arena, changed);
+    const replaced = service.replacedByPath(arena, changed.replaced) orelse return;
+    const start_ns = sys.monotonicNs();
+    const to_extract = if (whole) docs.? else changed.added;
+    const extracted = service.extractMissing(arena, to_extract, false, &replaced) orelse return;
+    const kept = service.keepReplaced(arena, &replaced, extracted, &changed, whole) orelse return;
+    if (whole) docs = kept else changed.added = kept;
     // What failed to re-extract keeps its attempts and backoff.
     var reextract_retry: []const RetryEntry = &.{};
     var reextracted_count: usize = 0;
     if (!whole and changed.reextract.len > 0) {
-        const reextracted = service.extractMissing(arena, changed.reextract, true) orelse return;
+        const reextracted = service.extractMissing(arena, changed.reextract, true, null) orelse
+            return;
         reextract_retry = reextracted.retry;
         reextracted_count = reextracted.docs.len;
     }
@@ -1271,27 +1399,57 @@ fn refresh(service: *ContentService) void {
     const retry = [_][]const RetryEntry{ extracted.retry, reextract_retry, changed.waiting };
     // Only documents to retry, which failed again.
     if (!whole and changed.gone.len == 0 and changed.added.len == 0) {
-        service.commitListing(listed);
-        service.commitRetry(&retry);
-        if (reextracted_count > 0 and service.index != null) service.publishVersionBump();
-        if (service.worker.unsaved) service.retrySave();
-        if (listed != null) service.sweepText(.{ .delete = true });
-        return;
+        const bump = reextracted_count > 0 and service.index != null;
+        return service.finishUnbuilt(listed, &retry, bump);
     }
-    start_ns = sys.monotonicNs();
     const input: BuildInput = if (whole) .{ .whole = docs.? } else .{ .update = changed };
-    var denied: std.ArrayList(u32) = .empty;
-    defer denied.deinit(service.gpa);
-    const built = service.buildNext(input, &denied) orelse return;
-    if (whole) service.worker.rebuild_whole = false;
+    if (!service.buildAndPublish(arena, input, changed, &retry)) return;
+    service.commitListing(listed);
+    // A whole build listed every file as well.
+    if (listed != null) service.sweepText(.{ .delete = true });
+}
+
+/// The end of a check that built no index: what it listed and what is left
+/// to retry (`retry`, when it extracted) are kept, texts extracted again
+/// get a new version (`reextracted`: a query re-run finds them), and an
+/// index that could not be saved before is saved.
+fn finishUnbuilt(
+    service: *ContentService,
+    listed: ?ListingStamp,
+    retry: ?[]const []const RetryEntry,
+    reextracted: bool,
+) void {
+    service.commitListing(listed);
+    if (retry) |parts| service.commitRetry(parts);
+    if (reextracted) service.publishVersionBump();
+    if (service.worker.unsaved) service.retrySave();
+    if (listed != null) service.sweepText(.{ .delete = true });
+}
+
+/// Builds the next index from `input` and puts it in use; false (logged)
+/// when it could not be built. `changed` says which texts the documents
+/// taken out leave behind (`TextCache.dropStale`). `retry`, when set,
+/// becomes the list to retry (`commitRetry`).
+fn buildAndPublish(
+    service: *ContentService,
+    arena: std.mem.Allocator,
+    input: BuildInput,
+    changed: Diff,
+    retry: ?[]const []const RetryEntry,
+) bool {
+    const start_ns = sys.monotonicNs();
+    var failures: ReadFailures = .{};
+    defer failures.deinit(service.gpa);
+    const built = service.buildNext(input, &failures) orelse return false;
+    if (input == .whole) service.worker.rebuild_whole = false;
     const next_version = service.version.load(.monotonic) + 1;
     const fresh = Shared.create(service.gpa, built, next_version) catch {
         log.warn("building the content index: out of memory", .{});
-        return;
+        return false;
     };
     service.counters.build_ns_last.store(sys.monotonicNs() - start_ns, .monotonic);
     _ = service.counters.builds.fetchAdd(1, .release);
-    if (!whole) _ = service.counters.updates.fetchAdd(1, .release);
+    if (input == .update) _ = service.counters.updates.fetchAdd(1, .release);
 
     const old = blk: {
         service.lock.lockUncancelable(service.io);
@@ -1301,9 +1459,11 @@ fn refresh(service: *ContentService) void {
         service.version.store(next_version, .release);
         break :blk old;
     };
-    service.commitListing(listed);
-    service.commitRetry(&retry);
-    service.commitUnreadable(input, denied.items);
+    // Before the old index goes: the paths of documents only stat'ed
+    // (`indexedChanges`) point into it, and copying them after it was
+    // unmapped read freed memory.
+    if (retry) |parts| service.commitRetry(parts);
+    service.commitUnreadable(arena, input, &failures);
     if (service.options.on_published) |hook| hook.callback(hook.context);
     if (old) |old_shared| {
         // The service's reference: a search still reading it keeps it
@@ -1311,8 +1471,174 @@ fn refresh(service: *ContentService) void {
         service.text_cache.dropStale(service.gpa, &old_shared.index, changed.gone, changed.added);
         old_shared.release();
     }
-    // A whole build listed every file as well.
-    if (listed != null) service.sweepText(.{ .delete = true });
+    return true;
+}
+
+/// The first build, while documents wait for their text (a child process
+/// each: minutes for a few thousand PDFs, with no result meanwhile, not
+/// even from plain text): the others (plain text, texts cached already)
+/// are indexed and published first. Returns the documents left, for the
+/// caller to extract and add as an update; null when there is nothing to
+/// split, or the build failed (the caller builds everything whole then).
+fn publishReady(
+    service: *ContentService,
+    arena: std.mem.Allocator,
+    docs: []const content.DocIn,
+) ?[]content.DocIn {
+    service.assertWorkerThread();
+    assert(service.index == null);
+    var ready: std.ArrayList(content.DocIn) = .empty;
+    var pending: std.ArrayList(content.DocIn) = .empty;
+    ready.ensureTotalCapacity(arena, docs.len) catch return null;
+    pending.ensureTotalCapacity(arena, docs.len) catch return null;
+    for (docs) |doc| {
+        const has_text = doc.source == .plain or
+            service.textCached(doc) or
+            service.text_cache.adoptLegacy(doc);
+        if (has_text) ready.appendAssumeCapacity(doc) else pending.appendAssumeCapacity(doc);
+    }
+    if (ready.items.len == 0 or pending.items.len == 0) return null;
+    const nothing_taken_out: Diff = .{ .gone = &.{}, .added = &.{} };
+    const input: BuildInput = .{ .whole = ready.items };
+    if (!service.buildAndPublish(arena, input, nothing_taken_out, null)) return null;
+    return pending.items;
+}
+
+/// `Diff.replaced` by path, for `extractMissing` and `keepReplaced`.
+const Replaced = std.StringHashMapUnmanaged(u32);
+
+/// Null when out of memory (logged).
+fn replacedByPath(service: *ContentService, arena: std.mem.Allocator, ids: []const u32) ?Replaced {
+    var replaced: Replaced = .empty;
+    if (ids.len == 0) return replaced;
+    const index = service.current().?;
+    replaced.ensureTotalCapacity(arena, @intCast(ids.len)) catch {
+        logOutOfMemory("comparing the documents");
+        return null;
+    };
+    for (ids) |id| replaced.putAssumeCapacity(index.path(id), id);
+    return replaced;
+}
+
+/// What `extractMissing` left out of the documents replaced under the same
+/// text cache key (`replaced`): while the text of the version indexed is
+/// still cached, that version stays in the index, under the ctime it has
+/// there (so the next check tries again), rather than leave the search
+/// until a retry works (a timeout on a busy machine, a full disk). Its
+/// retry entry says it is indexed. Returns the documents to index (those
+/// of `outcome`, and for a whole build these versions as well); null when
+/// out of memory (logged).
+fn keepReplaced(
+    service: *ContentService,
+    arena: std.mem.Allocator,
+    replaced: *const Replaced,
+    outcome: ExtractOutcome,
+    changed: *Diff,
+    whole: bool,
+) ?[]content.DocIn {
+    if (replaced.count() == 0) return outcome.docs;
+    const index = service.current().?;
+    var indexed: std.ArrayList(content.DocIn) = .empty;
+    var indexed_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (outcome.retry) |*entry| {
+        const id = replaced.get(entry.doc.path) orelse continue;
+        if (!service.textCached(entry.doc)) continue;
+        entry.indexed = true;
+        var version = entry.doc;
+        version.ctime = index.ctimes[id];
+        indexed.append(arena, version) catch return keepReplacedOutOfMemory();
+        indexed_ids.put(arena, id, {}) catch return keepReplacedOutOfMemory();
+    }
+    if (indexed.items.len == 0) return outcome.docs;
+    if (whole) {
+        const docs_count = outcome.docs.len + indexed.items.len;
+        const docs = arena.alloc(content.DocIn, docs_count) catch return keepReplacedOutOfMemory();
+        @memcpy(docs[0..outcome.docs.len], outcome.docs);
+        @memcpy(docs[outcome.docs.len..], indexed.items);
+        return docs;
+    }
+    // An update: the version indexed is not taken out.
+    var gone_count: usize = 0;
+    for (changed.gone) |id| {
+        if (indexed_ids.contains(id)) continue;
+        changed.gone[gone_count] = id;
+        gone_count += 1;
+    }
+    changed.gone = changed.gone[0..gone_count];
+    return outcome.docs;
+}
+
+fn keepReplacedOutOfMemory() ?[]content.DocIn {
+    logOutOfMemory("keeping the documents replaced");
+    return null;
+}
+
+/// What a document taken out by a check could have moved to, by
+/// `movedKey`.
+const MovedFrom = struct {
+    id: u32,
+    gone_count: u32 = 1,
+    added_count: u32 = 0,
+};
+
+/// The identity of a file version apart from its folder, in `arena`: what
+/// each file keeps when its folder is renamed, its name included, and so
+/// its kind of document (a `mv` of the file itself changes its ctime).
+/// Files copied or unpacked together can share all of it, so a key is
+/// only trusted when one document went and one came with it
+/// (`adoptMoved`). Null when out of memory.
+fn movedKey(arena: std.mem.Allocator, doc: content.DocIn) ?[]const u8 {
+    const name_start = if (std.mem.findScalarLast(u8, doc.path, '/')) |slash| slash + 1 else 0;
+    return std.fmt.allocPrint(arena, "{d}-{d}-{d}/{s}", .{
+        doc.mtime,
+        doc.size,
+        doc.ctime,
+        doc.path[name_start..],
+    }) catch null;
+}
+
+/// Gives each document `changed` adds the text cached for one it takes
+/// out that is the same file in another folder (`movedKey`): renaming a
+/// folder of PDFs extracted every one of them again (~38 s for 274) and
+/// deleted the texts it had (`dropStale`). A key more than one document
+/// went or came with is left alone: two files of the same name, size and
+/// times (copied with `cp -a` into two folders) could get each other's
+/// text. Before `extractMissing`; out of memory, they are extracted again.
+fn adoptMoved(service: *ContentService, arena: std.mem.Allocator, changed: Diff) void {
+    service.assertWorkerThread();
+    const index = service.current() orelse return;
+    if (changed.gone.len == 0 or changed.added.len == 0) return;
+    if (index.damaged()) return;
+    var moved_from: std.StringHashMapUnmanaged(MovedFrom) = .empty;
+    for (changed.gone) |id| {
+        if (index.sources[id] != @backingInt(content.Source.extracted)) continue;
+        const key = movedKey(arena, index.docIn(id)) orelse return;
+        const slot = moved_from.getOrPut(arena, key) catch return;
+        if (slot.found_existing) {
+            slot.value_ptr.gone_count += 1;
+        } else {
+            slot.value_ptr.* = .{ .id = id };
+        }
+    }
+    if (moved_from.count() == 0) return;
+    // Keys of the added documents, in their order (null: not extracted).
+    const added_keys = arena.alloc(?[]const u8, changed.added.len) catch return;
+    for (changed.added, added_keys) |doc, *added_key| {
+        added_key.* = null;
+        if (doc.source != .extracted) continue;
+        const key = movedKey(arena, doc) orelse return;
+        const candidate = moved_from.getPtr(key) orelse continue;
+        candidate.added_count += 1;
+        added_key.* = key;
+    }
+    for (changed.added, added_keys) |doc, added_key| {
+        const candidate = moved_from.get(added_key orelse continue).?;
+        if (candidate.gone_count != 1 or candidate.added_count != 1) continue;
+        const from = index.docIn(candidate.id);
+        if (std.mem.eql(u8, from.path, doc.path)) continue;
+        if (service.textCached(doc)) continue;
+        _ = service.text_cache.adoptMoved(from, doc);
+    }
 }
 
 /// What changed since the index was built: every file listed again (no
@@ -1482,7 +1808,12 @@ fn wantsWhole(service: *const ContentService, changed: Diff) bool {
 }
 
 fn garbagePiledUp(index: *const content.Index, changed: Diff, options: Options) bool {
-    const removed_count = index.docs_removed_count + changed.gone.len;
+    // Not the documents replaced under the same text cache key: while
+    // extracting them again fails or waits, they stay as they are
+    // (`keepReplaced`), and counted, a small index was rebuilt whole at
+    // every check meanwhile.
+    const gone_count = changed.gone.len -| changed.replaced.len;
+    const removed_count = index.docs_removed_count + gone_count;
     const docs_count = index.docs_count + changed.added.len;
     if (removed_count * 100 > docs_count * options.removed_percent_max) return true;
     const segments_added = index.segments_count -| index.whole_segments_count;
@@ -1528,7 +1859,7 @@ fn buildStrategy(service: *const ContentService, input: BuildInput) BuildStrateg
 fn buildNext(
     service: *ContentService,
     input: BuildInput,
-    denied: *std.ArrayList(u32),
+    failures: *ReadFailures,
 ) ?content.Index {
     service.assertWorkerThread();
     if (input == .update) assert(service.index != null);
@@ -1537,7 +1868,8 @@ fn buildNext(
         .context = service,
         .extracted_bytes = cachedTextBytes,
         .stop = &service.stop,
-        .denied = denied,
+        .denied = &failures.denied,
+        .unavailable = &failures.unavailable,
     };
     if (std.mem.findScalarLast(u8, service.cache_path, '/')) |slash| {
         // The save below fails and says so; the index is served from memory.
@@ -1655,6 +1987,9 @@ fn retrySave(service: *ContentService) void {
     service.lock.lockSharedUncancelable(service.io);
     defer service.lock.unlockShared(service.io);
     const index = service.current() orelse return;
+    // Its file truncated under the mapping: saved, the zeros would be read
+    // back as an index. The next check rebuilds it whole instead.
+    if (index.damaged()) return;
     index.save(service.cache_path) catch |err| {
         log.warn("saving the content index: {t}", .{err});
         return;
@@ -2437,11 +2772,22 @@ test "content service: a failed re-extraction is retried in place, and retries w
         .indexed = true,
     }}});
     // Waiting its backoff: left out of what is extracted, kept with its attempts.
-    const reextracted = service.extractMissing(arena, missing.reextract, true).?;
+    const reextracted = service.extractMissing(arena, missing.reextract, true, null).?;
     try testing.expectEqual(@as(usize, 0), reextracted.docs.len);
     try testing.expectEqual(@as(usize, 1), reextracted.retry.len);
     try testing.expect(reextracted.retry[0].indexed);
     try testing.expectEqual(@as(u8, 1), reextracted.retry[0].attempts);
+    // Another file under the same key (only its ctime differs) does not
+    // wait out the backoff of the one it replaced.
+    if (haveTool("pdftotext")) {
+        var replacement = missing.reextract[0];
+        replacement.ctime += 1;
+        var replacements = [_]content.DocIn{replacement};
+        const fresh = service.extractMissing(arena, &replacements, true, null).?;
+        try testing.expectEqual(@as(usize, 0), fresh.retry.len);
+        try testing.expectEqual(@as(usize, 1), fresh.docs.len);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(text_path)));
+    }
 
     // Backoff over: tried again through `reextract`, never added as a second
     // document of the same path (which then deleted the text both shared).
@@ -3196,7 +3542,7 @@ test "content service: shutdown cancellation does not poison TextCache with empt
 
     // Setting stop during extractMissing returns null before leaveOut can poison TextCache.
     service.stop.store(true, .release);
-    try testing.expect(service.extractMissing(arena, &docs, false) == null);
+    try testing.expect(service.extractMissing(arena, &docs, false, null) == null);
     try testing.expect(!service.textCached(docs[0]));
 }
 
@@ -3446,8 +3792,438 @@ test "content service: diff tolerates truncated flags and listingReason tracks r
     try testing.expect(!svc.worker.relist_pending);
     try testing.expectEqual(@as(?ListingReason, null), svc.listingReason(1, svc.worker.listed_at_ns));
 
-    // commitUnreadable records only explicit denied_ids, not transient removed docs.
-    svc.commitUnreadable(.{ .whole = &docs }, &.{1});
+    // commitUnreadable records a denied read without a deadline.
+    var failures: ReadFailures = .{};
+    defer failures.deinit(gpa);
+    try failures.denied.append(gpa, 1);
+    svc.commitUnreadable(arena, .{ .whole = &docs }, &failures);
     try testing.expectEqual(@as(usize, 1), svc.worker.unreadable.items.len);
     try testing.expectEqualStrings("/b.txt", svc.worker.unreadable.items[0].path);
+    try testing.expectEqual(@as(?u64, null), svc.worker.unreadable.items[0].retry_at_ns);
+}
+
+test "content service: a file whose read keeps failing is read again after a backoff, not by every listing" {
+    // MYP-690: a .txt on a bad sector (EIO) or in a locked fscrypt folder
+    // (ENOKEY) was added by every listing, an update each time.
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const gpa = testing.allocator;
+    var docs = [_]content.DocIn{
+        .{ .path = "/a.txt", .mtime = 1, .size = 5 },
+        .{ .path = "/bad.txt", .mtime = 1, .size = 5 },
+    };
+    const Empty = struct {
+        fn read(
+            _: *anyopaque,
+            _: content.DocIn,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!content.ReadOutcome {
+            return .none;
+        }
+    };
+    var unused: u8 = 0;
+    const reader: content.TextReader = .{ .read = Empty.read, .context = &unused };
+    const built = try content.build(gpa, fixture.build_pool, docs[0..1], reader, null);
+    const shared = try Shared.create(gpa, built, 1);
+    const backoff_ns = 60 * std.time.ns_per_s;
+    var service: ContentService = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = fixture.root.absolute,
+        .cache_path = undefined,
+        .text_cache = undefined,
+        .search_pool = fixture.search_pool,
+        .build_pool = fixture.build_pool,
+        .options = .{ .read_retry_backoff_ns = backoff_ns },
+        .worker = .{
+            .thread_id = std.Thread.getCurrentId(),
+            .retry_arena = .init(gpa),
+        },
+        .index = shared,
+    };
+    defer {
+        for (service.worker.unreadable.items) |entry| gpa.free(entry.path);
+        service.worker.unreadable.deinit(gpa);
+        service.worker.retry_arena.deinit();
+        shared.release();
+    }
+    const arena = fixture.arena_state.allocator();
+    var failures: ReadFailures = .{};
+    defer failures.deinit(gpa);
+    try failures.unavailable.append(gpa, 1);
+
+    // The build could not read it: left out of the listings while it waits.
+    var before_ns = sys.monotonicNs();
+    service.commitUnreadable(arena, .{ .whole = &docs }, &failures);
+    try testing.expectEqual(@as(usize, 1), service.worker.unreadable.items.len);
+    var entry = service.worker.unreadable.items[0];
+    try testing.expectEqualStrings("/bad.txt", entry.path);
+    try testing.expectEqual(@as(u8, 1), entry.attempts);
+    try testing.expect(entry.retry_at_ns.? >= before_ns + backoff_ns);
+    try testing.expectEqual(@as(usize, 0), (try service.diff(arena, &docs)).added.len);
+
+    // Due: read again; failing again, it waits twice as long.
+    service.worker.unreadable.items[0].retry_at_ns = 0;
+    const due = try service.diff(arena, &docs);
+    try testing.expectEqual(@as(usize, 1), due.added.len);
+    try testing.expectEqualStrings("/bad.txt", due.added[0].path);
+    before_ns = sys.monotonicNs();
+    service.commitUnreadable(arena, .{ .whole = &docs }, &failures);
+    try testing.expectEqual(@as(usize, 1), service.worker.unreadable.items.len);
+    entry = service.worker.unreadable.items[0];
+    try testing.expectEqual(@as(u8, 2), entry.attempts);
+    try testing.expect(entry.retry_at_ns.? >= before_ns + 2 * backoff_ns);
+    try testing.expectEqual(@as(usize, 0), (try service.diff(arena, &docs)).added.len);
+
+    // Read again before it was due (a whole build reads every file): the
+    // wait stays as it was.
+    service.commitUnreadable(arena, .{ .whole = &docs }, &failures);
+    try testing.expectEqual(@as(usize, 1), service.worker.unreadable.items.len);
+    try testing.expectEqual(@as(u8, 2), service.worker.unreadable.items[0].attempts);
+    try testing.expectEqual(entry.retry_at_ns, service.worker.unreadable.items[0].retry_at_ns);
+
+    // Changed meanwhile: read again at once, and its count starts over.
+    var edited = docs;
+    edited[1].mtime = 2;
+    try testing.expectEqual(@as(usize, 1), (try service.diff(arena, &edited)).added.len);
+    service.commitUnreadable(arena, .{ .whole = &edited }, &failures);
+    try testing.expectEqual(@as(u8, 1), service.worker.unreadable.items[0].attempts);
+}
+
+test "content service: content.idx deleted while running is written again, not built in the heap" {
+    // MYP-707: a cleaner emptied ~/.cache, then a file was edited. Appending
+    // to the gone file failed, and the whole index was built in memory.
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.root.write("a.txt", "the first quetzalword\n");
+    const service = try fixture.start();
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    var saved_buffer: paths.Buffer = undefined;
+    const saved = try fixture.cache.path(&saved_buffer, "content.idx");
+    try testing.expect(sys.isRegular(saved));
+
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(saved)));
+    var path_buffer: paths.Buffer = undefined;
+    try fixture.root.write("a.txt", "the second axolotlword\n");
+    try setMtime(try fixture.root.path(&path_buffer, "a.txt"), sys.nowSeconds() - 100);
+    try pokeAndWait(service);
+    try testing.expectEqual(@as(u32, 1), service.status().updates);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "axolotlword")).len);
+    try testing.expect(sys.isRegular(saved));
+    service.lock.lockSharedUncancelable(service.io);
+    defer service.lock.unlockShared(service.io);
+    try testing.expectEqual(.mapped, service.current().?.backing);
+}
+
+/// Writes an OpenDocument text at `out` whose text is `word` and "notes",
+/// stored rather than deflated: two of them with words of one length have
+/// the same size.
+fn writeOdt(out: [:0]const u8, word: []const u8) !void {
+    var stage = try TestTree.init();
+    defer stage.deinit();
+    var xml_buffer: [256]u8 = undefined;
+    try stage.write("mimetype", "application/vnd.oasis.opendocument.text");
+    try stage.write("content.xml", try std.mem.print(
+        &xml_buffer,
+        "<?xml version=\"1.0\"?><office:document-content><text:p>{s} notes</text:p></office:document-content>",
+        .{word},
+    ));
+    const unlinked = linux.errno(linux.unlink(out));
+    try testing.expect(unlinked == .SUCCESS or unlinked == .NOENT);
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{ "zip", "-0", "-q", "-X", out, "mimetype", "content.xml" },
+        .cwd = .{ .path = stage.absolute },
+    });
+    testing.allocator.free(result.stdout);
+    testing.allocator.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+}
+
+test "content service: a folder of documents renamed keeps their texts instead of extracting them again" {
+    // MYP-708: the text cache is keyed by path, and `mv ~/Documents ~/Docs`
+    // extracted every document again, then deleted the texts it had.
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    try fixture.root.mkdir("papers");
+    var odt_buffer: paths.Buffer = undefined;
+    try writeOdt(try fixture.root.path(&odt_buffer, "papers/doc.odt"), "quokka");
+    const service = try fixture.start();
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    try testing.expectEqual(@as(u32, 1), service.status().extractions);
+
+    var from_buffer: paths.Buffer = undefined;
+    var to_buffer: paths.Buffer = undefined;
+    try sys.rename(
+        try fixture.root.path(&from_buffer, "papers"),
+        try fixture.root.path(&to_buffer, "archive"),
+    );
+    try pokeAndWait(service);
+    try testing.expectEqual(@as(u32, 1), service.status().extractions);
+    const hits = try fixture.find(service, "quokka");
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expect(std.mem.endsWith(u8, hits[0].path, "/archive/doc.odt"));
+    try testing.expect(hits[0].extracted);
+    try testing.expectEqual(@as(usize, 1), try countText(service, ""));
+}
+
+test "content service: a document replaced under the same mtime and size keeps its text until extracting again works" {
+    // MYP-724: its cached text was deleted before extracting the new file,
+    // and when that failed for now the document left the search.
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    var odt_buffer: paths.Buffer = undefined;
+    const odt = try fixture.root.path(&odt_buffer, "doc.odt");
+    try writeOdt(odt, "wombat");
+    try setMtimeNs(odt, 1_700_000_000, 0);
+    var stage = try TestTree.init();
+    defer stage.deinit();
+    var other_buffer: paths.Buffer = undefined;
+    const other = try stage.path(&other_buffer, "other.odt");
+    try writeOdt(other, "walrus");
+    var walrus_buffer: paths.Buffer = undefined;
+    const walrus_zip = try readAll(other, &walrus_buffer);
+
+    const service = try fixture.startWith(.{
+        .refresh_interval_ns = std.math.maxInt(u64),
+        .poke_interval_ns_min = 0,
+        .cache_write_backoff_ns = 0,
+    });
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
+    const builds = service.status().builds;
+
+    // Replaced, and its text cannot be written for now (a full disk).
+    try replaceKeepingMtime(&fixture.root, "doc.odt", walrus_zip);
+    var text_dir_buffer: paths.Buffer = undefined;
+    const text_dir = try fixture.cache.path(&text_dir_buffer, "text");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_dir, 0o500)));
+    defer _ = linux.chmod(text_dir, 0o700);
+    try pokeAndWait(service);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
+    try testing.expectEqual(@as(usize, 1), try countText(service, ""));
+    // Nothing to build meanwhile: in an index of one document, counted as
+    // removed, it was rebuilt whole at every check.
+    try pokeAndWait(service);
+    try testing.expectEqual(builds, service.status().builds);
+
+    // Writable again: extracted at the next check, the old text replaced.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_dir, 0o700)));
+    try pokeAndWait(service);
+    try testing.expectEqual(@as(usize, 0), (try fixture.find(service, "wombat")).len);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "walrus")).len);
+    try testing.expectEqual(@as(usize, 1), try countText(service, ""));
+}
+
+/// What each publish showed, recorded by `on_published`.
+const Publishes = struct {
+    service: std.atomic.Value(?*ContentService) = .init(null),
+    count: usize = 0,
+    docs: [4]usize = @splat(0),
+    extracted: [4]usize = @splat(0),
+
+    fn record(context: ?*anyopaque) void {
+        const publishes: *Publishes = @ptrCast(@alignCast(context.?));
+        // Set once `startWith` returns, which the first check may beat.
+        const service = for (0..2000) |_| {
+            if (publishes.service.load(.acquire)) |service| break service;
+            sys.sleepUs(1_000);
+        } else return;
+        if (publishes.count == publishes.docs.len) return;
+        const status_now = service.status();
+        publishes.docs[publishes.count] = status_now.docs;
+        publishes.extracted[publishes.count] = status_now.extracted;
+        publishes.count += 1;
+    }
+};
+
+test "content service: the first build publishes plain text before extracting documents" {
+    // MYP-728: with no index, nothing could be found, not even plain text,
+    // until every PDF had been extracted (minutes for a few thousand).
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    try fixture.root.write("a.txt", "plain kiwiword here\n");
+    var odt_buffer: paths.Buffer = undefined;
+    try writeOdt(try fixture.root.path(&odt_buffer, "doc.odt"), "quokka");
+    {
+        var publishes: Publishes = .{};
+        const service = try fixture.startWith(.{
+            .refresh_interval_ns = std.math.maxInt(u64),
+            .poke_interval_ns_min = 0,
+            .on_published = .{ .callback = Publishes.record, .context = &publishes },
+        });
+        publishes.service.store(service, .release);
+        defer service.shutdown();
+        try waitChecks(service, 1);
+        // The plain file alone first, then the document added by an update.
+        try testing.expectEqual(@as(usize, 2), publishes.count);
+        try testing.expectEqual(@as(usize, 1), publishes.docs[0]);
+        try testing.expectEqual(@as(usize, 0), publishes.extracted[0]);
+        try testing.expectEqual(@as(usize, 2), publishes.docs[1]);
+        try testing.expectEqual(@as(usize, 1), publishes.extracted[1]);
+        try testing.expectEqual(@as(u32, 2), service.status().builds);
+        try testing.expectEqual(@as(u32, 1), service.status().updates);
+        try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "kiwiword")).len);
+        try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "quokka")).len);
+    }
+
+    // Restarted with every text cached: one whole build again.
+    var saved_buffer: paths.Buffer = undefined;
+    const saved = try fixture.cache.path(&saved_buffer, "content.idx");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(saved)));
+    const restarted = try fixture.start();
+    defer restarted.shutdown();
+    try waitChecks(restarted, 1);
+    try testing.expectEqual(@as(u32, 1), restarted.status().builds);
+    try testing.expectEqual(@as(u32, 0), restarted.status().extractions);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(restarted, "quokka")).len);
+}
+
+test "content service: a failed extraction found without listing outlives the index it came from" {
+    // A check that only stat'ed the indexed files takes their paths from
+    // the index in use. Their retry entries were copied once that index
+    // had been let go (unmapped), reading freed memory.
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    var odt_buffer: paths.Buffer = undefined;
+    const odt = try fixture.root.path(&odt_buffer, "doc.odt");
+    try writeOdt(odt, "wombat");
+    var stage = try TestTree.init();
+    defer stage.deinit();
+    var other_buffer: paths.Buffer = undefined;
+    const other = try stage.path(&other_buffer, "other.odt");
+    try writeOdt(other, "walrus");
+    var walrus_buffer: paths.Buffer = undefined;
+    const walrus_zip = try readAll(other, &walrus_buffer);
+    var names_path_buffer: paths.Buffer = undefined;
+    const names_path = try fixture.cache.path(&names_path_buffer, "files.idx");
+    const root = fixture.root.absolute;
+    const names = try Service.start(testing.allocator, testing.io, root, names_path);
+    defer names.shutdown();
+    _ = try Service.waitNames(names, null);
+    const service = try fixture.startWith(.{
+        .refresh_interval_ns = std.math.maxInt(u64),
+        .poke_interval_ns_min = 0,
+        .removed_percent_max = 100,
+        .names = names,
+    });
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "wombat")).len);
+
+    // Edited in place (no name change, so no listing), and its text
+    // cannot be written: taken out of the index, kept to retry.
+    var text_dir_buffer: paths.Buffer = undefined;
+    const text_dir = try fixture.cache.path(&text_dir_buffer, "text");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_dir, 0o500)));
+    defer _ = linux.chmod(text_dir, 0o700);
+    try fixture.root.write("doc.odt", walrus_zip);
+    try setMtime(odt, sys.nowSeconds() - 100);
+    const listings = service.status().listings;
+    try pokeAndWait(service);
+    try testing.expectEqual(listings, service.status().listings);
+    try testing.expectEqual(@as(usize, 0), (try fixture.find(service, "wombat")).len);
+    try testing.expectEqual(@as(u32, 1), service.status().updates);
+}
+
+test "content service: a moved document takes a cached text only when nothing else shares its name, size and times" {
+    // Files copied with `cp -a` or unpacked together can share name, mtime,
+    // size and (coarse) ctime: one could get another one's text.
+    var cache_dir = try TestTree.init();
+    defer cache_dir.deinit();
+    const gpa = testing.allocator;
+    const pool = try Pool.create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const extracted: content.DocIn = .{
+        .path = "",
+        .mtime = 1_700_000_000_000_000_000,
+        .size = 100,
+        .source = .extracted,
+        .ctime = 1_700_000_000_000_000_001,
+    };
+    var indexed: [3]content.DocIn = @splat(extracted);
+    indexed[0].path = "/home/u/one/report.pdf";
+    indexed[1].path = "/home/u/two/report.pdf";
+    indexed[2].path = "/home/u/three/notes.pdf";
+    const Empty = struct {
+        fn read(
+            _: *anyopaque,
+            _: content.DocIn,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!content.ReadOutcome {
+            return .none;
+        }
+    };
+    var unused: u8 = 0;
+    const reader: content.TextReader = .{ .read = Empty.read, .context = &unused };
+    const shared = try Shared.create(gpa, try content.build(gpa, pool, &indexed, reader, null), 1);
+    var service: ContentService = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = "/home/u",
+        .cache_path = undefined,
+        .text_cache = try TextCache.init(gpa, cache_dir.absolute),
+        .search_pool = pool,
+        .build_pool = pool,
+        .options = .{},
+        .worker = .{
+            .thread_id = std.Thread.getCurrentId(),
+            .retry_arena = .init(gpa),
+        },
+        .index = shared,
+    };
+    defer {
+        service.text_cache.deinit(gpa);
+        service.worker.retry_arena.deinit();
+        shared.release();
+    }
+    var path_buffer: paths.Buffer = undefined;
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[0]).?, "first words");
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[1]).?, "second words");
+    try sys.writeFile(service.text_cache.path(&path_buffer, indexed[2]).?, "third words");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Both report.pdf moved: which text is whose cannot be told, both are
+    // extracted again. notes.pdf alone has its key: it keeps its text.
+    var moved: [3]content.DocIn = @splat(extracted);
+    moved[0].path = "/home/u/new/one/report.pdf";
+    moved[1].path = "/home/u/new/two/report.pdf";
+    moved[2].path = "/home/u/new/three/notes.pdf";
+    var all_gone = [_]u32{ 0, 1, 2 };
+    service.adoptMoved(arena, .{ .gone = &all_gone, .added = &moved });
+    try testing.expect(!service.textCached(moved[0]));
+    try testing.expect(!service.textCached(moved[1]));
+    try testing.expectEqual(@as(u64, "third words".len), service.text_cache.size(moved[2]));
+
+    // One of them moved, and another file of that name, size and times
+    // came: neither is trusted.
+    var arrived: [2]content.DocIn = @splat(extracted);
+    arrived[0].path = "/home/u/elsewhere/report.pdf";
+    arrived[1].path = "/home/u/copy/report.pdf";
+    var first_gone = [_]u32{0};
+    service.adoptMoved(arena, .{ .gone = &first_gone, .added = &arrived });
+    try testing.expect(!service.textCached(arrived[0]));
+    try testing.expect(!service.textCached(arrived[1]));
+
+    // One went and one came: the same file, its text kept.
+    service.adoptMoved(arena, .{ .gone = &first_gone, .added = arrived[0..1] });
+    try testing.expectEqual(@as(u64, "first words".len), service.text_cache.size(arrived[0]));
 }

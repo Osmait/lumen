@@ -4,6 +4,7 @@
 //! the registry's arena; the window owns it once delivered.
 
 const std = @import("std");
+const core = @import("core");
 const item_mod = @import("../item.zig");
 const themes = @import("../ui/themes.zig");
 const layout_mod = @import("../layout.zig");
@@ -140,6 +141,10 @@ pub const Registry = struct {
     /// lumen.set in the style: defaults the UI applies when the style is
     /// chosen (unlike init.lua's, they fix nothing).
     style_settings: []const SettingOverride = &.{},
+    /// The style the files were loaded with (Host.style, empty for none):
+    /// `style_settings` are its. A reload already under way when another
+    /// style was chosen delivers the one before (MYP-723).
+    style: StyleName = .{},
     /// `lumen.layout { ... }`: the window's structure.
     layout: layout_mod.Layout = .{},
     /// Whether any file called lumen.layout (its size and place then win
@@ -147,6 +152,9 @@ pub const Registry = struct {
     has_layout: bool = false,
     problems: []const Problem = &.{},
     arena: std.heap.ArenaAllocator,
+
+    /// A style's name, as the host keeps it (Host.style).
+    pub const StyleName = core.FixedStr(64);
 
     pub fn destroy(registry: *Registry, gpa: std.mem.Allocator) void {
         registry.arena.deinit();

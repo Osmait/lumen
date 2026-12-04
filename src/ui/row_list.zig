@@ -124,10 +124,23 @@ pub fn addSection(ui: *Ui, title: [:0]const u8) void {
 fn deferRow(ui: *Ui, pending_row: Pending) bool {
     const eager = ui.rows.items.len < eager_rows and ui.pending.items.len == 0;
     if (ui.grid_mode or eager) return false;
-    ui.pending.append(ui.query_arena.allocator(), pending_row) catch return false;
+    if (!queueRow(&ui.pending, ui.query_arena.allocator(), pending_row)) return false;
     if (!ui.pending_idle.active()) {
         ui.pending_idle = glib.loop.addIdleFull(glib.loop.priority_low, Ui, ui, onPendingRows);
     }
+    return true;
+}
+
+/// Queues `pending_row`. False when it could not be and none waits before
+/// it: the caller builds it now. Out of memory with rows queued it is left
+/// out, because built ahead of them, the rows queued earlier would come
+/// after it, out of order (MYP-725).
+fn queueRow(
+    pending: *std.ArrayList(Pending),
+    arena: std.mem.Allocator,
+    pending_row: Pending,
+) bool {
+    pending.append(arena, pending_row) catch return pending.items.len > 0;
     return true;
 }
 
@@ -204,18 +217,25 @@ fn buildItemRow(ui: *Ui, item_index: usize) void {
     assert(item_index < ui.items.items.len);
     if (lastItemRow(ui)) |previous| assert(previous < item_index);
     // The grid has no section rows: a child's index is its item's.
-    if (ui.grid_mode) assert(ui.rows.items.len == item_index);
+    if (ui.grid_mode) assert(ui.rows.items.len <= item_index);
     const arena = ui.query_arena.allocator();
     const item = ui.items.items[item_index];
     // Room first: a widget without its `rows` entry would shift every later
     // row's index (and `onRowActivated` would select the wrong item).
     ui.rows.ensureUnusedCapacity(arena, 1) catch return;
     if (ui.grid_mode) {
+        // A cell left out (out of memory) leaves out every cell after it:
+        // their indexes in the grid would be their items' no more
+        // (MYP-725).
+        if (ui.rows.items.len < item_index) return;
         const cell_width_px = window_layout.gridCellWidth(ui);
         // Pictures as sharp as the monitor shows them (2 on HiDPI).
         const scale = @max(gtk.widget(ui.grid).scaleFactor(), 1);
         const cell = widgets.gridCell(&ui.row_look, item, cell_width_px, scale);
         ui.grid.append(cell);
+        // Without its child, the cell has no `rows` entry: it stays inert
+        // (`onGridActivated` passes over cells past `rows`), and the cells
+        // after it are left out, as above.
         const child = ui.grid.childAtIndex(@intCast(item_index)) orelse return;
         // As a list row (gtk.listBoxRow): a click keeps the search bar's focus.
         gtk.unfocusable(child);
@@ -594,4 +614,24 @@ test "hint text is joined on the stack, cut as valid UTF-8" {
     try std.testing.expect(cut.len < hint_bytes_max);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
     try std.testing.expectEqual(@as(u8, 0), cut.ptr[cut.len]);
+}
+
+test "out of memory, a row is never built ahead of the rows queued before it (MYP-725)" {
+    var failing: std.testing.FailingAllocator = .init(
+        std.testing.allocator,
+        .{ .fail_index = 1, .resize_fail_index = 0 },
+    );
+    const gpa = failing.allocator();
+    var pending: std.ArrayList(Pending) = .empty;
+    defer pending.deinit(gpa);
+    // None queued: the caller may still build the row now, in order.
+    var nothing_queued: std.ArrayList(Pending) = .empty;
+    const failing_gpa = std.testing.failing_allocator;
+    try std.testing.expect(!queueRow(&nothing_queued, failing_gpa, .{ .item = 0 }));
+    // Rows queued: the next is left out rather than built before them.
+    try std.testing.expect(queueRow(&pending, gpa, .{ .item = 0 }));
+    while (pending.items.len < pending.capacity) pending.appendAssumeCapacity(.{ .item = 1 });
+    const queued_count = pending.items.len;
+    try std.testing.expect(queueRow(&pending, gpa, .{ .item = queued_count }));
+    try std.testing.expectEqual(queued_count, pending.items.len);
 }

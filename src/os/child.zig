@@ -39,8 +39,10 @@ pub const Options = struct {
     /// Null: none.
     limits: ?Limits = null,
     /// Confined (`sandbox.zig`): no file written or removed, no socket, no
-    /// other process touched, as far as the kernel allows; the limits are
-    /// then set before exec. Needs `environ = .empty`.
+    /// other process signalled, limited, reniced or traced, and no way out
+    /// of its process group, as far as the kernel allows (its list says
+    /// what is not covered); the limits are then set before exec. Needs
+    /// `environ = .empty`.
     sandbox: bool = false,
 };
 

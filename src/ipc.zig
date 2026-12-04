@@ -3,7 +3,10 @@
 //!
 //! A request is the arguments, each as a little-endian u32 length and its
 //! bytes after a u32 count, then the rest of the stream: a payload (the copy
-//! `--clip-store` hands over). The client shuts its side down when done.
+//! `--clip-store` hands over). The client shuts its sending side down when
+//! done and keeps the socket open for the answer; one that closes it
+//! instead died or gave up partway, and the daemon drops what it sent
+//! (src/sys/ipc_server.zig): the payload has no length of its own.
 //! The answer is a status byte, the u32 length of what goes to stdout, that
 //! text, and what goes to stderr until the end.
 

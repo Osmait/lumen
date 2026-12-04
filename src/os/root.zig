@@ -4,14 +4,15 @@
 //! Callers see one namespace (`os.openDir`, `os.monotonicNs`); the code is
 //! grouped by topic, one file each:
 //!
-//! - `syscall.zig`: a raw result checked into `Error`; closing a descriptor.
+//! - `syscall.zig`: a raw result checked into `Error`; closing a descriptor,
+//!   or every one above the standard streams at the next exec.
 //! - `stat.zig`: what a path is (kind, size, mtime) and whether it changed.
 //! - `folder.zig`: folders read straight from getdents64, made, owner-only.
 //! - `file.zig`: regular files read and written whole, replaced atomically,
 //!   grown in place, mapped.
 //! - `mapguard.zig`: those mappings kept alive when another process
 //!   truncates the file (SIGBUS).
-//! - `mounts.zig`: mount points whose file system can hang a `stat`.
+//! - `mounts.zig`: mount points, and whose file system can hang a `stat`.
 //! - `time.zig`: clocks and sleeping.
 //! - `wait.zig`: waiting on a descriptor or for a child to exit.
 //! - `unix.zig`: Unix sockets, reads and writes with a deadline.
@@ -36,6 +37,7 @@ pub const sandbox = @import("sandbox.zig");
 
 pub const Error = syscall.Error;
 pub const close = syscall.close;
+pub const closeOnExecFrom3 = syscall.closeOnExecFrom3;
 
 pub const Stamp = stat.Stamp;
 pub const Kind = stat.Kind;
@@ -56,6 +58,7 @@ pub const subdirs = folder.subdirs;
 pub const mkdirP = folder.mkdirP;
 pub const makePrivate = folder.makePrivate;
 pub const ensurePrivateDir = folder.ensurePrivateDir;
+pub const openPrivateDir = folder.openPrivateDir;
 
 pub const openRegular = file.openRegular;
 pub const ensurePrivateFile = file.ensurePrivateFile;
@@ -82,8 +85,15 @@ pub const unmap = file.unmap;
 pub const mappingDamaged = file.mappingDamaged;
 pub const mappingPagesReplaced = mapguard.replacedPages;
 
+pub const Mount = mounts.Mount;
 pub const slowMounts = mounts.slowMounts;
+pub const readMountinfo = mounts.readMountinfo;
+pub const mountsIn = mounts.mountsIn;
+pub const slowPaths = mounts.slowPaths;
+pub const freeMounts = mounts.freeMounts;
 pub const isAtOrBelow = mounts.isAtOrBelow;
+pub const reachesMount = mounts.reachesMount;
+pub const resolvePath = mounts.resolvePath;
 pub const freeList = mounts.freeList;
 
 pub const nowSeconds = time.nowSeconds;
