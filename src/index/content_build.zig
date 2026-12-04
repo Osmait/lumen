@@ -58,7 +58,8 @@ const round_pairs_max = segment_pairs_max;
 /// - `text`: usable text is in `text` (indexed and searched)
 /// - `none`: permanently empty/unindexable for this version (missing, non-regular, binary, oversized)
 /// - `denied`: persistent permission denial (`EACCES`/`EPERM`); suppressed until metadata changes
-/// - `unavailable`: transient open/read error (`EMFILE`/`ENFILE`/`EIO`/`ReadFailed`); retried next listing
+/// - `unavailable`: any other open/read error (`EMFILE`/`EIO`/`ENOKEY`/`ReadFailed`); retried
+///   later, with a backoff since it may well last (a bad sector, a locked fscrypt folder)
 pub const ReadOutcome = enum { text, none, denied, unavailable };
 
 /// Reads a document's text into `text` for indexing or verifying. Running out
@@ -84,6 +85,8 @@ pub const TextReader = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// When set, receives doc ids whose read failed persistently (`error.Access`).
     denied: ?*std.ArrayList(u32) = null,
+    /// When set, receives doc ids whose read failed otherwise (`.unavailable`).
+    unavailable: ?*std.ArrayList(u32) = null,
 
     fn stopped(reader: TextReader) bool {
         const stop = reader.stop orelse return false;
@@ -105,9 +108,9 @@ pub const TextReader = struct {
 };
 
 /// Plain text of a file: up to `text_bytes_max` bytes, rejected if binary
-/// (a NUL in the first 8 KB, git's rule). Transient/permission open or read
-/// errors return `.unavailable` so the caller can retry later instead of
-/// recording the file as empty.
+/// (a NUL in the first 8 KB, git's rule). A denied open is `.denied`, any
+/// other open or read error `.unavailable`: the caller tries again later
+/// instead of recording the file as empty.
 pub fn readPlain(
     gpa: std.mem.Allocator,
     path: []const u8,
@@ -558,6 +561,7 @@ fn indexDocs(
 ) FileError!void {
     const gpa = sink.gpa;
     if (text.denied) |denied_out| denied_out.clearRetainingCapacity();
+    if (text.unavailable) |unavailable_out| unavailable_out.clearRetainingCapacity();
     var pairs: std.ArrayList(u64) = .empty;
     defer pairs.deinit(gpa);
     var scratch: std.ArrayList(u64) = .empty;
@@ -596,7 +600,10 @@ fn indexDocs(
                     try unavailable.append(gpa, doc_id);
                     if (text.denied) |denied_out| try denied_out.append(gpa, doc_id);
                 },
-                .unavailable => try unavailable.append(gpa, doc_id),
+                .unavailable => {
+                    try unavailable.append(gpa, doc_id);
+                    if (text.unavailable) |unavailable_out| try unavailable_out.append(gpa, doc_id);
+                },
                 .text, .none => {},
             }
         }
@@ -1511,7 +1518,7 @@ test "segmentPairs rejects keys past trigram_mask instead of panicking in pairOf
     try testing.expectError(error.BadIndex, segmentPairs(gpa, &dummy, segment, flags, &out));
 }
 
-test "readPlain distinguishes .denied from .unavailable and indexDocs tracks only .denied" {
+test "readPlain distinguishes .denied from .unavailable and indexDocs reports each apart" {
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     var test_dir = try sys.TestDir.init();
@@ -1542,6 +1549,8 @@ test "readPlain distinguishes .denied from .unavailable and indexDocs tracks onl
     _ = outcomes;
     var denied_ids: std.ArrayList(u32) = .empty;
     defer denied_ids.deinit(gpa);
+    var unavailable_ids: std.ArrayList(u32) = .empty;
+    defer unavailable_ids.deinit(gpa);
     var unused: u8 = 0;
     const docs = [_]DocIn{
         .{ .path = "/ok", .mtime = 1, .size = 11 },
@@ -1552,10 +1561,12 @@ test "readPlain distinguishes .denied from .unavailable and indexDocs tracks onl
         .read = FakeReader.read,
         .context = &unused,
         .denied = &denied_ids,
+        .unavailable = &unavailable_ids,
     }, null);
     defer idx.deinit(gpa);
     try testing.expect(!idx.removed(0));
     try testing.expect(idx.removed(1));
     try testing.expect(idx.removed(2));
     try testing.expectEqualSlices(u32, &.{1}, denied_ids.items);
+    try testing.expectEqualSlices(u32, &.{2}, unavailable_ids.items);
 }
