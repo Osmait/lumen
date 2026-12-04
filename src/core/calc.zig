@@ -103,21 +103,40 @@ fn splitConversion(text: []const u8) ?Result {
         parser.skipSpaces();
         if (parser.offset != expression.len) continue;
 
-        const scaled = amount * source.factor;
-        const base = Parser.cleanNearZero(
-            scaled + source.offset,
-            @max(@abs(scaled), @abs(source.offset)),
-        );
-        const shifted = Parser.cleanNearZero(
-            base - target.offset,
-            @max(@abs(base), @abs(target.offset)),
-        );
-        const converted = shifted / target.factor;
+        const converted = if (source.dimension == .temperature)
+            convertTemperature(amount, source, target)
+        else
+            amount * source.factor / target.factor;
         // "1e308 km to mm" overflows; "(-1)^0.5 m to ft" is nan.
         if (!std.math.isFinite(converted)) return null;
         return .{ .value = converted, .unit = target.names[0], .from_unit = source.names[0] };
     }
     return null;
+}
+
+/// `amount` degrees of `source` in `target`, as one fraction of whole
+/// numbers: (amount * 100 * target ratio + constant) / (100 * source
+/// ratio), so a whole amount rounds only once, in the division. Chaining
+/// a factor of 5/9 and offsets like 273.15 through kelvin left noise in
+/// the 15th digit, which is copied: "37 c to f" as 98.5999999999999
+/// (MYP-674).
+fn convertTemperature(amount: f64, source: *const units.Unit, target: *const units.Unit) f64 {
+    assert(source.dimension == .temperature);
+    assert(target.dimension == .temperature);
+    // amount * 500 / 500 need not give back amount.
+    if (source == target) return amount;
+    const source_ratio = source.degrees_per_5_celsius;
+    const target_ratio = target.degrees_per_5_celsius;
+    const scaled = amount * (100 * target_ratio);
+    const constant = target.celsius_zero_hundredths * source_ratio -
+        source.celsius_zero_hundredths * target_ratio;
+    // A reading that is a decimal fraction ("-459.67 f to k") can still
+    // leave dust where it cancels the constant.
+    const numerator = Parser.cleanNearZero(
+        scaled + constant,
+        @max(@abs(scaled), @abs(constant)),
+    );
+    return numerator / (100 * source_ratio);
 }
 
 fn lastIndexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
@@ -133,7 +152,8 @@ fn lastIndexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
 // ---------------------------------------------------------------- formatting
 
 /// Formats for display: thousands separators and at most 4 decimals, or
-/// 4 significant digits below 1 ("1,234.5", "6.2137", "0.0001429").
+/// 4 significant digits below 1 ("1,234.5", "6.2137", "0.0001429"), and
+/// never more than the 15 significant digits `formatPlain` copies.
 /// Copying uses `formatPlain`, at full precision. Never writes past
 /// `display_buffer` (32 bytes always suffice; a shorter one may get a
 /// truncated result).
@@ -141,13 +161,16 @@ pub fn formatDisplay(display_buffer: []u8, value: f64) []const u8 {
     var raw: [64]u8 = undefined;
     // Within formatPlain's fixed-point range, fixed point rounded from the
     // exact value: 4 decimals, more for small values (4 fixed decimals
-    // showed 1/7000 as "0.0001", one significant digit).
+    // showed 1/7000 as "0.0001", one significant digit), fewer for large
+    // ones, never past the digits formatPlain copies (from 1e11 on, 4
+    // decimals showed binary noise that was not copied).
     const fixed_point = @abs(value) >= plain_fixed_min and @abs(value) < plain_fixed_max;
     const display_digits = 4;
-    const plain = if (fixed_point)
-        fixed(&raw, value, @max(display_digits, significantDecimals(value, display_digits)))
-    else
-        formatPlain(&raw, value);
+    const decimals = if (fixed_point) @min(
+        @max(display_digits, significantDecimals(value, display_digits)),
+        significantDecimals(value, plain_digits),
+    ) else 0;
+    const plain = if (fixed_point) fixed(&raw, value, decimals) else formatPlain(&raw, value);
     // Exponents, inf and nan are left alone.
     if (std.mem.findAny(u8, plain, "ein") != null) return copyInto(display_buffer, plain);
     const negative = plain.len > 0 and plain[0] == '-';
@@ -324,6 +347,12 @@ test "formatting" {
         .{ "19.99 * 100000", "1,999,000", "1999000" },
         .{ "1.005 * 1000000", "1,005,000", "1005000" },
         .{ "0.1 + 0.2", "0.3", "0.3" },
+        // From 1e11 on, 4 decimals would be more than the 15 digits an f64
+        // holds and is copied with (MYP-693).
+        .{ "10000000000000.1 + 0.2", "10,000,000,000,000.3", "10000000000000.3" },
+        .{ "1e14 / 3", "33,333,333,333,333.3", "33333333333333.3" },
+        .{ "123456789012345.6 * 1", "123,456,789,012,346", "123456789012346" },
+        .{ "123456789012.3456 * 1", "123,456,789,012.346", "123456789012.346" },
     }) |case| {
         const input, const shown, const copied = case;
         const value = evaluate(input).?.value;
@@ -427,14 +456,18 @@ test "hostile input: deep nesting, overflowing conversions, huge values" {
     try std.testing.expectEqualStrings("nan", formatDisplay(&text_buffer, std.math.nan(f64)));
     try std.testing.expectEqualStrings("0", formatDisplay(&text_buffer, -0.0));
     try std.testing.expectEqualStrings("0", formatPlain(&text_buffer, -0.0));
-    // At most 4 decimals even where binary noise shows at the 5th.
+    // At most 15 significant digits even where binary noise shows past them.
     try std.testing.expectEqualStrings(
-        "123,456,789,012.3456",
+        "123,456,789,012.346",
         formatDisplay(&text_buffer, 123456789012.3456),
     );
     try std.testing.expectEqualStrings(
-        "-999,999,999,999,999.9",
+        "-1,000,000,000,000,000",
         formatDisplay(&text_buffer, -999999999999999.9),
+    );
+    try std.testing.expectEqualStrings(
+        "-999,999,999,999,999",
+        formatDisplay(&text_buffer, -999999999999999.0),
     );
     try std.testing.expectEqualStrings("0.00005", formatDisplay(&text_buffer, 0.00005));
     // A buffer too small gets a truncated result, never an overflow.
@@ -606,4 +639,64 @@ test "exponent percentages, absolute zero Fahrenheit to Kelvin, and u64 hex/bin 
     try std.testing.expect(std.math.isFinite(hex_max.value) and hex_max.value > 1.8e19);
     const bin_hi = evaluate("0b1000000000000000000000000000000000000000000000000000000000000000").?;
     try std.testing.expectApproxEqRel(@as(f64, 9223372036854775808.0), bin_hi.value, 1e-12);
+}
+
+test "temperature conversions copy what they show (MYP-674)" {
+    var plain_buffer: [64]u8 = undefined;
+    var exact_buffer: [64]u8 = undefined;
+    var display_buffer: [32]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "37 c to f", "98.6", "98.6" },
+        .{ "20 c to f", "68", "68" },
+        .{ "-40 c to f", "-40", "-40" },
+        .{ "50 f to c", "10", "10" },
+        .{ "98.6 f to c", "37", "37" },
+        .{ "0 k to f", "-459.67", "-459.67" },
+        .{ "-459.67 f to k", "0", "0" },
+        .{ "300 k to c", "26.85", "26.85" },
+        .{ "12.5 f to f", "12.5", "12.5" },
+    }) |case| {
+        const input, const shown, const copied = case;
+        const value = evaluate(input).?.value;
+        try std.testing.expectEqualStrings(shown, formatDisplay(&display_buffer, value));
+        try std.testing.expectEqualStrings(copied, formatPlain(&plain_buffer, value));
+    }
+    // Every whole degree from -50 to 150 copies the correctly rounded value.
+    const names = [_]u8{ 'c', 'f', 'k' };
+    for (0..201) |step| {
+        const amount = @as(i32, @intCast(step)) - 50;
+        for (names) |source| {
+            for (names) |target| {
+                if (source == target) continue;
+                var input_buffer: [32]u8 = undefined;
+                const input = try std.fmt.bufPrint(
+                    &input_buffer,
+                    "{d} {c} to {c}",
+                    .{ amount, source, target },
+                );
+                const value = evaluate(input).?.value;
+                const exact = exactTemperature(@floatFromInt(amount), source, target);
+                try std.testing.expectEqualStrings(
+                    formatPlain(&exact_buffer, @floatCast(exact)),
+                    formatPlain(&plain_buffer, value),
+                );
+            }
+        }
+    }
+}
+
+/// The conversion in f128, whose rounding error is far below an f64's.
+fn exactTemperature(amount: f128, source: u8, target: u8) f128 {
+    const celsius: f128 = switch (source) {
+        'c' => amount,
+        'f' => (amount - 32) * 5 / 9,
+        'k' => amount - 273.15,
+        else => unreachable,
+    };
+    return switch (target) {
+        'c' => celsius,
+        'f' => celsius * 9 / 5 + 32,
+        'k' => celsius + 273.15,
+        else => unreachable,
+    };
 }

@@ -58,7 +58,12 @@ pub fn reloadExecute(host: *Host) void {
     }) orelse return;
     var capped: lua.Capped = .{ .child = registry.arena.allocator(), .bytes_max = load_bytes_max };
     var load: Load = .{ .arena = capped.allocator(), .failed_bytes_left = failed_load_bytes_max };
-    loadAll(host, &load, &capped);
+    {
+        host.lock.lockUncancelable(host.io);
+        defer host.lock.unlock(host.io);
+        registry.style = host.style;
+    }
+    loadAll(host, &load, &capped, registry.style.slice());
     registryFill(host, registry, &load);
     for (registry.problems) |file_problem| {
         log.warn("{s}: {s}", .{ file_problem.extension, file_problem.message });
@@ -66,18 +71,10 @@ pub fn reloadExecute(host: *Host) void {
     host.deliver(.{ .registry = registry });
 }
 
-/// The style first (init.lua may adjust it), then init.lua, then each
-/// extension.
-fn loadAll(host: *Host, load: *Load, cap: *lua.Capped) void {
+/// The style named `style` first (init.lua may adjust it), then init.lua,
+/// then each extension.
+fn loadAll(host: *Host, load: *Load, cap: *lua.Capped, style: []const u8) void {
     const worker_arena = host.worker_arena.allocator();
-    const style = blk: {
-        host.lock.lockUncancelable(host.io);
-        defer host.lock.unlock(host.io);
-        break :blk worker_arena.dupe(u8, host.style.slice()) catch {
-            load.problem(style_extension_id, "out of memory");
-            break :blk "";
-        };
-    };
     if (host.stop.load(.acquire)) return;
     if (style.len > 0) loadStyle(host, load, cap, style);
 

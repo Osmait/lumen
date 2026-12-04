@@ -257,10 +257,7 @@ fn registryCallback(registry: *Host.Registry, context: ?*anyopaque) void {
     // freeing it. A theme from init.lua may be the one in use, and lumen.set
     // may have changed (or stopped changing) settings.
     config.reloadSettings(ui);
-    const style_save_failure = if (ui.style_defaults_pending)
-        applyStyleDefaults(ui, registry)
-    else
-        null;
+    const style_save_failure = styleDefaults(ui, registry);
     // Every row is built again, those still queued (`Ui.pending`) too: their
     // icons may be the old registry's (lumen.icons). The contents view keeps
     // its rows while an answer is on its way (`search.answerPending`); once
@@ -288,11 +285,47 @@ fn registryCallback(registry: *Host.Registry, context: ?*anyopaque) void {
     resolvePendingCommands(ui);
 }
 
+/// The lumen.set of the style chosen last, from the first registry loaded
+/// with it. The first to arrive could be from a reload already under way
+/// when it was chosen, with the style before: its defaults were saved for
+/// the new one (MYP-723). What failed to save, or null.
+fn styleDefaults(ui: *Ui, registry: *const Host.Registry) ?[:0]const u8 {
+    const pending = &ui.style_defaults_pending;
+    switch (styleDefaultsDue(pending, ui.settings.style, &registry.style)) {
+        .none, .wait => return null,
+        .drop => {
+            pending.clear();
+            return null;
+        },
+        .apply => return applyStyleDefaults(ui, registry),
+    }
+}
+
+const StyleDefaults = enum { none, wait, drop, apply };
+
+/// What a registry loaded with style `loaded` does with the defaults of
+/// style `pending` (empty: none due), when `chosen` is the style the
+/// settings hold.
+fn styleDefaultsDue(
+    pending: *const Host.Registry.StyleName,
+    chosen: []const u8,
+    loaded: *const Host.Registry.StyleName,
+) StyleDefaults {
+    if (pending.len == 0) return .none;
+    var chosen_name: Host.Registry.StyleName = .{};
+    chosen_name.set(chosen);
+    // settings.conf names another style (saving the choice failed, or the
+    // file was edited since): the pending one's defaults are not due.
+    if (!pending.eql(chosen_name.slice())) return .drop;
+    if (!loaded.eql(pending.slice())) return .wait;
+    return .apply;
+}
+
 /// A style just chosen: its lumen.set become the settings' new values,
 /// except what init.lua fixes.
 fn applyStyleDefaults(ui: *Ui, registry: *const Host.Registry) ?[:0]const u8 {
-    assert(ui.style_defaults_pending);
-    ui.style_defaults_pending = false;
+    assert(ui.style_defaults_pending.len > 0);
+    ui.style_defaults_pending.clear();
     const SettingsMod = @import("../settings.zig").Settings;
     var patched: std.ArrayList(SettingsMod.KeyValue) = .empty;
     defer patched.deinit(ui.gpa);
@@ -487,43 +520,39 @@ fn find(registry: *const Host.Registry, id: []const u8) ?Host.CommandIndex {
 }
 
 /// The open command and form, the preference or field being typed or
-/// chosen: indexes into `old`, moved to `new` by id (Enter would otherwise
-/// save into another extension's preferences, or submit another form).
-/// True when the open view lost what it shows. Call with `new` in place.
+/// chosen, and those of the views to go back to: indexes into `old`, moved
+/// to `new` by id (Enter would otherwise save into another extension's
+/// preferences, or submit another form). True when the open view lost what
+/// it shows. Call with `new` in place.
 fn remap(ui: *Ui, old: *const Host.Registry, new: *const Host.Registry) bool {
     ui.ext_command = sameExtCommand(old, new, ui.ext_command) orelse .gone;
     const old_form = ui.form_command;
     const form = sameFormCommand(old, new, old_form);
     // A form whose fields changed starts over: values are kept by position.
-    const same_form = if (form) |form_index|
-        sameFields(old.command(old_form).?.fields, new.command(form_index).?.fields)
-    else
-        false;
+    const same_form = sameForm(old, new, old_form, form);
     ui.form_command = form orelse .gone;
     if (form != null and !same_form) form_view.reset(ui);
-    switch (ui.input) {
-        .pref => |pref_index| {
-            ui.input = .{ .pref = samePref(old, new, pref_index) orelse .gone };
-        },
-        .field => if (!same_form) {
-            ui.input = .{ .field = .gone };
-        },
-    }
-    switch (ui.choosing) {
-        .pref => |pref_index| {
-            ui.choosing = .{ .pref = samePref(old, new, pref_index) orelse .gone };
-        },
-        .field => if (!same_form) {
-            ui.choosing = .{ .field = .gone };
-        },
-        else => {},
-    }
+    ui.input = remapEdited(old, new, ui.input, same_form);
+    ui.choosing = switch (ui.choosing) {
+        .pref => |pref_index| .{ .pref = samePref(old, new, pref_index) orelse .gone },
+        .field => |field_index| .{ .field = if (same_form) field_index else .gone },
+        else => ui.choosing,
+    };
     for (ui.navigation.entries[0..ui.navigation.count]) |*entry| {
+        const entry_old_form = entry.form_command;
+        const entry_form = sameFormCommand(old, new, entry_old_form);
+        const entry_same_form = sameForm(old, new, entry_old_form, entry_form);
         entry.ext_command = sameExtCommand(old, new, entry.ext_command) orelse .gone;
-        entry.form_command = sameFormCommand(old, new, entry.form_command) orelse .gone;
+        entry.form_command = entry_form orelse .gone;
         if (entry.prefs_ext.len > 0 and !hasExtension(new, entry.prefs_ext.slice())) {
             entry.prefs_ext.clear();
         }
+        entry.input = remapEdited(old, new, entry.input, entry_same_form);
+        entry.choosing = switch (entry.choosing) {
+            .pref => |pref_index| .{ .pref = samePref(old, new, pref_index) orelse .gone },
+            .field => |field_index| .{ .field = if (entry_same_form) field_index else .gone },
+            else => entry.choosing,
+        };
     }
     return switch (ui.view) {
         .ext => ui.ext_command == .gone,
@@ -598,6 +627,32 @@ fn samePref(
         if (same_extension and same_name and candidate.kind == preference.kind) return .from(j);
     }
     return null;
+}
+
+/// Whether form `old_form` of `old` is `form` in `new`, with the same
+/// fields: its field indexes still name the same fields.
+fn sameForm(
+    old: *const Host.Registry,
+    new: *const Host.Registry,
+    old_form: Host.CommandIndex,
+    form: ?Host.CommandIndex,
+) bool {
+    const form_index = form orelse return false;
+    return sameFields(old.command(old_form).?.fields, new.command(form_index).?.fields);
+}
+
+/// The preference or field `edited` names in `old`, in `new`; a field only
+/// when its form kept its fields (`same_form`).
+fn remapEdited(
+    old: *const Host.Registry,
+    new: *const Host.Registry,
+    edited: Ui.Edited,
+    same_form: bool,
+) Ui.Edited {
+    return switch (edited) {
+        .pref => |pref_index| .{ .pref = samePref(old, new, pref_index) orelse .gone },
+        .field => |field_index| .{ .field = if (same_form) field_index else .gone },
+    };
 }
 
 /// Whether a form's fields are the same names and kinds, in the same order.
@@ -1049,6 +1104,22 @@ test "indexes into the registry follow their ids across a reload" {
     try testing.expect(sameFields(&name, &name));
     try testing.expect(!sameFields(&name, &renamed));
     try testing.expect(!sameFields(&name, &.{}));
+    // What a view on the way back edits follows too (MYP-701).
+    try testing.expectEqual(
+        Ui.Edited{ .pref = .from(1) },
+        remapEdited(&old, &new, .{ .pref = .from(0) }, false),
+    );
+    try testing.expectEqual(
+        Ui.Edited{ .field = .from(0) },
+        remapEdited(&old, &new, .{ .field = .from(0) }, true),
+    );
+    try testing.expectEqual(
+        Ui.Edited{ .field = .gone },
+        remapEdited(&old, &new, .{ .field = .from(0) }, false),
+    );
+    try testing.expect(sameForm(&old, &new, .from(0), .from(1)));
+    try testing.expect(!sameForm(&old, &new, .from(1), .from(2)));
+    try testing.expect(!sameForm(&old, &new, .from(2), null));
 
     // A form command whose mode changes on reload is treated as lost.
     var old_form = testCommand("ext.act", &name);
@@ -1096,6 +1167,21 @@ test "indexes into the registry follow their ids across a reload" {
         .arena = undefined,
     };
     try testing.expectEqual(@as(?Command, .from(0)), sameExtCommand(&reg_list, &reg_search, .from(0)));
+}
+
+test "a style's defaults come from a registry loaded with it (MYP-723)" {
+    const Name = Host.Registry.StyleName;
+    var pending: Name = .{};
+    var loaded: Name = .{};
+    loaded.set("compact");
+    try testing.expectEqual(StyleDefaults.none, styleDefaultsDue(&pending, "compact", &loaded));
+    pending.set("spacious");
+    // A reload under way when "spacious" was chosen: still "compact".
+    try testing.expectEqual(StyleDefaults.wait, styleDefaultsDue(&pending, "spacious", &loaded));
+    loaded.set("spacious");
+    try testing.expectEqual(StyleDefaults.apply, styleDefaultsDue(&pending, "spacious", &loaded));
+    // Saving the choice failed: settings.conf still names the style before.
+    try testing.expectEqual(StyleDefaults.drop, styleDefaultsDue(&pending, "compact", &loaded));
 }
 
 test "cleared ext_act_generation rejects late Lua action responses" {
