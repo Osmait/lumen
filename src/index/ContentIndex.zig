@@ -36,8 +36,11 @@ const strictlyAscending = content_format.strictlyAscending;
 const ContentIndex = @This();
 
 /// Max segments cached inline in the struct so reads of a segment
-/// (`segmentAt`) never re-read the segment directory from a `MAP_PRIVATE`
-/// mapping. Above `ContentService.Options.segments_max`.
+/// (`segmentAt`) mostly never re-read the segment directory from a
+/// `MAP_PRIVATE` mapping. Not a bound on segments: a whole build makes as
+/// many as its text needs (`ContentService.Options.segments_max` only
+/// counts those updates add). Past it, the entries are read from the
+/// mapping, and `segmentAt` checks each one all the same.
 const segments_inline_max = 64;
 
 bytes: Bytes,

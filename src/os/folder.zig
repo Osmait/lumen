@@ -201,14 +201,29 @@ pub fn makePrivate(path: []const u8) void {
 /// Whether `dir` is a real directory owned by the current user (not a symlink)
 /// and owner-only (`0700`); if owned by us with broader permissions, tightens to `0700`.
 pub fn ensurePrivateDir(dir: [*:0]const u8) bool {
+    const fd = openPrivateDir(dir) orelse return false;
+    close(fd);
+    return true;
+}
+
+/// `dir` open, when `ensurePrivateDir` holds for it, else null; the caller
+/// closes it. What is then done inside it through the descriptor (`openat`,
+/// `unlinkat`) is done in the folder checked, even if a folder above it is
+/// renamed or replaced since.
+pub fn openPrivateDir(dir: [*:0]const u8) ?i32 {
     const open_result = linux.open(
         dir,
         .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
         0,
     );
-    if (linux.errno(open_result) != .SUCCESS) return false;
+    if (linux.errno(open_result) != .SUCCESS) return null;
     const fd: i32 = @intCast(open_result);
-    defer close(fd);
+    if (isPrivateFolder(fd)) return fd;
+    close(fd);
+    return null;
+}
+
+fn isPrivateFolder(fd: i32) bool {
     var stx: linux.Statx = undefined;
     const statx_result = linux.statx(
         fd,

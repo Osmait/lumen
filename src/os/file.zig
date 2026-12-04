@@ -506,9 +506,9 @@ pub const AppendFile = struct {
     len: usize,
     id: FileId,
 
-    /// Null when the file is not `expect_len` bytes long or its `(dev, ino)`
-    /// differs from `expect_id` (someone else rewrote/replaced it): the caller
-    /// rewrites it whole instead.
+    /// Null when the file is gone, is not `expect_len` bytes long or its
+    /// `(dev, ino)` differs from `expect_id` (someone else deleted, rewrote or
+    /// replaced it): the caller rewrites it whole instead.
     pub fn open(path: [*:0]const u8, expect_len: usize, expect_id: ?FileId) Error!?AppendFile {
         const open_result = linux.open(
             path,
@@ -523,8 +523,12 @@ pub const AppendFile = struct {
         );
         // O_WRONLY|O_NONBLOCK on a FIFO with no reader returns ENXIO; O_NOFOLLOW
         // on a symlink returns ELOOP; a directory returns EISDIR.
+        // Gone (a cleaner emptied ~/.cache): not the file the caller mapped,
+        // which a rewrite puts back. As an error, the content index was
+        // built whole in the heap instead.
         switch (linux.errno(open_result)) {
             .NXIO, .LOOP, .ISDIR => return error.NotRegular,
+            .NOENT, .NOTDIR => return null,
             else => {},
         }
         const fd: i32 = @intCast(try check(open_result));
@@ -941,6 +945,14 @@ test "a second append waits for the first, then sees the file grew" {
     defer unmap(mapped2.bytes);
     try std.testing.expect(!mapped.id.eql(mapped2.id));
     try std.testing.expectEqual(@as(?AppendFile, null), try AppendFile.open(path, 10, mapped.id));
+
+    // Deleted (or its folder gone): rewritten too, not an error.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(path)));
+    try std.testing.expectEqual(@as(?AppendFile, null), try AppendFile.open(path, 10, mapped.id));
+    var nested_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const nested = try std.mem.printSentinel(&nested_buffer, "{s}/index/inner", .{dir}, 0);
+    try writeFile(path, "0123456789");
+    try std.testing.expectEqual(@as(?AppendFile, null), try AppendFile.open(nested, 10, null));
 }
 
 test "ensurePrivateFile creates, tightens permissions, skips absent, rejects links" {

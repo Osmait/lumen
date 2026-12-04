@@ -6,10 +6,14 @@
 //!      index is a photo, and nobody watched while Lumen was off. The photo
 //!      is opened and checked on the service's thread (`loadSnapshot`), not
 //!      the caller's; searches wait for it.
-//!   2. Watches are armed in batches, releasing the lock between batches.
+//!   2. Watches are armed by the rescan as it reads each folder
+//!      (`scan.zig`): nothing changes unseen between a read and its watch.
 //!   3. Waiting for events happens on the inotify fd *without* the lock.
 //!   4. Rescans build outside the lock on half the cores; only the swap is
 //!      locked (microseconds), and the old index is freed after unlocking.
+//!   5. A file system mounted or unmounted under the root has the folder it
+//!      is on read again (`refreshMounts`): its watch is on the folder
+//!      underneath, which inotify says nothing about.
 
 const std = @import("std");
 const paths = @import("paths.zig");
@@ -29,11 +33,10 @@ const Service = @This();
 
 const log = std.log.scoped(.files);
 
-/// Watches per batch: ~2.3 us each, so a search waits ~4.6 ms at worst.
-const arm_batch_watches = 2_000;
-/// Pause between arming batches: without it the thread re-takes the lock at
-/// once and a reader can starve for the whole arming (149 ms measured).
-const arm_yield_us = 300;
+/// Pause before reading the new folders a batch of events left unread:
+/// without it the thread re-takes the lock at once and a reader can starve
+/// (149 ms measured when watches were armed in batches the same way).
+const scans_yield_us = 300;
 /// Cap on distinct modified file paths queued between content refreshes.
 const modified_paths_max = 64;
 /// A rescan asked for soon after the last one waits, twice as long as the
@@ -69,10 +72,18 @@ scan_pool: *Pool,
 content_search_pool: *Pool,
 content_build_pool: *Pool,
 config: scan.Config,
-/// What `config.not_opened` points at: mount points under the root that
-/// can hang a call, read again before every full scan (`refreshSlowMounts`).
-/// Service thread only, like the scans.
+/// Mount points at or below the root, as `effectiveMounts` keeps them,
+/// read again before every full scan and whenever the mount table changes
+/// (`refreshMounts`). Service thread only, like the scans.
+mounts: []sys.Mount = &.{},
+/// What `config.not_opened` points at: the slow ones of `mounts`. Service
+/// thread only, like the scans.
 slow_mounts: [][]u8 = &.{},
+/// For links that lead out of the root (`onSlowMount`), under the lock:
+/// the mounts anywhere that decide whether a folder is slow
+/// (`mountsForLinks`), and the root's canonical path.
+link_mounts: []sys.Mount = &.{},
+root_canonical: []u8 = &.{},
 roots: [1][]const u8,
 cache_path: [:0]u8,
 /// Names created, removed or moved outside hidden files and directories,
@@ -148,17 +159,19 @@ fn init(
         .config = .{ .roots = &service.roots },
         .cache_path = cache,
     };
-    service.refreshSlowMounts(false);
-    errdefer sys.freeList(gpa, service.slow_mounts);
     // Empty until the thread maps the saved one (`loadSnapshot`).
     var empty: store_mod.Builder = .empty;
     var base = try empty.finish(gpa);
-    service.live = Live.initUnarmed(gpa, base, &service.config, service.scan_pool) catch |err| {
+    service.live = Live.init(gpa, base, &service.config, service.scan_pool) catch |err| {
         base.deinit(gpa);
         return err;
     };
-    // A saved index is a photo: nobody watched while Lumen was off.
+    // A saved index is a photo: nobody watched while Lumen was off. The
+    // rescan this asks for is the thread's first work, and it arms the
+    // watches.
     service.live.pending_resync = true;
+    // Nothing can fail past this point: the lists are not freed on error.
+    service.refreshMounts(.lists_only);
 
     const linux = std.os.linux;
     const event_fd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
@@ -187,66 +200,261 @@ fn deinit(service: *Service) void {
     pools.destroy();
     for (service.modified_paths.items) |path| service.gpa.free(path);
     service.modified_paths.deinit(service.gpa);
+    sys.freeMounts(service.gpa, service.mounts);
     sys.freeList(service.gpa, service.slow_mounts);
+    sys.freeMounts(service.gpa, service.link_mounts);
+    service.gpa.free(service.root_canonical);
     service.gpa.free(service.roots[0]);
     service.gpa.free(service.cache_path);
 }
 
-fn mountListContainsAll(haystack: []const []const u8, needles: []const []const u8) bool {
-    for (needles) |needle| {
-        var found = false;
-        for (haystack) |item| {
-            if (std.mem.eql(u8, needle, item)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
+/// What `refreshMounts` does besides reading the lists again.
+const MountsRefresh = enum {
+    /// The thread is not running yet, or a full scan follows.
+    lists_only,
+    /// The mount table changed: the folders where a file system came or
+    /// went are read again (`Live.reread`).
+    reread,
+};
 
-fn mountListsEqual(left: []const []const u8, right: []const []const u8) bool {
-    return left.len == right.len and
-        mountListContainsAll(left, right) and
-        mountListContainsAll(right, left);
-}
+/// The lists the service keeps on mounts (see `mounts`), read together.
+const MountLists = struct {
+    mounts: []sys.Mount = &.{},
+    slow: [][]u8 = &.{},
+    /// `slow` without the root (`Live.slowMountsBelow`): `live.slow_mounts`.
+    slow_below: [][]u8 = &.{},
+    link_mounts: []sys.Mount = &.{},
+    root_canonical: []u8 = &.{},
 
-/// Reads the slow mounts under the root again (mounted or unmounted since)
-/// into `config.not_opened`, and when `sync_live` is true also updates
-/// `live.slow_mounts` under lock so hot-mounted slow filesystems never stall
-/// statx on the UI thread.
-fn refreshSlowMounts(service: *Service, sync_live: bool) void {
-    const mounts = sys.slowMounts(service.gpa, service.roots[0]) catch return;
-    if (!sync_live) {
-        sys.freeList(service.gpa, service.slow_mounts);
-        service.slow_mounts = mounts;
-        service.config.not_opened = mounts;
-        return;
+    fn deinit(lists: MountLists, gpa: std.mem.Allocator) void {
+        sys.freeMounts(gpa, lists.mounts);
+        sys.freeList(gpa, lists.slow);
+        sys.freeList(gpa, lists.slow_below);
+        sys.freeMounts(gpa, lists.link_mounts);
+        gpa.free(lists.root_canonical);
     }
-    if (mountListsEqual(service.slow_mounts, mounts)) {
-        sys.freeList(service.gpa, mounts);
-        return;
-    }
+};
+
+const ReadMountsError = std.mem.Allocator.Error || error{MountinfoUnreadable};
+
+/// Reads /proc/self/mountinfo once, into what `refreshMounts` puts in place.
+fn readMounts(service: *const Service) ReadMountsError!MountLists {
+    const gpa = service.gpa;
+    const root = service.roots[0];
+    const mountinfo = try sys.readMountinfo(gpa);
+    defer gpa.free(mountinfo);
+    // It lists "/" at least: empty, it could not be read, and every mount
+    // would seem to have gone.
+    if (mountinfo.len == 0) return error.MountinfoUnreadable;
+    var lists: MountLists = .{};
+    errdefer lists.deinit(gpa);
+    const under_root = try sys.mountsIn(gpa, mountinfo, root);
+    defer sys.freeMounts(gpa, under_root);
+    lists.mounts = try effectiveMounts(gpa, root, under_root);
+    lists.slow = try sys.slowPaths(gpa, lists.mounts);
     // The root itself left out: no recency under the mounts below it only.
-    const live_mounts = Live.slowMountsBelow(service.gpa, &service.roots, mounts) catch {
-        sys.freeList(service.gpa, mounts);
-        return;
-    };
-    var old_service_mounts: [][]u8 = &.{};
-    var old_live_mounts: [][]u8 = &.{};
-    {
-        service.lock.lockUncancelable(service.io);
-        defer service.lock.unlock(service.io);
-        old_service_mounts = service.slow_mounts;
-        service.slow_mounts = mounts;
-        service.config.not_opened = mounts;
-        old_live_mounts = service.live.slow_mounts;
-        service.live.slow_mounts = live_mounts;
-        service.live.pending_resync = true;
+    lists.slow_below = try Live.slowMountsBelow(gpa, &service.roots, lists.slow);
+    // Mountinfo's paths are canonical: so must the root's be.
+    var resolved_buffer: [4096]u8 = undefined;
+    const resolved_root = sys.resolvePath(root, &resolved_buffer) orelse root;
+    lists.root_canonical = try gpa.dupe(u8, resolved_root);
+    lists.link_mounts = try mountsForLinks(gpa, mountinfo, resolved_root);
+    return lists;
+}
+
+/// Reads the mounts again into `config.not_opened`, and into the lists
+/// searches and previews read, under the lock: a share mounted since must
+/// not be stat'ed on the UI thread. With `.reread`, the folders where a
+/// file system came or went are read again; only those, so an automount
+/// coming and going, or a container's FUSE mount, no longer rescans the
+/// whole home.
+fn refreshMounts(service: *Service, refresh: MountsRefresh) void {
+    const gpa = service.gpa;
+    // Out of memory or unreadable: the lists read before stay.
+    var lists = service.readMounts() catch return;
+    // Once swapped, the old lists.
+    defer lists.deinit(gpa);
+    var changed: []const []const u8 = &.{};
+    var changed_unknown = false;
+    if (refresh == .reread) {
+        changed = mountsChanged(gpa, service.mounts, lists.mounts) catch blk: {
+            changed_unknown = true;
+            break :blk &.{};
+        };
     }
-    sys.freeList(service.gpa, old_service_mounts);
-    sys.freeList(service.gpa, old_live_mounts);
+    defer gpa.free(changed);
+    service.lock.lockUncancelable(service.io);
+    defer service.lock.unlock(service.io);
+    std.mem.swap([]sys.Mount, &service.mounts, &lists.mounts);
+    std.mem.swap([][]u8, &service.slow_mounts, &lists.slow);
+    service.config.not_opened = service.slow_mounts;
+    std.mem.swap([][]u8, &service.live.slow_mounts, &lists.slow_below);
+    std.mem.swap([]sys.Mount, &service.link_mounts, &lists.link_mounts);
+    std.mem.swap([]u8, &service.root_canonical, &lists.root_canonical);
+    if (changed_unknown) {
+        service.live.pending_resync = true;
+        return;
+    }
+    service.rereadMountsLocked(changed);
+}
+
+/// Reads again the folders `mountsChanged` returned, with the lock held.
+/// The root itself mounted or unmounted: a rescan.
+fn rereadMountsLocked(service: *Service, changed: []const []const u8) void {
+    // A rescan reads them all anyway.
+    if (service.live.pending_resync) return;
+    const root = std.mem.trimEnd(u8, service.roots[0], "/");
+    var names_changed = false;
+    for (changed) |path| {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root)) {
+            service.live.pending_resync = true;
+            return;
+        }
+        const reread = service.live.reread(path) catch |err| {
+            log.warn("reading {s} again: {t}", .{ path, err });
+            service.live.pending_resync = true;
+            return;
+        };
+        if (reread and !service.underHidden(path)) names_changed = true;
+    }
+    if (names_changed) _ = service.name_changes.fetchAdd(1, .release);
+}
+
+/// What of `mounts` (mountinfo's, at or below `root`) decides what the
+/// index holds, sorted by path: one entry per mount point, slow if any
+/// file system mounted there is (an automount point and the share it
+/// mounts), else with the id of the one on top, and none below a slow one
+/// but the root (never opened, so never seen). Mounts stacked or nested on
+/// a share then come and go without a change; the root keeps its id, as it
+/// is opened whatever it is. Free with `sys.freeMounts`.
+fn effectiveMounts(
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    mounts: []const sys.Mount,
+) std.mem.Allocator.Error![]sys.Mount {
+    const root_clean = std.mem.trimEnd(u8, root, "/");
+    // Path to whether it is slow, and the id of the mount on top.
+    const Point = struct { slow: bool, id: u32 };
+    var by_path: std.StringHashMapUnmanaged(Point) = .empty;
+    defer by_path.deinit(gpa);
+    try by_path.ensureTotalCapacity(gpa, @intCast(mounts.len));
+    for (mounts) |mount| {
+        const entry = by_path.getOrPutAssumeCapacity(mount.path);
+        const slow_before = entry.found_existing and entry.value_ptr.slow;
+        entry.value_ptr.* = .{ .slow = slow_before or mount.slow, .id = mount.id };
+    }
+    var kept: std.ArrayList(sys.Mount) = .empty;
+    errdefer {
+        for (kept.items) |mount| gpa.free(mount.path);
+        kept.deinit(gpa);
+    }
+    var entries = by_path.iterator();
+    next_mount: while (entries.next()) |entry| {
+        const path = entry.key_ptr.*;
+        var end = path.len;
+        while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
+            end = slash;
+            const above = if (slash == 0) "/" else path[0..slash];
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, above, "/"), root_clean)) break;
+            if (by_path.get(above)) |point| if (point.slow) continue :next_mount;
+        }
+        try kept.ensureUnusedCapacity(gpa, 1);
+        const path_copy = try gpa.dupe(u8, path);
+        const point = entry.value_ptr.*;
+        // Which file system is on top of a share does not matter: it is
+        // never opened. The root is, slow or not.
+        const is_root = std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root_clean);
+        const id = if (point.slow and !is_root) 0 else point.id;
+        kept.appendAssumeCapacity(.{ .path = path_copy, .slow = point.slow, .id = id });
+    }
+    std.mem.sort(sys.Mount, kept.items, {}, mountBefore);
+    return kept.toOwnedSlice(gpa);
+}
+
+fn mountBefore(_: void, a: sys.Mount, b: sys.Mount) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+/// The mount points whose folder must be read again going from `old` to
+/// `new` (both `effectiveMounts`): those that came, went, changed kind or,
+/// local, have another file system on top, but none below another one of
+/// them (reading that one reads it). The
+/// paths are those of `old` and `new`; the caller frees the slice.
+fn mountsChanged(
+    gpa: std.mem.Allocator,
+    old: []const sys.Mount,
+    new: []const sys.Mount,
+) std.mem.Allocator.Error![]const []const u8 {
+    var changed: std.ArrayList([]const u8) = .empty;
+    errdefer changed.deinit(gpa);
+    for (new) |mount| {
+        const before = findMount(old, mount.path);
+        const same = if (before) |old_mount|
+            old_mount.slow == mount.slow and old_mount.id == mount.id
+        else
+            false;
+        if (!same) try changed.append(gpa, mount.path);
+    }
+    for (old) |mount| {
+        if (findMount(new, mount.path) == null) try changed.append(gpa, mount.path);
+    }
+    var kept_count: usize = 0;
+    next_path: for (changed.items) |path| {
+        for (changed.items) |other| {
+            const below_other = !std.mem.eql(u8, path, other) and sys.isAtOrBelow(path, other);
+            if (below_other) continue :next_path;
+        }
+        changed.items[kept_count] = path;
+        kept_count += 1;
+    }
+    changed.shrinkRetainingCapacity(kept_count);
+    return changed.toOwnedSlice(gpa);
+}
+
+fn findMount(mounts: []const sys.Mount, path: []const u8) ?sys.Mount {
+    for (mounts) |mount| {
+        if (std.mem.eql(u8, mount.path, path)) return mount;
+    }
+    return null;
+}
+
+/// The mounts anywhere that decide whether a folder is slow
+/// (`sys.reachesMount`): the slow ones, and those below a slow one (a local
+/// disk inside a share is clear). The one the root is on counts as clear:
+/// a home on NFS keeps its previews (see `Live.slowMountsBelow`). Free with
+/// `sys.freeMounts`.
+fn mountsForLinks(
+    gpa: std.mem.Allocator,
+    mountinfo: []const u8,
+    resolved_root: []const u8,
+) std.mem.Allocator.Error![]sys.Mount {
+    const all = try sys.mountsIn(gpa, mountinfo, "/");
+    defer sys.freeMounts(gpa, all);
+    // The root's: the deepest at or above it, the last of those stacked.
+    var root_mount: ?usize = null;
+    for (all, 0..) |mount, index| {
+        if (!sys.isAtOrBelow(resolved_root, mount.path)) continue;
+        if (root_mount) |deepest| if (mount.path.len < all[deepest].path.len) continue;
+        root_mount = index;
+    }
+    var kept: std.ArrayList(sys.Mount) = .empty;
+    errdefer {
+        for (kept.items) |mount| gpa.free(mount.path);
+        kept.deinit(gpa);
+    }
+    for (all, 0..) |mount, index| {
+        // A local one stacked on a slow one at the same point (a disk
+        // behind an automount) is kept too: the one on top decides.
+        const at_or_below_slow = for (all) |other| {
+            if (other.slow and sys.isAtOrBelow(mount.path, other.path)) break true;
+        } else false;
+        if (!at_or_below_slow) continue;
+        const slow = mount.slow and index != root_mount;
+        try kept.ensureUnusedCapacity(gpa, 1);
+        const path = try gpa.dupe(u8, mount.path);
+        kept.appendAssumeCapacity(.{ .path = path, .slow = slow, .id = mount.id });
+    }
+    return kept.toOwnedSlice(gpa);
 }
 
 /// The four pools a service owns. Two are its own; the content ones it only
@@ -305,8 +513,9 @@ pub fn shutdown(service: *Service) void {
     service.gpa.destroy(service);
 }
 
-/// Whether `path` is on a mount that can hang a stat (`sys.slowMounts`,
-/// under the indexed root): the UI thread must not read or stat it.
+/// Whether `path` is on a mount that can hang a stat (`sys.slowMounts`),
+/// or leads to one through a link (`~/NAS -> /mnt/nas`, indexed as a file
+/// of the home): the UI thread must not read or stat it.
 pub fn onSlowMount(service: *Service, path: []const u8) bool {
     service.lock.lockSharedUncancelable(service.io);
     defer service.lock.unlockShared(service.io);
@@ -317,7 +526,9 @@ pub fn onSlowMount(service: *Service, path: []const u8) bool {
         if (std.mem.eql(u8, std.mem.trimEnd(u8, mount, "/"), root)) continue;
         if (sys.isAtOrBelow(path, mount)) return true;
     }
-    return false;
+    // A stat per folder of the path, none on such a mount: microseconds,
+    // and the lock keeps the list in place meanwhile.
+    return sys.reachesMount(path, service.link_mounts, service.root_canonical);
 }
 
 /// Top `limit` files for `query`; paths live in `arena`.
@@ -340,7 +551,7 @@ pub const Status = struct {
     entries: usize,
     watches: usize,
     unwatched: u32 = 0,
-    armed: bool,
+    /// A rescan is due or running: its watches are not all armed yet.
     rescanning: bool,
     index_bytes: usize = 0,
     rescans: u32 = 0,
@@ -354,7 +565,6 @@ pub fn status(service: *Service) Status {
         .entries = service.live.entriesLive(),
         .watches = service.live.watcher.count(),
         .unwatched = service.live.unwatched(),
-        .armed = service.live.fullyArmed(),
         .rescanning = service.live.pending_resync,
         .index_bytes = service.live.indexBytes(),
         .rescans = service.rescans.load(.monotonic),
@@ -368,8 +578,7 @@ fn saveOnShutdown(service: *Service) void {
     const gpa = service.gpa;
     // As `rescan` does: the list read on start would let this scan walk
     // an sshfs or NFS mounted since, and hang the exit on a dead server.
-    // The thread has stopped: nothing else reads the list.
-    service.refreshSlowMounts(false);
+    service.refreshMounts(.lists_only);
     var base = Live.scanSaved(
         gpa,
         service.scan_pool,
@@ -392,14 +601,13 @@ fn freeReplaced(gpa: std.mem.Allocator, old: Live.Replaced) void {
     old.deinit(gpa);
 }
 
-/// `name_changes`, or null while it cannot be trusted: watches not all
-/// armed yet, directories left unwatched (the inotify limit), or rescan pending.
+/// `name_changes`, or null while it cannot be trusted: a rescan pending or
+/// running (its watches are not all armed yet), or directories left
+/// unwatched (the inotify limit).
 pub fn nameChanges(service: *Service) ?u64 {
     service.lock.lockSharedUncancelable(service.io);
     defer service.lock.unlockShared(service.io);
-    if (!service.live.fullyArmed() or service.live.unwatched() > 0 or service.live.pending_resync) {
-        return null;
-    }
+    if (service.live.unwatched() > 0 or service.live.pending_resync) return null;
     return service.name_changes.load(.acquire);
 }
 
@@ -535,7 +743,7 @@ fn rescan(service: *Service) void {
         }
     }
     const start_ns = sys.monotonicNs();
-    service.refreshSlowMounts(true);
+    service.refreshMounts(.lists_only);
     // Record end time even on failure so backoff throttles repeated failing rescans.
     defer {
         service.last_rescan_end_ns = sys.monotonicNs();
@@ -557,7 +765,6 @@ fn rescan(service: *Service) void {
         service.live.pending_resync = true;
         const previous = service.live.watcher;
         service.live.watcher = empty_watcher;
-        service.live.arm_cursor = null;
         service.live.stats.watches = 0;
         break :blk previous;
     };
@@ -726,6 +933,24 @@ fn dupeDirList(gpa: std.mem.Allocator, dirs: []const []const u8) std.mem.Allocat
     return kept;
 }
 
+/// Copies `live.retry_dirs` into `copies`; false when memory ran out.
+fn copyRetryDirs(
+    service: *Service,
+    scratch: std.mem.Allocator,
+    copies: *std.ArrayList([]u8),
+) bool {
+    service.lock.lockSharedUncancelable(service.io);
+    defer service.lock.unlockShared(service.io);
+    for (service.live.retry_dirs) |dir| {
+        const copy = scratch.dupe(u8, dir) catch return false;
+        copies.append(scratch, copy) catch {
+            scratch.free(copy);
+            return false;
+        };
+    }
+    return true;
+}
+
 fn advanceRetryBackoffLocked(service: *Service) void {
     const min_ns = service.live.limits.retry_dir_min_ns;
     const max_ns = service.live.limits.retry_dir_max_ns;
@@ -734,28 +959,27 @@ fn advanceRetryBackoffLocked(service: *Service) void {
 }
 
 /// Probes permission-denied folders outside the lock. Returns true if any
-/// recovered readability and requires a rescan.
-fn probeRetryDirs(service: *Service) bool {
+/// recovered readability and requires a rescan. `scratch` holds the copies
+/// of their paths probed without the lock (`service.gpa`; tests make it
+/// run out).
+fn probeRetryDirs(service: *Service, scratch: std.mem.Allocator) bool {
     var copy_list: std.ArrayList([]u8) = .empty;
     defer {
-        for (copy_list.items) |dir| service.gpa.free(dir);
-        copy_list.deinit(service.gpa);
+        for (copy_list.items) |dir| scratch.free(dir);
+        copy_list.deinit(scratch);
     }
-    {
-        service.lock.lockSharedUncancelable(service.io);
-        defer service.lock.unlockShared(service.io);
-        for (service.live.retry_dirs) |dir| {
-            const copy = service.gpa.dupe(u8, dir) catch return false;
-            copy_list.append(service.gpa, copy) catch {
-                service.gpa.free(copy);
-                return false;
-            };
-        }
+    if (!service.copyRetryDirs(scratch, &copy_list)) {
+        // Out of memory: wait as after a failed probe, or the next wait
+        // ends at once and this runs again, at 100% CPU.
+        service.lock.lockUncancelable(service.io);
+        defer service.lock.unlock(service.io);
+        service.advanceRetryBackoffLocked();
+        return false;
     }
     if (copy_list.items.len == 0) return false;
     var path_buf: paths.Buffer = undefined;
     var still_locked: std.ArrayList([]u8) = .empty;
-    defer still_locked.deinit(service.gpa);
+    defer still_locked.deinit(scratch);
     var list_complete = true;
     for (copy_list.items) |dir| {
         const dir_z = std.mem.printSentinel(&path_buf, "{s}", .{dir}, 0) catch continue;
@@ -769,7 +993,7 @@ fn probeRetryDirs(service: *Service) bool {
             return true;
         } else |err| switch (err) {
             error.NotFound, error.IsLink => {},
-            else => still_locked.append(service.gpa, dir) catch {
+            else => still_locked.append(scratch, dir) catch {
                 list_complete = false;
                 break;
             },
@@ -821,8 +1045,8 @@ fn run(service: *Service) void {
     var arena_state: std.heap.ArenaAllocator = .init(service.gpa);
     defer arena_state.deinit();
     while (!service.stop.load(.acquire)) {
-        // A pending rescan goes first: arming watches on an index about to be
-        // replaced is wasted work.
+        // A pending rescan goes first: it arms the watches, and applying
+        // events to an index about to be replaced is wasted work.
         service.lock.lockSharedUncancelable(service.io);
         const resync = service.live.pending_resync;
         service.lock.unlockShared(service.io);
@@ -831,16 +1055,7 @@ fn run(service: *Service) void {
             continue;
         }
 
-        // Phase 1: finish arming, yielding the index between batches.
-        service.lock.lockUncancelable(service.io);
-        const more = service.live.armProgress(arm_batch_watches);
-        service.lock.unlock(service.io);
-        if (more) {
-            sys.sleepUs(arm_yield_us);
-            continue;
-        }
-
-        // Phase 2: wait for events without holding the index.
+        // Wait for events without holding the index.
         service.lock.lockSharedUncancelable(service.io);
         const fd = service.live.watcher.fd;
         const scans_pending = service.live.scansPending();
@@ -850,7 +1065,7 @@ fn run(service: *Service) void {
             // watched yet: what is written in them now comes with no
             // event, so waiting for one could leave them unread for good.
             // Read now, after a pause that lets searches in.
-            sys.sleepUs(arm_yield_us);
+            sys.sleepUs(scans_yield_us);
             _ = arena_state.reset(.retain_capacity);
             if (service.applyEvents(arena_state.allocator())) service.rescan();
             continue;
@@ -859,14 +1074,14 @@ fn run(service: *Service) void {
         switch (sys.waitServiceEvents(fd, service.wake_fd, service.mountinfo_fd, retry_ms)) {
             .ready => {},
             .mounts_changed => {
-                service.refreshSlowMounts(true);
+                service.refreshMounts(.reread);
                 continue;
             },
             .woken, .timed_out => {
                 if (retry_ms >= 0 and !service.stop.load(.acquire) and
                     sys.monotonicNs() >= service.next_retry_ns)
                 {
-                    if (service.probeRetryDirs()) {
+                    if (service.probeRetryDirs(service.gpa)) {
                         if (!service.last_rescan_failed) {
                             service.last_rescan_end_ns = null;
                             service.backoff_ns = 0;
@@ -942,7 +1157,7 @@ test "live: new, nested and deleted files show up without a rescan" {
 
     // The initial rescan finds what was there.
     try testing.expect(try waitFor(service, arena, "first_note", true));
-    while (!service.status().armed or service.status().rescanning) sys.sleepUs(5_000);
+    while (service.status().rescanning) sys.sleepUs(5_000);
 
     // A new file arrives through inotify.
     try touch(temporary_path, "zebra_quarterly.txt");
@@ -964,11 +1179,11 @@ test "live: new, nested and deleted files show up without a rescan" {
 
 const temporaryPath = sys.tmpDirAbs;
 
-/// Waits until the thread has nothing pending: armed and not rescanning.
+/// Waits until the thread has nothing pending: no rescan due or running.
 fn settle(service: *Service) !void {
     for (0..wait_tries) |_| {
         const status_now = service.status();
-        if (status_now.armed and !status_now.rescanning) return;
+        if (!status_now.rescanning) return;
         sys.sleepUs(20_000);
     }
     return error.NeverSettled;
@@ -1344,7 +1559,7 @@ test "service: unreadable folders are retried and watched once accessible" {
         service.lock.lockUncancelable(service.io);
         try service.live.addRetryDir(locked);
         service.lock.unlock(service.io);
-        try testing.expect(service.probeRetryDirs());
+        try testing.expect(service.probeRetryDirs(gpa));
     }
 }
 
@@ -1393,7 +1608,7 @@ test "service: probeRetryDirs advances backoff on recovery and nameChanges respe
     service.lock.unlock(service.io);
 
     // When probeRetryDirs succeeds, it must advance retry_backoff_ns and next_retry_ns.
-    try testing.expect(service.probeRetryDirs());
+    try testing.expect(service.probeRetryDirs(gpa));
     try testing.expectEqual(@as(u64, 1 * std.time.ns_per_s), service.retry_backoff_ns);
     try testing.expect(service.next_retry_ns > 0);
 
@@ -1422,10 +1637,255 @@ test "service: probeRetryDirs advances backoff on recovery and nameChanges respe
     try testing.expectEqual(service.live.watcher.count(), st.watches);
 }
 
-test "service: mountListsEqual ignores mountinfo reordering and detects unmounts" {
-    const a: []const []const u8 = &.{ "/mnt/one", "/mnt/two" };
-    const reordered: []const []const u8 = &.{ "/mnt/two", "/mnt/one" };
-    const unmounted: []const []const u8 = &.{"/mnt/one"};
-    try testing.expect(mountListsEqual(a, reordered));
-    try testing.expect(!mountListsEqual(a, unmounted));
+/// A mount point, whether it is slow and its id, as mountinfo lists them.
+const MountSpec = struct { path: []const u8, slow: bool, id: u32 = 1 };
+
+fn mountsFrom(arena: std.mem.Allocator, specs: []const MountSpec) ![]sys.Mount {
+    const mounts = try arena.alloc(sys.Mount, specs.len);
+    for (specs, mounts) |spec, *mount| {
+        mount.* = .{ .path = try arena.dupe(u8, spec.path), .slow = spec.slow, .id = spec.id };
+    }
+    return mounts;
+}
+
+/// The folders `refreshMounts` reads again when mountinfo's list under
+/// "/home/u" goes from `before` to `after`, sorted and joined by spaces.
+fn changedBetween(
+    arena: std.mem.Allocator,
+    before: []const MountSpec,
+    after: []const MountSpec,
+) ![]const u8 {
+    const root = "/home/u";
+    const old = try effectiveMounts(arena, root, try mountsFrom(arena, before));
+    const new = try effectiveMounts(arena, root, try mountsFrom(arena, after));
+    const changed = try mountsChanged(arena, old, new);
+    const sorted = try arena.dupe([]const u8, changed);
+    std.mem.sort([]const u8, sorted, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return std.mem.join(arena, " ", sorted);
+}
+
+test "service: mounts stacked or nested on a share change nothing, others are read again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nas_automount: MountSpec = .{ .path = "/home/u/nas", .slow = true, .id = 10 };
+    const nas_share: MountSpec = .{ .path = "/home/u/nas", .slow = true, .id = 11 };
+    const usb: MountSpec = .{ .path = "/home/u/usb", .slow = false, .id = 20 };
+    // An automount mounting its share on the same point, and unmounting it
+    // when idle.
+    try testing.expectEqualStrings("", try changedBetween(arena, &.{nas_automount}, &.{
+        nas_automount,
+        nas_share,
+    }));
+    try testing.expectEqualStrings("", try changedBetween(arena, &.{ nas_automount, nas_share }, &.{
+        nas_automount,
+    }));
+    // A share mounted below another: never opened, never seen.
+    try testing.expectEqualStrings("", try changedBetween(arena, &.{nas_automount}, &.{
+        nas_automount,
+        .{ .path = "/home/u/nas/share", .slow = true },
+        .{ .path = "/home/u/nas/share/disk", .slow = false },
+    }));
+    // The same list in another order.
+    try testing.expectEqualStrings("", try changedBetween(arena, &.{ usb, nas_automount }, &.{
+        nas_automount,
+        usb,
+    }));
+    // A local disk mounted and unmounted (MYP-710), and a container's FUSE
+    // mount: only that folder.
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{}, &.{usb}));
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{}));
+    try testing.expectEqualStrings(
+        "/home/u/.local/merged",
+        try changedBetween(arena, &.{usb}, &.{
+            usb,
+            .{ .path = "/home/u/.local/merged", .slow = true },
+        }),
+    );
+    // One inside another that came with it: the outer one is read whole.
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{}, &.{
+        usb,
+        .{ .path = "/home/u/usb/inner", .slow = false },
+    }));
+    try testing.expectEqualStrings("/home/u/usb/inner", try changedBetween(arena, &.{usb}, &.{
+        usb,
+        .{ .path = "/home/u/usb/inner", .slow = false },
+    }));
+    // A slow file system replacing a local one.
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{
+        usb,
+        .{ .path = "/home/u/usb", .slow = true },
+    }));
+    // A local disk mounted over another, and taken off again: other files.
+    const other_disk: MountSpec = .{ .path = "/home/u/usb", .slow = false, .id = 21 };
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{usb}, &.{
+        usb,
+        other_disk,
+    }));
+    try testing.expectEqualStrings("/home/u/usb", try changedBetween(arena, &.{
+        usb,
+        other_disk,
+    }, &.{usb}));
+    // A home that is a share itself is still opened: what is below it counts.
+    try testing.expectEqualStrings("/home/u/nas", try changedBetween(arena, &.{
+        .{ .path = "/home/u", .slow = true },
+    }, &.{ .{ .path = "/home/u", .slow = true }, nas_share }));
+    // And another share mounted over it shows other files: a rescan.
+    const home_share: MountSpec = .{ .path = "/home/u", .slow = true, .id = 30 };
+    try testing.expectEqualStrings("/home/u", try changedBetween(arena, &.{home_share}, &.{
+        home_share,
+        .{ .path = "/home/u", .slow = true, .id = 31 },
+    }));
+}
+
+test "service: links are told slow by the deepest mount, the root's own one clear" {
+    const gpa = testing.allocator;
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /nas rw - nfs4 server:/nas rw\n" ++
+        "3 2 0:3 / /nas/local rw - ext4 /dev/sdb1 rw\n" ++
+        "4 3 0:4 / /nas/local/share rw - cifs //host/share rw\n" ++
+        "5 1 0:5 / /home rw - nfs4 server:/home rw\n";
+    // A root on a local disk inside a share: the share stays slow.
+    const below_share = try mountsForLinks(gpa, mountinfo, "/nas/local/home");
+    defer sys.freeMounts(gpa, below_share);
+    try testing.expectEqual(@as(usize, 4), below_share.len);
+    try testing.expectEqualStrings("/nas", below_share[0].path);
+    try testing.expect(below_share[0].slow);
+    try testing.expectEqualStrings("/nas/local", below_share[1].path);
+    try testing.expect(!below_share[1].slow);
+    try testing.expect(below_share[2].slow);
+    try testing.expectEqualStrings("/home", below_share[3].path);
+    try testing.expect(below_share[3].slow);
+    // A home on NFS: its own share is clear, the others are not.
+    const on_share = try mountsForLinks(gpa, mountinfo, "/home/u");
+    defer sys.freeMounts(gpa, on_share);
+    try testing.expectEqual(@as(usize, 4), on_share.len);
+    try testing.expect(on_share[0].slow);
+    try testing.expectEqualStrings("/home", on_share[3].path);
+    try testing.expect(!on_share[3].slow);
+}
+
+test "service: a local disk on a slow mount point is clear to links" {
+    const gpa = testing.allocator;
+    // A disk behind a systemd automount, and a home disk mounted over a
+    // share.
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /mnt/usb rw - autofs systemd-1 rw\n" ++
+        "3 2 0:3 / /mnt/usb rw - ext4 /dev/sdb1 rw\n" ++
+        "4 1 0:4 / /home rw - nfs4 server:/home rw\n" ++
+        "5 4 0:5 / /home rw - ext4 /dev/sdc1 rw\n";
+    const mounts = try mountsForLinks(gpa, mountinfo, "/home/u");
+    defer sys.freeMounts(gpa, mounts);
+    try testing.expectEqual(@as(usize, 4), mounts.len);
+    for (mounts, [_]u32{ 2, 3, 4, 5 }, [_]bool{ true, false, true, false }) |mount, id, slow| {
+        try testing.expectEqual(id, mount.id);
+        try testing.expectEqual(slow, mount.slow);
+    }
+}
+
+test "service: what links are told by runs out of memory cleanly" {
+    const mountinfo =
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n" ++
+        "2 1 0:2 / /nas rw - nfs4 server:/nas rw\n" ++
+        "3 2 0:3 / /nas/local rw - ext4 /dev/sdb1 rw\n";
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, text: []const u8) !void {
+            sys.freeMounts(gpa, try mountsForLinks(gpa, text, "/home/u"));
+        }
+    }.run, .{mountinfo});
+}
+
+test "service: a link in the root to a slow mount elsewhere is on a slow mount" {
+    const gpa = testing.allocator;
+    const linux = std.os.linux;
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var directory_buffer: paths.Buffer = undefined;
+    const directory = try temporaryPath(&temporary, &directory_buffer);
+    try makeDirectory(directory, "root");
+    var root_buffer: paths.Buffer = undefined;
+    const root = try std.mem.print(&root_buffer, "{s}/root", .{directory});
+    var nas_buffer: paths.Buffer = undefined;
+    const nas = try std.mem.printSentinel(&nas_buffer, "{s}/mnt/nas", .{directory}, 0);
+    try sys.mkdirP(nas);
+    try touch(nas, "shared.txt");
+    try touch(root, "plain.txt");
+    var local_buffer: paths.Buffer = undefined;
+    const local = try std.mem.printSentinel(&local_buffer, "{s}/mnt/local.txt", .{directory}, 0);
+    try sys.writeFile(local, "x");
+    for ([_][2][:0]const u8{ .{ "NAS", nas }, .{ "local_link", local } }) |link| {
+        var link_buffer: paths.Buffer = undefined;
+        const link_path = try std.mem.printSentinel(&link_buffer, "{s}/{s}", .{ root, link[0] }, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(link[1], link_path)));
+    }
+    var index_path_buffer: paths.Buffer = undefined;
+    const index_path = try std.mem.print(&index_path_buffer, "{s}/files.idx", .{directory});
+    const service = try Service.start(gpa, testing.io, root, index_path);
+    defer service.shutdown();
+    try settle(service);
+
+    // As `refreshMounts` lists a share mounted there.
+    var resolved_buffer: [4096]u8 = undefined;
+    const nas_resolved = sys.resolvePath(nas, &resolved_buffer).?;
+    const link_mounts = try gpa.alloc(sys.Mount, 1);
+    const nas_copy = gpa.dupe(u8, nas_resolved) catch |err| {
+        gpa.free(link_mounts);
+        return err;
+    };
+    link_mounts[0] = .{ .path = nas_copy, .slow = true, .id = 1 };
+    service.lock.lockUncancelable(service.io);
+    sys.freeMounts(gpa, service.link_mounts);
+    service.link_mounts = link_mounts;
+    service.lock.unlock(service.io);
+
+    var path_buffer: paths.Buffer = undefined;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "NAS", true },
+        .{ "NAS/shared.txt", true },
+        .{ "local_link", false },
+        .{ "plain.txt", false },
+    };
+    for (cases) |case| {
+        const path = try std.mem.print(&path_buffer, "{s}/{s}", .{ root, case[0] });
+        try testing.expectEqual(case[1], service.onSlowMount(path));
+    }
+}
+
+test "service: a probe of unreadable folders that runs out of memory still waits" {
+    const gpa = testing.allocator;
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var directory_buffer: paths.Buffer = undefined;
+    const directory = try temporaryPath(&temporary, &directory_buffer);
+    try makeDirectory(directory, "root");
+    var root_buffer: paths.Buffer = undefined;
+    const root = try std.mem.print(&root_buffer, "{s}/root", .{directory});
+    var index_path_buffer: paths.Buffer = undefined;
+    const index_path = try std.mem.print(&index_path_buffer, "{s}/files.idx", .{directory});
+    const service = try Service.start(gpa, testing.io, root, index_path);
+    defer service.shutdown();
+    try settle(service);
+
+    // Due in an hour: the thread leaves it alone meanwhile.
+    const hour_ns = std.time.ns_per_hour;
+    service.lock.lockUncancelable(service.io);
+    try service.live.addRetryDir(root);
+    service.retry_backoff_ns = 1 * std.time.ns_per_s;
+    service.next_retry_ns = sys.monotonicNs() + hour_ns;
+    service.lock.unlock(service.io);
+
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    try testing.expect(!service.probeRetryDirs(failing.allocator()));
+    try testing.expect(failing.has_induced_failure);
+    // Waits twice as long as before, from now: not at once, again and again.
+    service.lock.lockSharedUncancelable(service.io);
+    defer service.lock.unlockShared(service.io);
+    try testing.expectEqual(2 * std.time.ns_per_s, service.retry_backoff_ns);
+    try testing.expect(service.next_retry_ns < sys.monotonicNs() + hour_ns / 2);
 }

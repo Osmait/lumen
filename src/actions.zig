@@ -23,8 +23,8 @@ pub const Outcome = union(enum) {
     open_view: item_mod.View,
     /// The UI owns the settings: it applies these.
     setting: struct { setting: item_mod.Setting, operation: item_mod.Operation },
-    /// Show the apps that can open this file.
-    choose_app: [:0]const u8,
+    /// Show the apps that can open this file or folder.
+    choose_app: struct { path: [:0]const u8, entry: core.file_kind.Entry },
     /// It did not work: the UI says so on the row and stays.
     failed: [:0]const u8,
 };
@@ -41,7 +41,10 @@ pub const Context = struct {
 pub fn perform(context: Context, item: *const Item, operation: item_mod.Operation) Outcome {
     return switch (operation) {
         .open, .run => primary(context, item),
-        .open_with => .{ .choose_app = fileOf(item).path },
+        .open_with => .{ .choose_app = .{
+            .path = fileOf(item).path,
+            .entry = fileOf(item).entry(),
+        } },
         .always_use => .{ .setting = .{ .setting = settingOf(item), .operation = operation } },
         .copy_name => hideAfter(copy(item.title)),
         .copy_path => hideAfter(copyPath(item)),
@@ -716,4 +719,15 @@ test "pasteFocused ignores stale focus callback generation" {
     try std.testing.expect(!paste_wait.focused);
     pasteFocused(7);
     try std.testing.expect(paste_wait.focused);
+}
+
+test "Open With on a folder says it is one (MYP-717)" {
+    const folder: Item = .{
+        .key = "file:/home/user/chart.js",
+        .title = "chart.js",
+        .action = .{ .file = .{ .path = "/home/user/chart.js", .is_dir = true } },
+    };
+    const outcome = perform(undefined, &folder, .open_with);
+    try std.testing.expectEqualStrings("/home/user/chart.js", outcome.choose_app.path);
+    try std.testing.expectEqual(core.file_kind.Entry.folder, outcome.choose_app.entry);
 }

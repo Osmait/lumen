@@ -86,9 +86,10 @@ const daemon_start_timeout_ns = 10 * std.time.ns_per_s;
 const daemon_start_poll_us = 20 * std.time.us_per_ms;
 
 /// Starts `lumen-gtk --daemon` in a session of its own, with its standard
-/// streams on /dev/null and its folder `home`: a daemon started from a
-/// terminal neither holds the shell nor dies with it. Its pid, or null when
-/// it could not be started.
+/// streams on /dev/null, no other descriptor of this process and its folder
+/// `home`: a daemon started from a terminal neither holds the shell nor dies
+/// with it, nor keeps a lock or a pipe the caller of `lumen` left open for
+/// as long as it runs. Its pid, or null when it could not be started.
 fn startDaemon(
     argv: []const [*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
@@ -108,6 +109,7 @@ fn startDaemon(
     // The child.
     _ = linux.setsid();
     detachStdio();
+    os.closeOnExecFrom3();
     if (failed(linux.chdir(home_z.ptr)) != null) _ = linux.chdir("/");
     execFull(&daemon_argv, envp);
 }
@@ -175,14 +177,32 @@ fn storeCopy(
     };
     // A copy too large to keep is dropped here, as lumen-gtk would.
     if (copy_bytes == copy_buffer.len) linux.exit_group(0);
-    const request_bytes = head.len + copy_bytes;
-    switch (ask(runtime_dir, app_id, request[0..request_bytes])) {
-        .exited => |status| linux.exit_group(status),
-        .no_daemon, .foreign_socket => {},
+    const request_bytes = request[0 .. head.len + copy_bytes];
+    // A daemon whose main loop is held (its first registry load, a slow
+    // reload) takes no connection until it is done, and a burst of copies
+    // fills its backlog meanwhile: the copy waits for it rather than being
+    // lost, as a command typed then would not.
+    const deadline_ns = os.monotonicNs() + busy_wait_ns;
+    while (true) {
+        switch (exchange(runtime_dir, app_id, request_bytes)) {
+            .answered => |answer| linux.exit_group(report(answer)),
+            .busy => {
+                if (os.monotonicNs() >= deadline_ns) {
+                    linux.exit_group(report(failedAnswer(not_answering)));
+                }
+                os.sleepUs(busy_retry_us);
+            },
+            .no_daemon, .foreign_socket => break,
+        }
     }
     stdinFrom(copy_buffer[0..copy_bytes]);
     runFull(argv, envp);
 }
+
+/// How long `--clip-store` keeps trying a daemon too busy to take it.
+const busy_wait_ns = 10 * std.time.ns_per_s;
+/// The pause between those tries (each one tries for ~50 ms itself).
+const busy_retry_us = 100 * std.time.us_per_ms;
 
 /// Makes `bytes` this process's stdin (a memfd: a pipe would need a reader
 /// before it could hold them all), for the program it execs next.
@@ -240,6 +260,8 @@ const Exchange = union(enum) {
     answered: ipc.Answer,
     no_daemon,
     foreign_socket,
+    /// Alive but taking no connection: its backlog stayed full.
+    busy,
 };
 
 const Ask = union(enum) {
@@ -258,6 +280,7 @@ fn printVersion(environ: std.process.Environ) noreturn {
     const request_head = encodeArguments(&.{"--version"}) orelse linux.exit_group(0);
     const answer = switch (exchange(runtime_dir, app_id, request_head)) {
         .answered => |ans| ans,
+        .busy => failedAnswer(not_answering),
         .no_daemon, .foreign_socket => linux.exit_group(0),
     };
     const theirs = std.mem.trim(u8, answer.stdout, " \n");
@@ -281,18 +304,22 @@ fn printVersion(environ: std.process.Environ) noreturn {
 }
 
 /// The daemon's exit status, or why there was no daemon of ours to ask.
-/// What it printed goes to this process's stdout and stderr; a write that
-/// fails there has nobody to tell.
+/// One alive but hung is neither waited for nor replaced by lumen-gtk.
 fn ask(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const u8) Ask {
     return switch (exchange(runtime_dir, app_id, request_bytes)) {
-        .answered => |answer| {
-            _ = writeAll(1, answer.stdout);
-            _ = writeAll(2, answer.stderr);
-            return .{ .exited = answer.status };
-        },
+        .answered => |answer| .{ .exited = report(answer) },
+        .busy => .{ .exited = report(failedAnswer(not_answering)) },
         .no_daemon => .no_daemon,
         .foreign_socket => .foreign_socket,
     };
+}
+
+/// Prints what the daemon printed to this process's stdout and stderr (a
+/// write that fails there has nobody to tell); its exit status.
+fn report(answer: ipc.Answer) u8 {
+    _ = writeAll(1, answer.stdout);
+    _ = writeAll(2, answer.stderr);
+    return answer.status;
 }
 
 /// Sends a request (src/ipc.zig) to the daemon and returns its answer, in
@@ -304,8 +331,7 @@ fn exchange(runtime_dir: []const u8, app_id: []const u8, request_bytes: []const 
     const fd = switch (unix.open(path, .{})) {
         .fd => |fd| fd,
         .none => return .no_daemon,
-        // Alive but hung: neither waited for nor replaced by lumen-gtk.
-        .busy => return .{ .answered = failedAnswer(not_answering) },
+        .busy => return .busy,
     };
     // Our own daemon only: in a runtime folder others can write to, someone
     // else's socket would get the arguments and the copy.

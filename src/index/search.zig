@@ -193,27 +193,30 @@ pub const Engine = struct {
         }
         assertRanked(out.items, store, limit);
 
-        const candidates_fit = sifted.candidates.items.len <= cache_entries_max;
-        if (cacheable and !sifted.overflow and candidates_fit) {
-            try engine.remember(gpa, query_folded, sifted.candidates.items);
+        if (cacheable and !sifted.overflow) {
+            engine.remember(gpa, query_folded, sifted.candidates.items);
         } else engine.cache_valid = false;
     }
 
     /// Keeps `candidates`, the matches of `query_folded`, to refine on the
-    /// next keystroke.
+    /// next keystroke. Out of memory, nothing is kept: the next keystroke
+    /// sifts the whole index, and this one still returns its hits (failing
+    /// here left the Files view without rows over a cache it can do
+    /// without).
     fn remember(
         engine: *Engine,
         gpa: std.mem.Allocator,
         query_folded: []const u8,
         candidates: []const u32,
-    ) std.mem.Allocator.Error!void {
+    ) void {
+        assert(candidates.len <= cache_entries_max);
         // Invalid until both are in: a failed append must not leave the
         // previous query's flag on a half-written cache.
         engine.cache_valid = false;
         engine.last_query.clearRetainingCapacity();
-        try engine.last_query.appendSlice(gpa, query_folded);
+        engine.last_query.appendSlice(gpa, query_folded) catch return;
         engine.last_candidates.clearRetainingCapacity();
-        try engine.last_candidates.appendSlice(gpa, candidates);
+        engine.last_candidates.appendSlice(gpa, candidates) catch return;
         engine.cache_valid = true;
     }
 
@@ -232,12 +235,31 @@ pub const Engine = struct {
         finalists: std.ArrayList(Pair) = .empty,
         /// Every entry that matched, for refining the next keystroke.
         candidates: std.ArrayList(u32) = .empty,
-        /// Some chunk ran out of memory: `candidates` is incomplete.
+        /// Some chunk ran out of memory, or the chunks matched more than
+        /// `cache_entries_max` in all: `candidates` is incomplete.
         overflow: bool = false,
 
         fn deinit(sifted: *Sifted, gpa: std.mem.Allocator) void {
             sifted.finalists.deinit(gpa);
             sifted.candidates.deinit(gpa);
+        }
+
+        /// The chunks' matches together, for the cache. Out of memory,
+        /// none: the search goes on without a cache.
+        fn gatherCandidates(
+            sifted: *Sifted,
+            gpa: std.mem.Allocator,
+            partials: []const Partial,
+        ) void {
+            for (partials) |*partial| {
+                sifted.candidates.appendSlice(gpa, partial.candidates.items) catch {
+                    sifted.candidates.clearAndFree(gpa);
+                    sifted.overflow = true;
+                    return;
+                };
+            }
+            // The chunks counted them as they kept them (`siftChunk`).
+            assert(sifted.candidates.items.len <= cache_entries_max);
         }
     };
 
@@ -285,15 +307,12 @@ pub const Engine = struct {
             .skip_before = if (refine) 0 else store.rootsCount(),
         };
         pool.runBlocks(source_count, chunk_entries, &context, siftChunkCallback);
+        try checkPartials(partials);
 
         var sifted: Sifted = .{};
         errdefer sifted.deinit(gpa);
         for (partials) |*partial| sifted.overflow = sifted.overflow or partial.overflow;
-        if (cacheable and !sifted.overflow) {
-            for (partials) |*partial| {
-                try sifted.candidates.appendSlice(gpa, partial.candidates.items);
-            }
-        }
+        if (cacheable and !sifted.overflow) sifted.gatherCandidates(gpa, partials);
         try mergeTops(gpa, partials, keep, &sifted.finalists);
         try siftCrowded(pool, &context, source_count, keep, &sifted);
         return sifted;
@@ -338,6 +357,7 @@ fn siftCrowded(
         .source_count = source_count,
     };
     pool.run(chunks.len, &crowded, Crowded.one);
+    try checkPartials(context.partials);
     for (context.partials) |*partial| sifted.overflow = sifted.overflow or partial.overflow;
     try mergeTops(context.gpa, context.partials, keep, &sifted.finalists);
 }
@@ -406,7 +426,11 @@ fn lessThan(_: void, a: Pair, b: Pair) bool {
 const Partial = struct {
     top: std.ArrayList(Pair) = .empty,
     candidates: std.ArrayList(u32) = .empty,
+    /// `candidates` is not all of the chunk's matches.
     overflow: bool = false,
+    /// The top ran out of memory: the chunk's best may be missing from it,
+    /// and the search fails rather than return the others as the best.
+    out_of_memory: bool = false,
     /// Every pair the chunk dropped ranks below this `Pair.rank`; 0 when
     /// it dropped none.
     cut: u64 = 0,
@@ -426,8 +450,11 @@ const SiftContext = struct {
     query_folded: []const u8,
     /// Pairs each chunk keeps, at most.
     kept_max: usize,
-    /// Matches kept for refining the next keystroke; 0 = none.
+    /// Matches kept for refining the next keystroke, in all chunks; 0 =
+    /// none.
     candidates_max: usize,
+    /// Matches the chunks done so far kept, for `candidates_max`.
+    candidates_count: std.atomic.Value(usize) = .init(0),
     partials: []Partial,
     /// The `Pair.rank` a pair needs to be kept at all.
     floor: u64 = 0,
@@ -439,11 +466,17 @@ const SiftContext = struct {
 
 fn siftChunkCallback(context: *SiftContext, start: usize, end: usize) void {
     const chunk_index = start / chunk_entries;
-    // Out of memory: the chunk's candidates are incomplete, so they must not
-    // be refined on the next keystroke as if they were all of them.
+    // Out of memory: the chunk's candidates are incomplete too, so they
+    // must not be refined on the next keystroke as if they were all of them.
     siftChunk(context, chunk_index, start, end) catch {
+        context.partials[chunk_index].out_of_memory = true;
         context.partials[chunk_index].overflow = true;
     };
+}
+
+/// Fails when a chunk's top ran out of memory (`Partial.out_of_memory`).
+fn checkPartials(partials: []const Partial) std.mem.Allocator.Error!void {
+    for (partials) |*partial| if (partial.out_of_memory) return error.OutOfMemory;
 }
 
 /// Layers 2 and 3 over one chunk: mask, cheap score, local top-K. Only what
@@ -469,6 +502,15 @@ fn siftChunk(
 
     // A `Pair.rank`, raised as the top fills.
     var threshold = context.floor;
+    // The matches are kept for refining only while the chunks before kept
+    // no more than `candidates_max` in all. Past it nothing is cached, yet
+    // every chunk kept all of its matches, each list grown on the pool, to
+    // be copied together and thrown away on every keystroke of a short
+    // query ("con" on a home of 1.6 M names: ~180 lists, 1 MB).
+    const counting = context.candidates_max > 0;
+    var collect = counting and
+        context.candidates_count.load(.monotonic) <= context.candidates_max;
+    if (counting and !collect) partial.overflow = true;
 
     var position = @max(start, context.skip_before);
     while (position < end) : (position += 1) {
@@ -482,15 +524,22 @@ fn siftChunk(
             try partial.top.append(context.gpa, pair);
             if (partial.top.items.len == compact_at) threshold = compact(partial, kept_max);
         }
-        if (context.candidates_max > 0) {
-            if (partial.candidates.items.len < context.candidates_max) {
-                try partial.candidates.append(context.gpa, id);
-            } else {
-                partial.overflow = true;
-            }
-        }
+        if (collect) partial.candidates.append(context.gpa, id) catch {
+            // Out of memory: no cache, but the hits all the same.
+            collect = false;
+            partial.overflow = true;
+            partial.candidates.clearAndFree(context.gpa);
+        };
     }
     if (partial.top.items.len > kept_max) _ = compact(partial, kept_max);
+    if (collect) {
+        const kept_count = partial.candidates.items.len;
+        const before_count = context.candidates_count.fetchAdd(kept_count, .monotonic);
+        if (before_count + kept_count > context.candidates_max) {
+            partial.overflow = true;
+            partial.candidates.clearAndFree(context.gpa);
+        }
+    }
 }
 
 /// Cuts `partial`'s top to its best `kept_max` and returns the rank of the
@@ -1102,4 +1151,109 @@ test "recency: nothing under a slow mount is stat'ed" {
     const slow = &.{directory};
     try engine.search(gpa, pool, &store, "recent_note", .{ .limit = 5, .no_stat = slow }, &got);
     try testing.expectEqual(plain, got.items[0].score);
+}
+
+test "past candidates_max matches in all, the chunks stop keeping them" {
+    const gpa = testing.allocator;
+    var builder: store_mod.Builder = .empty;
+    const root = try builder.push(gpa, "/r", store_mod.no_parent, store_mod.flag_dir, 0);
+    for (0..4 * chunk_entries) |i| {
+        var name_text: [32]u8 = undefined;
+        _ = try builder.push(gpa, try std.mem.print(&name_text, "match_{d}", .{i}), root, 0, 1);
+    }
+    var store = try builder.finish(gpa);
+    defer store.deinit(gpa);
+    const chunks_count = try std.math.divCeil(usize, store.len(), chunk_entries);
+    const partials = try gpa.alloc(Partial, chunks_count);
+    defer {
+        for (partials) |*partial| partial.deinit(gpa);
+        gpa.free(partials);
+    }
+    for (partials) |*partial| partial.* = .{};
+    var context: SiftContext = .{
+        .gpa = gpa,
+        .store = &store,
+        .ids = null,
+        .query_mask = store_mod.charMask("match"),
+        .query_folded = "match",
+        .kept_max = 10,
+        .candidates_max = chunk_entries + chunk_entries / 2,
+        .partials = partials,
+        .skip_before = store.rootsCount(),
+    };
+    // In order, as one worker takes them.
+    var start: usize = 0;
+    while (start < store.len()) : (start += chunk_entries) {
+        siftChunkCallback(&context, start, @min(start + chunk_entries, store.len()));
+    }
+    // The first chunk keeps its matches (all but the root); the second goes
+    // past the cap and drops its own; the others keep none at all.
+    try testing.expect(!partials[0].overflow);
+    try testing.expectEqual(chunk_entries - 1, partials[0].candidates.items.len);
+    for (partials[1..]) |*partial| {
+        try testing.expect(partial.overflow);
+        try testing.expectEqual(0, partial.candidates.capacity);
+        // The top is kept all the same.
+        try testing.expect(partial.top.items.len > 0);
+    }
+}
+
+test "a search that cannot keep its matches for the next keystroke still has its hits" {
+    const gpa = testing.allocator;
+    var store = try synthetic(gpa, 50);
+    defer store.deinit(gpa);
+    const pool = try Pool.create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const options: Options = .{ .limit = 10, .recency = false };
+    var want: std.ArrayList(Hit) = .empty;
+    defer want.deinit(gpa);
+    try searchExhaustive(gpa, &store, "cargo", options.limit, &want);
+    try testing.expect(want.items.len > 0);
+
+    // Memory runs out at each allocation in turn: a search fails, or
+    // returns all of its hits. Out of memory keeping its matches for the
+    // next keystroke, it goes without them.
+    var uncached_count: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        var engine: Engine = .empty;
+        defer engine.deinit(failing.allocator());
+        var got: std.ArrayList(Hit) = .empty;
+        defer got.deinit(failing.allocator());
+        engine.search(failing.allocator(), pool, &store, "cargo", options, &got) catch continue;
+        try testing.expectEqual(want.items.len, got.items.len);
+        for (want.items, got.items) |wanted, found| {
+            try testing.expectEqual(wanted.score, found.score);
+        }
+        if (!failing.has_induced_failure) break;
+        try testing.expect(!engine.cache_valid);
+        uncached_count += 1;
+    }
+    try testing.expect(uncached_count > 0);
+}
+
+test "the chunks' matches gathered out of memory leave no cache, not a failed search" {
+    const gpa = testing.allocator;
+    var partials = [_]Partial{ .{}, .{} };
+    defer for (&partials) |*partial| partial.deinit(gpa);
+    try partials[0].candidates.appendSlice(gpa, &.{ 1, 2, 3 });
+    // More than the first list's spare room: gathering it allocates again.
+    for (4..1004) |id| try partials[1].candidates.append(gpa, @intCast(id));
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var sifted: Engine.Sifted = .{};
+        defer sifted.deinit(failing.allocator());
+        sifted.gatherCandidates(failing.allocator(), &partials);
+        try testing.expect(sifted.overflow);
+        try testing.expectEqual(0, sifted.candidates.items.len);
+    }
+    var sifted: Engine.Sifted = .{};
+    defer sifted.deinit(gpa);
+    sifted.gatherCandidates(gpa, &partials);
+    try testing.expect(!sifted.overflow);
+    try testing.expectEqual(1003, sifted.candidates.items.len);
 }
