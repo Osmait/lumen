@@ -55,11 +55,14 @@ EOF
 
 # The daemons running from `dir`, one pid a line: another installation's are
 # left alone. One whose file was replaced since it started reads
-# "... (deleted)".
+# "... (deleted)". Told by the file they run, not their name: a daemon that
+# ran itself again through /proc/self/exe (in the session's environment,
+# MYP-564) is named `exe` by Linux, as those of 0.2.0 and earlier are
+# (MYP-700). The names only narrow down which processes to look at.
 our_daemon() {
     target="$dir/lumen-gtk"
     target_f=$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")
-    for pid in $(pgrep -x lumen-gtk 2>/dev/null || true); do
+    for pid in $(pgrep -x 'lumen-gtk|exe' 2>/dev/null || true); do
         exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
         case "$exe" in
             "$target" | "$target (deleted)" | "$target_f" | "$target_f (deleted)")

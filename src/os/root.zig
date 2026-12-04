@@ -4,7 +4,8 @@
 //! Callers see one namespace (`os.openDir`, `os.monotonicNs`); the code is
 //! grouped by topic, one file each:
 //!
-//! - `syscall.zig`: a raw result checked into `Error`; closing a descriptor.
+//! - `syscall.zig`: a raw result checked into `Error`; closing a descriptor,
+//!   or every one above the standard streams at the next exec.
 //! - `stat.zig`: what a path is (kind, size, mtime) and whether it changed.
 //! - `folder.zig`: folders read straight from getdents64, made, owner-only.
 //! - `file.zig`: regular files read and written whole, replaced atomically,
@@ -36,6 +37,7 @@ pub const sandbox = @import("sandbox.zig");
 
 pub const Error = syscall.Error;
 pub const close = syscall.close;
+pub const closeOnExecFrom3 = syscall.closeOnExecFrom3;
 
 pub const Stamp = stat.Stamp;
 pub const Kind = stat.Kind;
@@ -56,6 +58,7 @@ pub const subdirs = folder.subdirs;
 pub const mkdirP = folder.mkdirP;
 pub const makePrivate = folder.makePrivate;
 pub const ensurePrivateDir = folder.ensurePrivateDir;
+pub const openPrivateDir = folder.openPrivateDir;
 
 pub const openRegular = file.openRegular;
 pub const ensurePrivateFile = file.ensurePrivateFile;

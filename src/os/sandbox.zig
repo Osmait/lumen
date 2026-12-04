@@ -17,8 +17,17 @@
 //!     cover connecting to a socket file), no ptrace, io_uring, keyrings,
 //!     BPF nor perf; no chmod, chown, xattrs or times (Landlock does not
 //!     cover metadata), no truncate by path (Landlock covers it from ABI 3).
+//!     Resource limits, scheduling, pages and signals only on itself (and
+//!     signals on its process group), no priority set, no pidfd used on
+//!     another process, no session or process group of its own (which the
+//!     group kill of a run cut short would not reach).
 //!   - A session of its own (no controlling terminal to type into), its
 //!     resource limits and priority set before exec, killed if Lumen dies.
+//!
+//! Not covered: how many processes it starts (RLIMIT_NPROC counts all of
+//! the user's, so no value both lets a tool start its threads and stops a
+//! fork bomb; the deadline's group kill ends one), and, without Landlock,
+//! what the user may write in /proc.
 //!
 //! Between fork and exec the child makes raw system calls only: the daemon
 //! has other threads, and a lock one of them held at the fork (malloc's)
@@ -238,7 +247,9 @@ const Setup = struct {
     fn runChild(setup: *const Setup) noreturn {
         const redirected = setup.redirect();
         if (redirected != .SUCCESS) setup.fail(redirected);
-        markExtraFdsCloexec();
+        // Inherited descriptors without O_CLOEXEC do not leak across the
+        // exec; `error_fd` and `ruleset` stay usable until then.
+        os.closeOnExecFrom3();
         // Its own session and process group: no controlling terminal, and
         // a run cut short kills the whole group (`kill(-pid)`).
         _ = linux.setsid();
@@ -271,50 +282,6 @@ const Setup = struct {
             if (errno != .SUCCESS) return errno;
         }
         return .SUCCESS;
-    }
-
-    /// Marks every descriptor >= 3 `FD_CLOEXEC` (raw syscalls only, no
-    /// allocator) so inherited non-CLOEXEC FDs cannot leak across `execve`,
-    /// while `error_fd` and `ruleset` remain usable until `execve`.
-    fn markExtraFdsCloexec() void {
-        const result = linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true });
-        if (linux.errno(result) == .SUCCESS) return;
-        const dir_result = linux.open(
-            "/proc/self/fd",
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
-            0,
-        );
-        if (linux.errno(dir_result) == .SUCCESS) {
-            const dir_fd: i32 = @intCast(dir_result);
-            defer _ = linux.close(dir_fd);
-            var entries: [4096]u8 align(8) = undefined;
-            while (true) {
-                const read_result = linux.getdents64(dir_fd, &entries, entries.len);
-                if (linux.errno(read_result) != .SUCCESS or read_result == 0) break;
-                var offset: usize = 0;
-                while (offset < read_result) {
-                    const dirent: *align(1) linux.dirent64 = @ptrCast(&entries[offset]);
-                    if (dirent.reclen == 0) break;
-                    const name_offset = offset + @offsetOf(linux.dirent64, "name");
-                    offset += dirent.reclen;
-                    const name_z: [*:0]const u8 = @ptrCast(&entries[name_offset]);
-                    const fd = std.fmt.parseInt(i32, std.mem.span(name_z), 10) catch continue;
-                    if (fd >= 3 and fd != dir_fd) {
-                        _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
-                    }
-                }
-            }
-            return;
-        }
-        var limit: linux.rlimit = undefined;
-        const cap: i32 = if (linux.errno(linux.getrlimit(.NOFILE, &limit)) == .SUCCESS)
-            @intCast(@min(limit.cur, 1_048_576))
-        else
-            4096;
-        var fd: i32 = 3;
-        while (fd < cap) : (fd += 1) {
-            _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
-        }
     }
 
     /// Execs the program, searching `search_path` when its name has no
@@ -360,7 +327,10 @@ fn confine(ruleset: i32) void {
     _ = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     if (ruleset >= 0) _ = linux.syscall2(.landlock_restrict_self, @intCast(ruleset), 0);
     if (audit_arch == 0) return;
-    const program: SockFprog = .{ .len = seccomp_filter.len, .filter = &seccomp_filter };
+    // The filter names the process it confines: a copy, with its pid.
+    var filter = seccomp_filter;
+    filter[self_pid_at].k = @bitCast(linux.getpid());
+    const program: SockFprog = .{ .len = filter.len, .filter = &filter };
     _ = linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program);
 }
 
@@ -457,7 +427,7 @@ fn landlockRuleset() ?i32 {
 }
 
 // seccomp: a classic BPF program over `struct seccomp_data` (nr at 0,
-// arch at 4).
+// arch at 4, the arguments from 16, each 8 bytes).
 
 const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
@@ -468,8 +438,15 @@ const bpf_jge_k = 0x05 | 0x30 | 0x00;
 const bpf_ret_k = 0x06 | 0x00;
 const seccomp_data_nr_offset = 0;
 const seccomp_data_arch_offset = 4;
+/// The low half of the first argument: a pid_t, which the kernel takes as
+/// 32 bits, on these little-endian architectures.
+const seccomp_data_argument0_offset = 16;
 /// x32 system calls on x86_64 (a second table, bit 30 set).
 const x32_syscall_bit = 0x40000000;
+
+comptime {
+    assert(builtin.cpu.arch.endian() == .little);
+}
 
 /// Refused with EACCES. Each where this architecture has it (aarch64 has
 /// no chmod, only fchmodat).
@@ -491,6 +468,20 @@ const denied_syscalls = [_][]const u8{
     "bpf",
     "perf_event_open",
     "userfaultfd",
+    // Other processes again: a crafted document's code would run as the
+    // user, whom the kernel lets renice, signal or reach into any of
+    // their processes, Lumen first. Its priority and I/O class are set
+    // before the filter; a process found through a pidfd is not its own.
+    "setpriority",
+    "ioprio_set",
+    "pidfd_send_signal",
+    "pidfd_getfd",
+    "process_madvise",
+    "process_mrelease",
+    // Out of its process group, where a run cut short (`kill(-pid)`) does
+    // not reach: its session and group are made before the filter.
+    "setsid",
+    "setpgid",
     // What Landlock does not cover: metadata, and truncate by path before
     // its ABI 3.
     "truncate",
@@ -516,15 +507,40 @@ const denied_syscalls = [_][]const u8{
     "removexattrat",
 };
 
-const denied_numbers = blk: {
+/// Refused with EACCES unless their first argument, a pid, is 0 or the
+/// program's own: its resource limits (getrlimit and setrlimit go through
+/// prlimit64), its CPUs and scheduling, its pages, its signals (abort's
+/// own included). Another process's, Lumen's, would be the program's to
+/// cripple for good (a hard RLIMIT_NOFILE of 3), and `kill(-1, SIGKILL)`
+/// ends the whole session where Landlock does not scope signals (before
+/// its ABI 6, Linux 6.12). `kill(0)` is the program's process group.
+const self_only_syscalls = [_][]const u8{
+    "prlimit64",
+    "sched_setaffinity",
+    "sched_setscheduler",
+    "sched_setparam",
+    "sched_setattr",
+    "migrate_pages",
+    "move_pages",
+    "kill",
+    "tkill",
+    "tgkill",
+    "rt_sigqueueinfo",
+    "rt_tgsigqueueinfo",
+};
+
+fn syscallNumbers(comptime names: []const []const u8) []const u32 {
     var numbers: []const u32 = &.{};
-    for (denied_syscalls) |name| {
+    for (names) |name| {
         if (@hasField(linux.SYS, name)) {
             numbers = numbers ++ .{@as(u32, @intCast(@backingInt(@field(linux.SYS, name))))};
         }
     }
-    break :blk numbers;
-};
+    return numbers;
+}
+
+const denied_numbers = syscallNumbers(&denied_syscalls);
+const self_only_numbers = syscallNumbers(&self_only_syscalls);
 
 const check_x32 = builtin.cpu.arch == .x86_64;
 
@@ -537,28 +553,49 @@ const audit_arch: u32 = switch (builtin.cpu.arch) {
     else => 0,
 };
 
-const seccomp_filter = blk: {
-    const head = 4;
-    const count = head + @as(usize, @intFromBool(check_x32)) + denied_numbers.len + 2;
-    const deny = count - 1;
-    var filter: [count]SockFilter = undefined;
+/// The filter's layout: the architecture checked, the denied numbers
+/// jumping to `deny_at` (the last instruction), the self-only ones to
+/// `self_check_at`, which lets through a first argument of 0 or the pid at
+/// `self_pid_at` (written in by `confine`, 0 here).
+const filter_head = 4;
+const self_check_at = filter_head + @as(usize, @intFromBool(check_x32)) + denied_numbers.len +
+    self_only_numbers.len + 1;
+const self_pid_at = self_check_at + 2;
+const filter_count = self_check_at + 5;
+const deny_at = filter_count - 1;
+
+const seccomp_filter: [filter_count]SockFilter = blk: {
+    var filter: [filter_count]SockFilter = undefined;
+    const errno_acces = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.ACCES));
     // Another architecture's system calls (i386's through int 0x80) have
     // other numbers: all refused.
     filter[0] = statement(bpf_ld_w_abs, seccomp_data_arch_offset);
     filter[1] = jump(bpf_jeq_k, audit_arch, 1, 0);
     filter[2] = statement(bpf_ret_k, linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.PERM)));
     filter[3] = statement(bpf_ld_w_abs, seccomp_data_nr_offset);
-    var at = head;
+    var at = filter_head;
     if (check_x32) {
-        filter[at] = jump(bpf_jge_k, x32_syscall_bit, deny - at - 1, 0);
+        filter[at] = jump(bpf_jge_k, x32_syscall_bit, deny_at - at - 1, 0);
         at += 1;
     }
     for (denied_numbers) |number| {
-        filter[at] = jump(bpf_jeq_k, number, deny - at - 1, 0);
+        filter[at] = jump(bpf_jeq_k, number, deny_at - at - 1, 0);
+        at += 1;
+    }
+    for (self_only_numbers) |number| {
+        filter[at] = jump(bpf_jeq_k, number, self_check_at - at - 1, 0);
         at += 1;
     }
     filter[at] = statement(bpf_ret_k, linux.SECCOMP.RET.ALLOW);
-    filter[deny] = statement(bpf_ret_k, linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.ACCES)));
+    at += 1;
+    assert(at == self_check_at);
+    filter[self_check_at] = statement(bpf_ld_w_abs, seccomp_data_argument0_offset);
+    // 0, or the pid: on to the ALLOW after them; anything else, denied.
+    filter[self_check_at + 1] = jump(bpf_jeq_k, 0, 1, 0);
+    filter[self_pid_at] = jump(bpf_jeq_k, 0, 0, 1);
+    filter[self_check_at + 3] = statement(bpf_ret_k, linux.SECCOMP.RET.ALLOW);
+    filter[deny_at] = statement(bpf_ret_k, errno_acces);
+    assert(deny_at == self_check_at + 4);
     break :blk filter;
 };
 
@@ -750,14 +787,67 @@ test "a confined run cut short kills what it started" {
     try testing.expect(os.monotonicNs() - start_ns < 2 * std.time.ns_per_s);
 }
 
-test "the seccomp filter jumps land on its last instruction" {
-    const deny = seccomp_filter.len - 1;
-    for (seccomp_filter, 0..) |instruction, at| {
+test "the seccomp filter jumps land where they mean to" {
+    try testing.expectEqual(seccomp_filter.len - 1, deny_at);
+    for (seccomp_filter[0..self_check_at], 0..) |instruction, at| {
         if (instruction.code != bpf_jeq_k and instruction.code != bpf_jge_k) continue;
         if (at == 1) continue; // The architecture check skips one.
-        try testing.expectEqual(deny, at + 1 + instruction.jt);
+        const target = at + 1 + instruction.jt;
+        const self_only = std.mem.findScalar(u32, self_only_numbers, instruction.k) != null;
+        try testing.expectEqual(if (self_only) self_check_at else deny_at, target);
     }
+    // The pid check: 0 or the pid on to the ALLOW, anything else denied.
+    const allow_at = self_check_at + 3;
+    try testing.expectEqual(allow_at, self_check_at + 2 + seccomp_filter[self_check_at + 1].jt);
+    try testing.expectEqual(allow_at, self_pid_at + 1 + seccomp_filter[self_pid_at].jt);
+    try testing.expectEqual(deny_at, self_pid_at + 1 + seccomp_filter[self_pid_at].jf);
     try testing.expect(denied_numbers.len >= 20);
+    try testing.expect(self_only_numbers.len >= 10);
+}
+
+test "a confined program cannot act on other processes, only on itself" {
+    if (!seccompAvailable()) return error.SkipZigTest;
+    // The confinement as the child gets it, then each call tried: the exit
+    // code is the number of the first that did not go as it should
+    // (MYP-702).
+    // Signal 0 and a read of a limit only check permission: nothing is
+    // sent or changed, even if the filter let one through.
+    const fork_result = linux.fork();
+    try testing.expectEqual(.SUCCESS, linux.errno(fork_result));
+    if (fork_result == 0) {
+        confine(-1);
+        const self: usize = @intCast(linux.getpid());
+        const parent: usize = @intCast(linux.getppid());
+        const everyone: usize = @bitCast(@as(isize, -1));
+        var limit: linux.rlimit = undefined;
+        const limit_address = @intFromPtr(&limit);
+        const nofile: usize = @backingInt(linux.rlimit_resource.NOFILE);
+        const Attempt = struct { result: usize, allowed: bool };
+        const attempts = [_]Attempt{
+            .{ .result = linux.syscall4(.prlimit64, 0, nofile, 0, limit_address), .allowed = true },
+            .{ .result = linux.syscall4(.prlimit64, self, nofile, 0, limit_address), .allowed = true },
+            .{ .result = linux.syscall2(.kill, 0, 0), .allowed = true },
+            .{ .result = linux.syscall3(.tgkill, self, self, 0), .allowed = true },
+            .{ .result = linux.syscall4(.prlimit64, parent, nofile, 0, limit_address), .allowed = false },
+            .{ .result = linux.syscall2(.kill, parent, 0), .allowed = false },
+            .{ .result = linux.syscall2(.kill, everyone, 0), .allowed = false },
+            .{ .result = linux.syscall3(.setpriority, 0, parent, 10), .allowed = false },
+            .{ .result = linux.syscall2(.setpgid, 0, 0), .allowed = false },
+            .{ .result = linux.syscall0(.setsid), .allowed = false },
+        };
+        for (attempts, 1..) |attempt, number| {
+            const errno = linux.errno(attempt.result);
+            const ok = if (attempt.allowed) errno == .SUCCESS else errno == .ACCES;
+            if (!ok) linux.exit_group(@intCast(number));
+        }
+        linux.exit_group(0);
+    }
+    const pid: linux.pid_t = @intCast(fork_result);
+    var status: i32 = 0;
+    while (linux.errno(linux.wait4(pid, &status, 0, null)) == .INTR) {}
+    const status_bits: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFEXITED(status_bits));
+    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(status_bits));
 }
 
 test "a confined program does not inherit extra descriptors without O_CLOEXEC" {

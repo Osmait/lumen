@@ -33,6 +33,12 @@ const Server = struct {
     accepting: Accepting = .paused,
     path_buffer: [256]u8 = undefined,
     path: [:0]const u8 = "",
+    /// The socket's file name, in `path`.
+    socket_name: [:0]const u8 = "",
+    /// The socket's folder, checked owner-only (`listenIn`), while listening.
+    folder_fd: linux.fd_t = -1,
+    /// The instance's lock (`lockInstance`), held while listening.
+    lock_fd: linux.fd_t = -1,
     handler: ?Handler = null,
     gpa: ?std.mem.Allocator = null,
     connections_open: usize = 0,
@@ -71,9 +77,12 @@ pub const ListenError = error{
     /// The socket's folder is a link, someone else's, or open to others.
     FolderNotPrivate,
     Socket,
-    /// Another daemon answers at the socket's path (without D-Bus every
-    /// instance is the primary one): its socket is left alone.
+    /// Another daemon holds the instance's lock or answers at the socket's
+    /// path (without D-Bus every instance is the primary one): its socket
+    /// is left alone.
     InUse,
+    /// The instance's lock file could not be opened or locked.
+    Lock,
     Bind,
     Listen,
 };
@@ -90,7 +99,9 @@ pub fn start(allocator: std.mem.Allocator, app_id: []const u8, handler: Handler)
 }
 
 /// `start` in `runtime_dir` (the tests pass a folder of their own): the
-/// socket's folder made and checked, then the socket.
+/// socket's folder made and checked, the instance's lock taken, then the
+/// socket. What is done in the folder after the check goes through its
+/// descriptor, except the bind, which only takes a path.
 fn listenIn(
     allocator: std.mem.Allocator,
     runtime_dir: []const u8,
@@ -104,22 +115,85 @@ fn listenIn(
     const dir = ipc.folderPath(&dir_buffer, runtime_dir) orelse return error.PathTooLong;
     // A folder that could not be made fails the check below.
     os.mkdirP(dir) catch |err| log.warn("{s}: {t}", .{ dir, err });
-    if (!isPrivateDir(dir)) {
+    const folder_fd = os.openPrivateDir(dir.ptr) orelse {
         log.warn("{s} is not a folder of ours alone", .{dir});
         return error.FolderNotPrivate;
-    }
+    };
+    errdefer _ = linux.close(folder_fd);
     const socket_path = ipc.socketPath(&server.path_buffer, runtime_dir, app_id) orelse {
         return error.PathTooLong;
     };
-    server.listen_fd = try listenAt(socket_path);
+    // The socket's name in its folder: what follows the folder's path.
+    assert(std.mem.startsWith(u8, socket_path, dir));
+    assert(socket_path[dir.len] == '/');
+    const socket_name = socket_path[dir.len + 1 ..];
+    const lock_fd = try lockInstance(folder_fd, app_id);
+    errdefer _ = linux.close(lock_fd);
+    server.listen_fd = try listenAt(folder_fd, socket_path, socket_name);
+    server.folder_fd = folder_fd;
+    server.lock_fd = lock_fd;
     server.path = socket_path;
+    server.socket_name = socket_name;
     server.handler = handler;
     server.gpa = allocator;
     watchSocket();
 }
 
-/// A non-blocking socket listening at `socket_path`, owner-only.
-fn listenAt(socket_path: [:0]const u8) ListenError!linux.fd_t {
+/// flock(2)'s operations (sys/file.h).
+const lock_exclusive = 2;
+const lock_nonblocking = 4;
+
+/// `<app_id>.lock` in the socket's folder (`folder_fd`), open and locked:
+/// held while the daemon listens, and by the kernel no longer once it
+/// exits, a crash included. Without a session bus every instance is the
+/// primary one and gets to `listenAt`: two started at once (the shortcut
+/// pressed twice at login) would both find no daemon at the socket, and
+/// the second would remove the first one's to bind its own, leaving that
+/// one alive but out of reach. With the lock the second stops here.
+fn lockInstance(folder_fd: linux.fd_t, app_id: []const u8) ListenError!linux.fd_t {
+    var name_buffer: [256]u8 = undefined;
+    const name = std.mem.printSentinel(&name_buffer, "{s}.lock", .{app_id}, 0) catch {
+        return error.PathTooLong;
+    };
+    const flags: linux.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    };
+    const open_result = linux.openat(folder_fd, name.ptr, flags, 0o600);
+    if (failed(open_result)) |errno| {
+        log.warn("{s}: {t}", .{ name, errno });
+        return error.Lock;
+    }
+    const fd: linux.fd_t = @intCast(open_result);
+    errdefer _ = linux.close(fd);
+    while (true) {
+        const errno = failed(linux.flock(fd, lock_exclusive | lock_nonblocking)) orelse
+            return fd;
+        switch (errno) {
+            .INTR => continue,
+            // EWOULDBLOCK.
+            .AGAIN => {
+                log.warn("another Lumen daemon holds {s}: it listens, or is about to", .{name});
+                return error.InUse;
+            },
+            else => {
+                log.warn("{s}: {t}", .{ name, errno });
+                return error.Lock;
+            },
+        }
+    }
+}
+
+/// A non-blocking socket listening at `socket_path`, the file
+/// `socket_name` in the folder `folder_fd`, owner-only.
+fn listenAt(
+    folder_fd: linux.fd_t,
+    socket_path: [:0]const u8,
+    socket_name: [:0]const u8,
+) ListenError!linux.fd_t {
     const socket_result = linux.socket(
         linux.AF.UNIX,
         linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK,
@@ -132,11 +206,10 @@ fn listenAt(socket_path: [:0]const u8) ListenError!linux.fd_t {
     const fd: linux.fd_t = @intCast(socket_result);
     errdefer _ = linux.close(fd);
     // A socket left by a daemon that crashed is removed; one a live daemon
-    // answers on is not. Only the primary instance gets here, except
-    // without a session bus, where every instance is: the second one took
-    // the first one's socket. One that cannot be removed makes the bind
-    // below fail, and that is logged. One that hangs with its backlog full
-    // is alive too: it is not waited for, nor taken over.
+    // answers on is not: a daemon from before the lock (`lockInstance`)
+    // does not take it. One that cannot be removed makes the bind below
+    // fail, and that is logged. One that hangs with its backlog full is
+    // alive too: it is not waited for, nor taken over.
     switch (os.unix.open(socket_path, .{})) {
         .fd => |live_fd| {
             _ = linux.close(live_fd);
@@ -149,7 +222,7 @@ fn listenAt(socket_path: [:0]const u8) ListenError!linux.fd_t {
         },
         .none => {},
     }
-    _ = linux.unlink(socket_path.ptr);
+    _ = linux.unlinkat(folder_fd, socket_name.ptr, 0);
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     @memcpy(address.path[0..socket_path.len], socket_path);
     if (failed(linux.bind(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.un)))) |errno| {
@@ -162,11 +235,20 @@ fn listenAt(socket_path: [:0]const u8) ListenError!linux.fd_t {
     }
     // The folder is owner-only already: a chmod that fails leaves the
     // socket no more open than that, so it is only logged.
-    if (failed(linux.chmod(socket_path.ptr, 0o600))) |errno| {
+    if (failed(linux.fchmodat(folder_fd, socket_name.ptr, 0o600))) |errno| {
         log.warn("could not make {s} owner-only: {t}", .{ socket_path, errno });
     }
-    server.socket_inode = os.Stamp.of(socket_path.ptr).inode;
+    server.socket_inode = inodeAt(folder_fd, socket_name);
     return fd;
+}
+
+/// The inode of the file `name` in the folder `folder_fd` (not followed
+/// when a link), 0 when there is none.
+fn inodeAt(folder_fd: linux.fd_t, name: [:0]const u8) u64 {
+    var stx: linux.Statx = undefined;
+    const flags = linux.AT.SYMLINK_NOFOLLOW;
+    const result = linux.statx(folder_fd, name.ptr, flags, .{ .INO = true }, &stx);
+    return if (failed(result) == null) stx.ino else 0;
 }
 
 /// Stops listening (`stop`) and ends the connections still open: an answer
@@ -182,8 +264,9 @@ pub fn shutdown() void {
     assert(server.connections_open == 0);
 }
 
-/// Closes the socket and removes its file; the connections still open end
-/// on their own. Safe to call when not listening.
+/// Closes the socket, removes its file and lets go of the instance's lock;
+/// the connections still open end on their own. Safe to call when not
+/// listening.
 pub fn stop() void {
     os.assertMainThread();
     if (!server.listening()) return;
@@ -196,9 +279,15 @@ pub fn stop() void {
     server.listen_fd = -1;
     // Another daemon's socket at the same path since (it removed ours
     // first) stays.
-    if (os.Stamp.of(server.path.ptr).inode == server.socket_inode) {
-        _ = linux.unlink(server.path.ptr);
+    if (inodeAt(server.folder_fd, server.socket_name) == server.socket_inode) {
+        _ = linux.unlinkat(server.folder_fd, server.socket_name.ptr, 0);
     }
+    // Once the socket is gone: the daemon that takes the lock next finds
+    // nothing of this one's at the path.
+    _ = linux.close(server.lock_fd);
+    server.lock_fd = -1;
+    _ = linux.close(server.folder_fd);
+    server.folder_fd = -1;
 }
 
 /// Whether `dir` is a real folder (not a link to one), ours, and owner-only;
@@ -288,6 +377,8 @@ const Connection = struct {
     watch: glib.loop.Source = .{},
     timer: glib.loop.Source = .{},
 
+    const ReadOutcome = enum { more, done, failed };
+
     fn open(fd: linux.fd_t) void {
         // Only our own user (the folder is owner-only already).
         if (os.unix.peerUid(fd) != linux.getuid()) {
@@ -355,7 +446,7 @@ const Connection = struct {
 
     /// Reads what the client has sent so far; done at the end of its input
     /// or when the buffer is full (the client sends no more than that).
-    fn read(self: *Connection) enum { more, done, failed } {
+    fn read(self: *Connection) ReadOutcome {
         while (self.bytes.items.len < ipc.request_bytes_max) {
             const room_left = ipc.request_bytes_max - self.bytes.items.len;
             self.bytes.ensureUnusedCapacity(
@@ -373,7 +464,7 @@ const Connection = struct {
                     return .failed;
                 },
             };
-            if (bytes_read == 0) return .done;
+            if (bytes_read == 0) return self.endOfInput();
             self.bytes.items.len += bytes_read;
         }
         // Buffer full: probe for EOF rather than truncating oversized requests.
@@ -388,10 +479,36 @@ const Connection = struct {
                     return .failed;
                 },
             };
-            if (bytes_read == 0) return .done;
+            if (bytes_read == 0) return self.endOfInput();
             log.warn("dropped a request over {d} bytes", .{ipc.request_bytes_max});
             return .failed;
         }
+    }
+
+    /// At the end of the client's input: whether the request is whole. The
+    /// request carries no length (src/ipc.zig): a client ends it with
+    /// shutdown(SHUT_WR) and waits on for the answer, while one that died
+    /// or gave up partway (Ctrl-C, the OOM killer, its send timeout) has
+    /// closed its socket, both directions at once. What that one sent is
+    /// cut short: a copy that must not reach the history.
+    fn endOfInput(self: *Connection) ReadOutcome {
+        var poll_fds = [1]linux.pollfd{.{ .fd = self.fd, .events = 0, .revents = 0 }};
+        while (true) {
+            const result = linux.poll(&poll_fds, poll_fds.len, 0);
+            if (failed(result)) |errno| switch (errno) {
+                .INTR => continue,
+                else => {
+                    log.warn("dropped a request: poll: {t}", .{errno});
+                    return .failed;
+                },
+            };
+            break;
+        }
+        if (poll_fds[0].revents & linux.POLL.HUP != 0) {
+            log.warn("dropped a request its client left before finishing", .{});
+            return .failed;
+        }
+        return .done;
     }
 
     /// Runs the request and starts sending the answer.
@@ -612,6 +729,64 @@ test "a live daemon's socket is left alone, and only ours is removed" {
     try testing.expect(os.info(socket_path.ptr) != null);
 }
 
+test "two daemons starting at once: the second stops at the lock, before the socket" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var runtime_buffer: [256]u8 = undefined;
+    const runtime_dir = try os.tmpDirPath(&tmp_dir, &runtime_buffer);
+    var folder_buffer: [256]u8 = undefined;
+    const folder = ipc.folderPath(&folder_buffer, runtime_dir).?;
+    try os.mkdirP(folder);
+    const folder_fd = os.openPrivateDir(folder.ptr).?;
+    defer _ = linux.close(folder_fd);
+
+    // The first one between its lock and its bind: no socket yet for the
+    // second to find, which used to remove the first one's after it.
+    const first_lock = try lockInstance(folder_fd, "t");
+    try testing.expectError(
+        error.InUse,
+        listenIn(testing.allocator, runtime_dir, "t", &testHandler),
+    );
+    try testing.expect(!server.listening());
+    // Gone (exited, or stopped listening): the next one gets the lock.
+    _ = linux.close(first_lock);
+    var socket_path_buffer: [256]u8 = undefined;
+    const socket_path = try testListen(&tmp_dir, &socket_path_buffer);
+    stop();
+    // And again: `stop` let go of it.
+    _ = try testListen(&tmp_dir, &socket_path_buffer);
+    stop();
+    try testing.expect(os.info(socket_path.ptr) == null);
+}
+
+test "a daemon from before the lock still keeps its socket" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var runtime_buffer: [256]u8 = undefined;
+    const runtime_dir = try os.tmpDirPath(&tmp_dir, &runtime_buffer);
+    var folder_buffer: [256]u8 = undefined;
+    try os.mkdirP(ipc.folderPath(&folder_buffer, runtime_dir).?);
+    var socket_path_buffer: [256]u8 = undefined;
+    const socket_path = ipc.socketPath(&socket_path_buffer, runtime_dir, "t").?;
+    // It listens there without the lock file.
+    const socket_result = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(failed(socket_result) == null);
+    const old_fd: linux.fd_t = @intCast(socket_result);
+    defer _ = linux.close(old_fd);
+    var address: linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(address.path[0..socket_path.len], socket_path);
+    const address_bytes = @sizeOf(linux.sockaddr.un);
+    try testing.expect(failed(linux.bind(old_fd, @ptrCast(&address), address_bytes)) == null);
+    try testing.expect(failed(linux.listen(old_fd, 4)) == null);
+
+    try testing.expectError(
+        error.InUse,
+        listenIn(testing.allocator, runtime_dir, "t", &testHandler),
+    );
+    const still = os.unix.connect(socket_path, .{}) orelse return error.TestUnexpectedResult;
+    _ = linux.close(still);
+}
+
 test "each reason not to listen is an error of its own" {
     try testing.expectError(error.NoRuntimeDir, listenIn(testing.allocator, "", "t", &testHandler));
 
@@ -712,9 +887,12 @@ test "shutdown ends the connections still open" {
     try testing.expectEqual(@as(usize, 0), bytes_read);
 }
 
-const TestReadOutcome = enum { more, done, failed };
+const TestReadOutcome = Connection.ReadOutcome;
 
-fn readWithTestConnection(send_len: usize) !TestReadOutcome {
+/// How a test client ends its request: as `lumen` does, or by going away.
+const TestEnd = enum { shutdown, close };
+
+fn readWithTestConnection(send_len: usize, end: TestEnd) !TestReadOutcome {
     var pair: [2]linux.fd_t = undefined;
     const flags: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
     if (failed(linux.socketpair(linux.AF.UNIX, flags, 0, &pair)) != null) return error.SocketFailed;
@@ -729,9 +907,16 @@ fn readWithTestConnection(send_len: usize) !TestReadOutcome {
     const Sender = struct {
         fd: linux.fd_t,
         len: usize,
+        end: TestEnd,
         sent_ok: bool = false,
         fn run(s: *@This()) void {
-            defer _ = linux.close(s.fd);
+            // A client that waits for the answer keeps its socket open; the
+            // test closes it once the request is read.
+            defer if (s.end == .close) {
+                _ = linux.close(s.fd);
+            } else {
+                _ = linux.shutdown(s.fd, linux.SHUT.WR);
+            };
             var chunk: [4096]u8 = @splat('a');
             var sent: usize = 0;
             while (sent < s.len) {
@@ -742,7 +927,10 @@ fn readWithTestConnection(send_len: usize) !TestReadOutcome {
             s.sent_ok = true;
         }
     };
-    var sender: Sender = .{ .fd = pair[1], .len = send_len };
+    var sender: Sender = .{ .fd = pair[1], .len = send_len, .end = end };
+    defer if (end == .shutdown) {
+        _ = linux.close(pair[1]);
+    };
     const thread = try std.Thread.spawn(.{}, Sender.run, .{&sender});
 
     const prev_gpa = server.gpa;
@@ -768,6 +956,15 @@ fn readWithTestConnection(send_len: usize) !TestReadOutcome {
 }
 
 test "Connection.read accepts exact request_bytes_max with EOF and rejects +1 byte" {
-    try testing.expectEqual(.done, try readWithTestConnection(ipc.request_bytes_max));
-    try testing.expectEqual(.failed, try readWithTestConnection(ipc.request_bytes_max + 1));
+    const max = ipc.request_bytes_max;
+    try testing.expectEqual(.done, try readWithTestConnection(max, .shutdown));
+    try testing.expectEqual(.failed, try readWithTestConnection(max + 1, .shutdown));
+}
+
+test "a request whose client closed instead of finishing it is dropped" {
+    // The end of input alone cannot tell a whole copy from one cut short
+    // when its client died: a closed socket does (MYP-706).
+    try testing.expectEqual(.done, try readWithTestConnection(100, .shutdown));
+    try testing.expectEqual(.failed, try readWithTestConnection(100, .close));
+    try testing.expectEqual(.failed, try readWithTestConnection(ipc.request_bytes_max, .close));
 }
