@@ -101,11 +101,8 @@ pub fn decodeImage(
     if (!decoderReadsAs(format, data.items)) return null;
     const stored = decodeAt(data.items, size) orelse return null;
     defer stored.unref();
-    if (turn == .after_scaling and !stored.orientationSwapsSides()) {
-        // This decoder does not read the format's orientation (gdk-pixbuf's
-        // own PNG and WebP loaders, without glycin): shown as stored, it is
-        // decoded again for the box as it is.
-        const unturned_size = decodeSizeTurned(data.items, box, limits, .none) orelse return null;
+    const decoder_turns = stored.orientationSwapsSides();
+    if (sizeUnturned(data.items, box, limits, turn, size, decoder_turns)) |unturned_size| {
         const unturned = decodeAt(data.items, unturned_size) orelse return null;
         defer unturned.unref();
         return unturned.applyEmbeddedOrientation();
@@ -113,6 +110,25 @@ pub fn decodeImage(
     // The pixels as stored; a photo taken upright says how to turn them in
     // its EXIF (MYP-553).
     return stored.applyEmbeddedOrientation();
+}
+
+/// The size to decode `data` at again when it was decoded at `size` for a
+/// box turned by its EXIF and the decoder turns nothing (`decoder_turns`
+/// false: gdk-pixbuf's own PNG and WebP loaders, without glycin): shown as
+/// stored, it is decoded for the box as it is. Null when what was decoded
+/// will do, the same size included.
+fn sizeUnturned(
+    data: []const u8,
+    box: Box,
+    limits: Limits,
+    turn: image_size.Turn,
+    size: [2]c_int,
+    decoder_turns: bool,
+) ?[2]c_int {
+    if (turn != .after_scaling or decoder_turns) return null;
+    const unturned_size = decodeSizeTurned(data, box, limits, .none) orelse return null;
+    if (std.mem.eql(c_int, &unturned_size, &size)) return null;
+    return unturned_size;
 }
 
 /// `data` decoded at `size` (its aspect kept), as stored.
@@ -579,6 +595,29 @@ test "a PNG turned by its eXIf is decoded for the turned box (MYP-720)" {
     const turned = std.mem.eql(c_int, &decoded, &.{ 4, 8 });
     const as_stored = std.mem.eql(c_int, &decoded, &.{ 4, 2 });
     try testing.expect(turned or as_stored);
+}
+
+test "a decoder that turns nothing decodes again only for another size (PR #68)" {
+    const limits: Limits = .{ .bytes = 1 << 20, .pixels = 8192 * 8192, .svg_bytes = 64 << 10 };
+    // A 6000×4000 PNG whose eXIf turns it a quarter.
+    const tiff_exif = "II*\x00\x08\x00\x00\x00\x01\x00" ++
+        "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x17\x70\x00\x00\x0f\xa0" ++
+        "\x08\x02\x00\x00\x00" ++ "crc!" ++ [_]u8{ 0, 0, 0, tiff_exif.len } ++ "eXIf" ++
+        tiff_exif ++ "crc!";
+    const turn = image_size.quarterTurn(png);
+    try std.testing.expectEqual(image_size.Turn.after_scaling, turn);
+    // A square box asks for the same size turned or not: decoded once.
+    const square: Box = .{ .width_px = 256, .height_px = 256, .fit = .contain };
+    const square_size = decodeSizeTurned(png, square, limits, turn).?;
+    try std.testing.expect(sizeUnturned(png, square, limits, turn, square_size, false) == null);
+    // A grid cell does not.
+    const cell: Box = .{ .width_px = 132, .height_px = 82, .fit = .cover };
+    const cell_size = decodeSizeTurned(png, cell, limits, turn).?;
+    const again = sizeUnturned(png, cell, limits, turn, cell_size, false).?;
+    try std.testing.expectEqual([2]c_int{ 132, 88 }, again);
+    // A decoder that turns it needs nothing more.
+    try std.testing.expect(sizeUnturned(png, cell, limits, turn, cell_size, true) == null);
 }
 
 test "only a file that could be an image is read past its first bytes (MYP-726)" {

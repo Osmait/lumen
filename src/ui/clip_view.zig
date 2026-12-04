@@ -183,9 +183,11 @@ pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns:
     const search_start_ns = stats.now();
     defer ui.search_ns += stats.now() - search_start_ns;
     const search = worker(ui, corpus) orelse {
+        const beyond = clipsMatchingPastScored(ui, corpus, arena, clipped);
         const hits = ClipFilter.run(corpus, arena, .{
             .query_text = clipped,
-            .beyond = clipsMatchingPastScored(ui, corpus, arena, clipped),
+            .beyond = beyond orelse &.{},
+            .beyond_complete = beyond != null,
             .results_max = results_max,
         }) catch |err| switch (err) {
             error.OutOfMemory => {
@@ -339,28 +341,28 @@ fn listsHits(ui: *const Ui, corpus: *const Corpus, hits: []const ClipFilter.Hit)
 /// hold `query_text` further on, sorted (`ClipFilter.Job.beyond`), for a
 /// history scored in place: only when the worker is off, since any such
 /// entry sends the search to it. Asked of the database only when an entry
-/// that long is listed (MYP-491).
+/// that long is listed (MYP-491). Null when the database failed (logged).
 fn clipsMatchingPastScored(
     ui: *Ui,
     corpus: *const Corpus,
     arena: std.mem.Allocator,
     query_text: []const u8,
-) []Db.ClipId {
+) ?[]Db.ClipId {
     if (!ClipSearch.cutsScoredText(corpus)) return &.{};
     return clipsContainingSorted(&ui.db, arena, query_text, corpus.detail_bytes_max);
 }
 
-/// `Db.clipsContaining`, sorted for `ClipFilter.Job.beyond`; empty on an
+/// `Db.clipsContaining`, sorted for `ClipFilter.Job.beyond`; null on an
 /// error (logged).
 fn clipsContainingSorted(
     db: *Db,
     arena: std.mem.Allocator,
     query_text: []const u8,
     scored_bytes: usize,
-) []Db.ClipId {
+) ?[]Db.ClipId {
     const ids = db.clipsContaining(arena, query_text, scored_bytes) catch |err| {
         log.warn("clipboard search past each entry's head: {t}", .{err});
-        return &.{};
+        return null;
     };
     std.mem.sort(Db.ClipId, ids, {}, struct {
         fn lessThan(_: void, x: Db.ClipId, y: Db.ClipId) bool {
@@ -410,15 +412,15 @@ const PastHeadsReader = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) []Db.ClipId {
+    ) ?[]Db.ClipId {
         const reader: *PastHeadsReader = @ptrCast(@alignCast(context));
         if (reader.db == null) {
             const now_ns = os.monotonicNs();
-            if (now_ns < reader.retry_ns) return &.{};
+            if (now_ns < reader.retry_ns) return null;
             reader.db = Db.openReadOnly(reader.path) catch |err| {
                 log.warn("clipboard search past each entry's head: {t}", .{err});
                 reader.retry_ns = now_ns + retry_delay_ns;
-                return &.{};
+                return null;
             };
         }
         return clipsContainingSorted(&reader.db.?, arena, query_text, scored_bytes);
@@ -440,7 +442,7 @@ test "the worker's own connection finds entries past their heads (MYP-727)" {
     var early_arena: std.heap.ArenaAllocator = .init(gpa);
     defer early_arena.deinit();
     const nothing = early_heads.find_fn(early_heads.context, early_arena.allocator(), "q", 2000);
-    try std.testing.expectEqual(0, nothing.len);
+    try std.testing.expect(nothing == null);
     try std.testing.expect(early.db == null and early.retry_ns > os.monotonicNs());
 
     var db = try Db.open(path);
@@ -460,12 +462,13 @@ test "the worker's own connection finds entries past their heads (MYP-727)" {
     const reader = try PastHeadsReader.create(gpa, db.filename().?);
     defer reader.destroy(gpa);
     const past_heads = reader.pastHeads();
-    const found = past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max);
+    const found = past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max).?;
     try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found);
-    try std.testing.expectEqual(0, past_heads.find_fn(past_heads.context, arena, "x", 2000).len);
+    try std.testing.expectEqual(0, past_heads.find_fn(past_heads.context, arena, "x", 2000).?.len);
     // Once the wait is over, the failed one opens and finds it too.
     early.retry_ns = 0;
-    const found_late = early_heads.find_fn(early_heads.context, arena, "quokka", detail_bytes_max);
+    const late = early_heads.find_fn(early_heads.context, arena, "quokka", detail_bytes_max);
+    const found_late = late.?;
     try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found_late);
 
     // In memory: no file for another connection.

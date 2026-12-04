@@ -78,9 +78,9 @@ pub const Result = struct {
 pub const Callback = *const fn (result: *Result, context: ?*anyopaque) void;
 
 /// Finds the entries longer than `scored_bytes` that hold `query_text`
-/// further on, sorted (`ClipFilter.orderClipId`), in `arena`. Called on the
-/// worker thread only, and only for a corpus with such entries; what it
-/// cannot find (an error, logged) is left out.
+/// further on, sorted (`ClipFilter.orderClipId`), in `arena`; null when it
+/// could not look (an error, logged). Called on the worker thread only, and
+/// only for a corpus with such entries.
 pub const PastHeads = struct {
     context: *anyopaque,
     find_fn: *const fn (
@@ -88,7 +88,7 @@ pub const PastHeads = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) []ClipId,
+    ) ?[]ClipId,
 };
 
 pub const StartError = std.mem.Allocator.Error || std.Thread.SpawnError;
@@ -263,13 +263,14 @@ fn score(clip_search: *ClipSearch, corpus: *Corpus, taken: Taken, query: []const
         return result;
     };
     // Not stopped by a newer query: it is one statement.
-    const beyond: []const ClipId = if (clip_search.past_heads) |past_heads| blk: {
+    const beyond: ?[]const ClipId = if (clip_search.past_heads) |past_heads| blk: {
         if (!cutsScoredText(corpus)) break :blk &.{};
         break :blk past_heads.find_fn(past_heads.context, arena, query, corpus.detail_bytes_max);
     } else &.{};
     result.hits = ClipFilter.run(corpus, arena, .{
         .query_text = query,
-        .beyond = beyond,
+        .beyond = beyond orelse &.{},
+        .beyond_complete = beyond != null,
         .results_max = clip_search.results_max,
         .cancel = &clip_search.newer,
     }) catch |err| switch (err) {
@@ -361,7 +362,7 @@ const FixedPastHeads = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) []ClipId {
+    ) ?[]ClipId {
         const fixed: *FixedPastHeads = @ptrCast(@alignCast(context));
         assert(query_text.len > 0 and scored_bytes == ClipFilter.test_detail_bytes_max);
         fixed.thread_id.store(std.Thread.getCurrentId(), .release);
