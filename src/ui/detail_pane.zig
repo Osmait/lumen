@@ -236,7 +236,8 @@ pub fn showFileDetail(ui: *Ui, item: *const Item) void {
     const image_type = glib.gio.contentTypeIsA(content_type, mime_image_any) or
         std.mem.startsWith(u8, std.mem.span(content_type), mime_image_prefix);
     // A network or FUSE mount can hang a stat or a read: nothing of the
-    // file is looked at, only its name.
+    // file is looked at, only its name. A link to one counts too
+    // (`Service.onSlowMount`): the calls below follow links.
     const slow = onSlowMount(ui, file.path);
     const image = image_type and !slow and os.isRegular(file.path);
     const info = if (slow) null else os.info(file.path);
@@ -281,8 +282,8 @@ const no_value = "—";
 /// The preview of a file on a mount that can hang (`onSlowMount`).
 const slow_mount_text = "On a network or FUSE mount: no preview";
 
-/// Whether `path` is on a mount that can hang a stat or a read, as the file
-/// index knows them; false without it.
+/// Whether `path` is on a mount that can hang a stat or a read, or is a
+/// link that leads to one, as the file index knows them; false without it.
 fn onSlowMount(ui: *Ui, path: []const u8) bool {
     const files = ui.files orelse return false;
     return files.onSlowMount(path);
