@@ -60,9 +60,10 @@ way. Read **Changed** before updating if you write extensions or scripts.
   standard input, and `io.open` refuses FIFOs, sockets and most devices.
   Precompiled bytecode cannot be loaded. Extensions cannot be named `config`
   or `style`.
-- Extensions: at most 64 files open at once. `lumen.exec` takes at most 32
-  arguments and fails past 16 MB of output. `lumen.notify` shows at most 10
-  notifications a second. Error messages are cut at 4 KB.
+- Extensions: at most 64 files open at once. `lumen.exec` takes at most 64
+  arguments (`lumen.action.exec` takes at most 32) and fails past 16 MB of
+  output. `lumen.notify` shows at most 10 notifications a second. Error
+  messages are cut at 4 KB.
 - `lumen.keymap` and `lumen.icons` work only in init.lua; `lumen.theme`,
   `lumen.set` and `lumen.layout` work in init.lua and in a style. Any other
   extension that calls them gets an error.
@@ -402,7 +403,7 @@ First release.
 - `lumen --version` prints the version, and the running daemon's.
 - `install.sh`: installs or updates the latest release in `~/.local/bin`
   (`curl -fsSL https://raw.githubusercontent.com/Osmait/lumen/main/install.sh | sh`).
-  Releases are x86_64 tarballs that need GTK 4.12+ and gtk4-layer-shell;
+  Releases are x86_64 tarballs that need GTK 4.16+ and gtk4-layer-shell;
   SQLite and Lua are built in.
 
 ### Performance

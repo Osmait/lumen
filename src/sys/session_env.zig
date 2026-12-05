@@ -478,8 +478,57 @@ fn bindListeningSocket(path: []const u8) !linux.fd_t {
     return fd;
 }
 
+/// Short private temp directory under `/tmp` so Unix socket paths stay well
+/// under `sun_path`'s 108-byte limit even when the repo sits in a deep path.
+const ShortTestDir = struct {
+    buf: [48]u8 = undefined,
+    len: usize = 0,
+
+    fn init() !ShortTestDir {
+        var dir: ShortTestDir = .{};
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            var rand: [6]u8 = undefined;
+            if (os.unix.failed(linux.getrandom(&rand, rand.len, 0)) != null) return error.RandomFailed;
+            const hex = std.fmt.bytesToHex(rand, .lower);
+            const path_z = try std.mem.printSentinel(&dir.buf, "/tmp/lumen-se-{s}", .{hex}, 0);
+            const res = linux.mkdir(path_z, 0o700);
+            if (linux.errno(res) == .SUCCESS) {
+                dir.len = path_z.len;
+                return dir;
+            }
+            if (linux.errno(res) != .EXIST) return error.MkdirFailed;
+        }
+        return error.MkdirFailed;
+    }
+
+    fn absolute(dir: *const ShortTestDir) []const u8 {
+        return dir.buf[0..dir.len];
+    }
+
+    fn deinit(dir: *ShortTestDir) void {
+        std.Io.Dir.cwd().deleteTree(testing.io, dir.absolute()) catch {};
+    }
+
+    fn path(dir: *const ShortTestDir, path_buffer: []u8, name: []const u8) ![:0]u8 {
+        return std.mem.printSentinel(path_buffer, "{s}/{s}", .{ dir.absolute(), name }, 0);
+    }
+
+    fn write(dir: *const ShortTestDir, name: []const u8, data: []const u8) !void {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const file_path = try dir.path(&path_buffer, name);
+        if (std.mem.findScalarLast(u8, file_path, '/')) |slash| try os.mkdirP(file_path[0..slash]);
+        try os.writeFile(file_path, data);
+    }
+
+    fn mkdir(dir: *const ShortTestDir, name: []const u8) !void {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try os.mkdirP(try dir.path(&path_buffer, name));
+    }
+};
+
 test "liveInstances rejects symlinks and accepts owned socket and hyprland.lock" {
-    var test_dir: os.TestDir = try .init();
+    var test_dir: ShortTestDir = try .init();
     defer test_dir.deinit();
     try test_dir.write("target/real_1_1/hyprland.lock", "42\nwayland-7\n");
     var sock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -497,7 +546,7 @@ test "liveInstances rejects symlinks and accepts owned socket and hyprland.lock"
     var link_hypr_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const link_hypr = try test_dir.path(&link_hypr_buf, "hypr");
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_hypr, link_hypr)));
-    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute).len);
+    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute()).len);
     _ = linux.unlink(link_hypr);
 
     // Symlinked instance subdirectory under a real `hypr` directory must be rejected.
@@ -507,7 +556,7 @@ test "liveInstances rejects symlinks and accepts owned socket and hyprland.lock"
     var sym_sig_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const sym_sig = try test_dir.path(&sym_sig_buf, "hypr/sym_1_1");
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(real_sig, sym_sig)));
-    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute).len);
+    try testing.expectEqual(@as(usize, 0), liveInstances(arena, test_dir.absolute()).len);
 
     // Owned real instance directory + owned listening socket + hyprland.lock is accepted.
     try test_dir.write("hypr/ok_1795804276_9/hyprland.lock", "42\nwayland-7\n");
@@ -515,7 +564,7 @@ test "liveInstances rejects symlinks and accepts owned socket and hyprland.lock"
     const ok_sock = try test_dir.path(&ok_sock_buf, "hypr/ok_1795804276_9/.socket.sock");
     const ok_fd = try bindListeningSocket(ok_sock);
     defer _ = linux.close(ok_fd);
-    const got = liveInstances(arena, test_dir.absolute);
+    const got = liveInstances(arena, test_dir.absolute());
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqualStrings("ok_1795804276_9", got[0].signature);
     try testing.expectEqualStrings("wayland-7", got[0].wayland_display.?);

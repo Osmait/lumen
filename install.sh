@@ -263,7 +263,7 @@ apt_lacks_layer_shell() {
 # lumen-gtk does not start when a library it links is missing.
 if ! "$dir/lumen-gtk" --version >/dev/null 2>&1; then
     say ""
-    say "Lumen needs GTK 4 (4.12 or newer) and gtk4-layer-shell, which are not installed:"
+    say "Lumen needs GTK 4 (4.16 or newer) and gtk4-layer-shell, which are not installed:"
     os_id=$( (. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}") || true)
     os_like=$( (. /etc/os-release 2>/dev/null && printf '%s' "${ID_LIKE:-}") || true)
     os_version_id=$( (. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_ID:-}") || true)
@@ -288,14 +288,14 @@ if ! "$dir/lumen-gtk" --version >/dev/null 2>&1; then
 fi
 
 missing=""
-for tool in wl-copy wl-paste wtype rg pdftotext unzip; do
+for tool in wl-copy wl-paste wtype rg pdftotext unzip notify-send; do
     has "$tool" || missing="$missing $tool"
 done
 if [ -n "$missing" ]; then
     say ""
     say "Optional tools not found:$missing"
     say "(clipboard history and paste: wl-clipboard, wtype; file contents: ripgrep,"
-    say " poppler, unzip). See https://github.com/Osmait/lumen#requirements"
+    say " poppler, unzip; notifications: libnotify). See https://github.com/Osmait/lumen#requirements"
 fi
 
 if ! dir_on_path; then

@@ -14,8 +14,8 @@ Theme**, switched live, and you can make your own ([Make it
 yours](#make-it-yours)).
 
 Written in Zig with GTK4 and gtk4-layer-shell. No Electron, no web view, no
-network: it starts in about 100 ms, idles at 0 % CPU and keeps everything on
-your machine.
+background network calls: it starts in about 100 ms, idles at 0 % CPU and keeps
+everything on your machine.
 
 ## Features
 
@@ -51,21 +51,22 @@ Search ignores case and accents on Latin letters everywhere: `accion` finds *acc
   KDE...), but window search, window management and placing the window on the
   focused monitor talk to Hyprland; on other compositors they do nothing.
   Reports from other compositors are welcome.
-- GTK 4 (4.12 or newer) and gtk4-layer-shell.
+- GTK 4 (4.16 or newer) and gtk4-layer-shell.
 - At run time, for the features that use them: `wl-clipboard` and `wtype`
   (clipboard, paste), `ripgrep` (file contents), `poppler` and `unzip` (PDF and
-  Office documents), `wpctl` (volume), `playerctl` (media keys).
+  Office documents), `wpctl` (volume), `playerctl` (media keys), `notify-send`
+  (`libnotify` / `libnotify-bin`, for script output and `lumen.notify`).
 
 | Distribution | Packages |
 |---|---|
-| Arch | `sudo pacman -S gtk4 gtk4-layer-shell wl-clipboard wtype ripgrep poppler unzip wireplumber playerctl` |
-| Fedora | `sudo dnf install gtk4 gtk4-layer-shell wl-clipboard wtype ripgrep poppler-utils unzip wireplumber playerctl` |
-| Debian / Ubuntu | `sudo apt install libgtk-4-1 libgtk4-layer-shell0 wl-clipboard wtype ripgrep poppler-utils unzip wireplumber playerctl` |
+| Arch | `sudo pacman -S gtk4 gtk4-layer-shell wl-clipboard wtype ripgrep poppler unzip wireplumber playerctl libnotify` |
+| Fedora | `sudo dnf install gtk4 gtk4-layer-shell wl-clipboard wtype ripgrep poppler-utils unzip wireplumber playerctl libnotify` |
+| Debian / Ubuntu | `sudo apt install libgtk-4-1 libgtk4-layer-shell0 wl-clipboard wtype ripgrep poppler-utils unzip wireplumber playerctl libnotify-bin` |
 
-gtk4-layer-shell is packaged in recent releases (Debian 13, Ubuntu 24.10 /
-26.04 LTS, Fedora 40 and later). On Ubuntu 24.04 LTS and earlier, install
-`libgtk-4-1` via apt and build
-[gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) from source.
+GTK 4.16+ and gtk4-layer-shell are packaged in recent releases (Debian 13,
+Ubuntu 24.10 / 26.04 LTS, Fedora 41 and later). On older releases, GTK 4.16+
+and [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) are required
+for the CSS custom properties (`:root` / `var(--...)`) used by Lumen's themes.
 
 ## Install
 
@@ -301,8 +302,11 @@ folder in `~/.config/lumen/styles` is one of your own, under **Custom**. See
 
 ## Privacy
 
-Lumen makes no network connections and sends nothing anywhere. What it keeps
-stays on your disk, readable only by you:
+Lumen makes no network connections of its own and sends no telemetry anywhere.
+The only time it invokes a network-capable tool is when you explicitly install
+or update an extension (`--install`, `--update`, or **Settings › Extensions ›
+Update**), which runs `git` against the repository URL you asked for. What
+Lumen keeps stays on your disk, readable only by you:
 
 | | |
 |---|---|

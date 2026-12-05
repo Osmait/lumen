@@ -536,10 +536,10 @@ bind = ALT SHIFT, G, exec, lumen --command github.prs
 | Listing rows (`items`, `search`) | 10 s |
 | Root search rows (`root`) | 3 s |
 | A `run` | 30 s |
-| `lumen.exec` | its `timeout`, never past the limit of the call it is in |
+| `lumen.exec` | its `timeout`, never past the limit of the call it is in; at most 64 arguments (`lumen.action.exec`: 32) and 16 MB of output |
 | Memory | 64 MB per extension, `lumen.json` included |
 | Rows | 1000 per list, 16 MB in all |
-| A row's fields | 1 KB for one-line fields (title, subtitle...), 4 KB for `keywords` and `image`, 128 KB for `detail` and `markdown`; longer ones are cut |
+| A row's fields | 1 KB for one-line fields (title, subtitle...), 4 KB for `keywords` and `image`, 128 KB stored for `detail` and `markdown` (the detail pane renders the first 20 KB); longer ones are cut |
 
 Code still running at its limit is stopped with an error. Lists run one at a
 time, and a newer query replaces one that has not started yet.

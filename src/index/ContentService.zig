@@ -166,8 +166,10 @@ const Worker = struct {
     /// whose refresh has not finished yet; kept until `commitListing`.
     relist_pending: bool = false,
     /// Documents whose extraction failed in passing (a timeout, a missing
-    /// tool, memory): kept out of the index with attempt counts and exponential
-    /// backoff so a pathological file does not thrash forever. In `retry_arena`.
+    /// tool, memory): left out of the index (or kept at their previously
+    /// indexed version when `indexed` is true, e.g. re-extractions and
+    /// replaced documents) with attempt counts and exponential backoff so a
+    /// pathological file does not thrash forever. In `retry_arena`.
     retry: []RetryEntry = &.{},
     retry_arena: std.heap.ArenaAllocator,
     /// Monotonic deadline until which writing the text cache failed.

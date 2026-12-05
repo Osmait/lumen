@@ -668,7 +668,7 @@ test "read: a cached text that cannot be read is unavailable, not empty" {
     try testing.expectEqual(.text, try cache.read(testing.allocator, doc, &text));
     // Not readable (EACCES here; EMFILE, EIO): not "nothing to extract"
     // for good.
-    if (linux.geteuid() == 0) return;
+    if (linux.geteuid() == 0) return error.SkipZigTest;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(text_path, 0)));
     try testing.expectEqual(.unavailable, try cache.read(testing.allocator, doc, &text));
 }

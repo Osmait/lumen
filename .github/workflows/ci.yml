@@ -37,7 +37,13 @@ jobs:
         run: zig fmt --check src build.zig
 
       - name: Unit and integration tests
-        run: zig build test --summary all
+        # Run as a non-root user so permission tests (chmod 000 / EACCES)
+        # actually execute instead of skipping under uid 0 (MYP-744).
+        run: |
+          useradd -m ci
+          chown -R ci:ci "$GITHUB_WORKSPACE"
+          runuser -u ci -- env "PATH=$PATH" "HOME=/home/ci" zig build test --summary all
+          chown -R root:root "$GITHUB_WORKSPACE"
 
       - name: Debug build
         run: zig build

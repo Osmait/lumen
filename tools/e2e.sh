@@ -355,7 +355,7 @@ L --hide
 
 echo "settings"
 C="$H/.config/lumen/settings.conf"
-opened() { grep -c "$1" "$T/opened" 2>/dev/null || echo 0; }
+opened() { local n; n=$(grep -c -- "$1" "$T/opened" 2>/dev/null) || true; echo "${n:-0}"; }
 L --view settings; nap 0.2
 expect "settings list with current values" 'Theme \|  \| Lumen Dark'
 expect "settings grouped in sections" '# Clipboard'
@@ -580,16 +580,21 @@ L --hide
 
 echo "install from git"
 if command -v git >/dev/null; then
-    G="git -c user.name=e2e -c user.email=e2e@example.com -c init.defaultBranch=main"
+    G() {
+        env HOME="$H" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+            git -c user.name=e2e -c user.email=e2e@example.com \
+                -c init.defaultBranch=main -c commit.gpgsign=false \
+                -c core.hooksPath=/dev/null "$@"
+    }
     mkdir -p "$T/repos/lumen-greeter"
-    ( cd "$T/repos/lumen-greeter" && $G init -q && echo 'return lumen.extension { commands = { { name = "hi", title = "Greeter Hi", items = { "hi" } } } }' >init.lua && $G add . && $G commit -qm one )
+    ( cd "$T/repos/lumen-greeter" && G init -q && echo 'return lumen.extension { commands = { { name = "hi", title = "Greeter Hi", items = { "hi" } } } }' >init.lua && G add . && G commit -qm one )
     out=$(L --install "$T/repos/lumen-greeter"); st=$?
     [[ $st == 0 && "$out" == Installed\ greeter* ]] && ok "install clones and names it" || ko "install clones and names it" "$st $out"
     L --hide; query root "greeter hi"
     expect_soon "installed extension loads" '> Greeter Hi'
     out=$(L --install "$T/repos/lumen-greeter" 2>&1); st=$?
     [[ $st == 1 && "$out" == *"already exists"* ]] && ok "install refuses an existing name" || ko "install refuses an existing name" "$st $out"
-    ( cd "$T/repos/lumen-greeter" && sed -i 's/Greeter Hi/Greeter Hello/' init.lua && $G commit -qam two )
+    ( cd "$T/repos/lumen-greeter" && sed -i 's/Greeter Hi/Greeter Hello/' init.lua && G commit -qam two )
     L --update greeter >/dev/null && ok "update pulls" || ko "update pulls"
     L --hide; query root "greeter hello"
     expect_soon "updated extension reloads" '> Greeter Hello'

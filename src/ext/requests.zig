@@ -7,10 +7,11 @@
 //! was made against the current registry, runs the command's Lua under a
 //! deadline, copies what it returned into an answer and delivers it.
 //!
-//! A list's rows keep their Lua table alive (`Kept`, one for the command's
-//! list and one for its root-search rows), so that an action later runs
-//! against the very row it was listed as. Worker thread only, except for
-//! the request types, which the main thread fills.
+//! Recent row lists keep their Lua tables alive (`KeptRing`, the last
+//! `kept_ring_len` lists per command, for its list and its root-search
+//! rows, released down to the newest past half the memory limit), so that
+//! an action later runs against the very row it was listed as. Worker
+//! thread only, except for the request types, which the main thread fills.
 
 const std = @import("std");
 const lua = @import("luart").lua;
