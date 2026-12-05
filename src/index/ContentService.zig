@@ -130,6 +130,10 @@ const extract_retries_max: u8 = 3;
 const RetryEntry = struct {
     doc: content.DocIn,
     attempts: u8,
+    /// Separate count of `error.ToolKilled` failures so transient `Timeout` or
+    /// `ToolMissing` errors never trigger the permanent empty cache marker
+    /// (MYP-755).
+    kills: u8 = 0,
     next_retry_ns: u64,
     /// Its re-extraction failed (`Diff.reextract`): the document is still
     /// in the index, and is tried again through `reextract` while its text
@@ -189,14 +193,19 @@ const Worker = struct {
 /// past it they are forgotten, and listed again once each.
 const unlisted_max = 1024;
 
-/// A file a build could not read, as it was then. Its ctime too: `chmod`
-/// makes it readable without changing its mtime or size.
+/// A file a build could not read, as it was then. For denied entries
+/// (`retry_at_ns == null`), `(mode, uid, gid)` is tracked so content-only
+/// writes to an unreadable log do not force repeated ripgrep listings and
+/// failed reads until permissions or ownership change (MYP-754).
 const Unreadable = struct {
     path: []const u8,
     mtime: i64,
     size: u64,
     ctime: i64,
-    /// Null when the read was denied: left out until the file changes.
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    /// Null when the read was denied: left out until permissions/ownership change.
     /// Otherwise, read again once this monotonic time has passed (or the
     /// file changed): the error may have passed (EMFILE) or not (EIO).
     retry_at_ns: ?u64 = null,
@@ -207,7 +216,30 @@ const Unreadable = struct {
     fn sameVersion(entry: Unreadable, doc: content.DocIn) bool {
         return entry.mtime == doc.mtime and entry.size == doc.size and entry.ctime == doc.ctime;
     }
+
+    fn sameAccess(entry: Unreadable, path: []const u8) bool {
+        if (entry.mode == 0) return false;
+        const access = readAccess(path) orelse return false;
+        return entry.mode == access.mode and entry.uid == access.uid and entry.gid == access.gid;
+    }
 };
+
+const FileAccess = struct { mode: u32, uid: u32, gid: u32 };
+
+fn readAccess(path: []const u8) ?FileAccess {
+    var path_buf: paths.Buffer = undefined;
+    const path_z = std.mem.printSentinel(&path_buf, "{s}", .{path}, 0) catch return null;
+    var stx: std.os.linux.Statx = undefined;
+    const result = std.os.linux.statx(
+        std.os.linux.AT.FDCWD,
+        path_z.ptr,
+        std.os.linux.AT.SYMLINK_NOFOLLOW | std.os.linux.AT.NO_AUTOMOUNT,
+        .{ .MODE = true, .UID = true, .GID = true },
+        &stx,
+    );
+    if (std.os.linux.errno(result) != .SUCCESS) return null;
+    return .{ .mode = stx.mode, .uid = stx.uid, .gid = stx.gid };
+}
 
 /// The documents a build could not read, by doc id (`content.TextReader`).
 const ReadFailures = struct {
@@ -621,6 +653,7 @@ fn extractMissing(
     const cache_blocked = now_ns < service.worker.cache_unwritable_until_ns;
     var missing: std.ArrayList(usize) = .empty;
     var prev_attempts: std.ArrayList(u8) = .empty;
+    var prev_kills: std.ArrayList(u8) = .empty;
     var deferred: std.ArrayList(RetryEntry) = .empty;
     var deferred_indices: std.ArrayList(usize) = .empty;
     var path_buffer: paths.Buffer = undefined;
@@ -644,6 +677,7 @@ fn extractMissing(
         const same_file = prior_any != null and prior_any.?.doc.ctime == doc.ctime;
         const prior = if (same_file) prior_any else null;
         const attempts: u8 = if (prior) |p| p.attempts else 0;
+        const kills: u8 = if (prior) |p| p.kills else 0;
         const waiting_backoff = prior != null and now_ns < prior.?.next_retry_ns;
         if (cache_blocked or waiting_backoff) {
             const wait_until = if (waiting_backoff)
@@ -653,6 +687,7 @@ fn extractMissing(
             deferred.append(arena, .{
                 .doc = doc,
                 .attempts = attempts,
+                .kills = kills,
                 .next_retry_ns = wait_until,
             }) catch {
                 log.warn("extracting documents: out of memory", .{});
@@ -669,6 +704,10 @@ fn extractMissing(
             return null;
         };
         prev_attempts.append(arena, attempts) catch {
+            log.warn("extracting documents: out of memory", .{});
+            return null;
+        };
+        prev_kills.append(arena, kills) catch {
             log.warn("extracting documents: out of memory", .{});
             return null;
         };
@@ -699,6 +738,7 @@ fn extractMissing(
         docs,
         missing.items,
         prev_attempts.items,
+        prev_kills.items,
         failed,
         deferred.items,
         deferred_indices.items,
@@ -750,8 +790,10 @@ const ExtractContext = struct {
             extract.wallMs(context.attempts[missing_index]),
         ) catch |err| switch (err) {
             // For good: an empty text, so that it is not tried again until
-            // the document changes.
-            error.ToolFailed, error.NotRegular, error.NotFound => "",
+            // the document changes. Do not cache "" on NotFound/NotRegular
+            // (a renamed folder would otherwise adopt that 0-byte marker on
+            // the next check and leave the document empty forever, MYP-776).
+            error.ToolFailed => "",
             else => {
                 context.failed[missing_index] = .{ .err = err };
                 return;
@@ -778,6 +820,7 @@ fn leaveOut(
     docs: []content.DocIn,
     missing: []const usize,
     prev_attempts: []const u8,
+    prev_kills: []const u8,
     failed: []const ?ExtractContext.Failure,
     deferred: []const RetryEntry,
     deferred_indices: []const usize,
@@ -786,6 +829,7 @@ fn leaveOut(
     service.assertWorkerThread();
     assert(missing.len == failed.len);
     assert(missing.len == prev_attempts.len);
+    assert(missing.len == prev_kills.len);
     assert(deferred.len == deferred_indices.len);
     const dropped = arena.alloc(bool, docs.len) catch {
         logOutOfMemory("setting documents aside to retry");
@@ -798,14 +842,21 @@ fn leaveOut(
     var failed_new_count: usize = 0;
     var cache_path_buffer: paths.Buffer = undefined;
 
-    for (failed, missing, prev_attempts, 0..) |maybe_failure, doc_index, prev, missing_index| {
+    for (failed, missing, prev_attempts, prev_kills, 0..) |maybe_failure, doc_index, prev, prev_kill, missing_index| {
         const failure = maybe_failure orelse continue;
         const doc = docs[doc_index];
+        if (failure.err == error.NotFound or failure.err == error.NotRegular) {
+            // Disappeared (e.g. folder renamed mid-extraction, MYP-776) or
+            // no longer a regular file: drop without caching "" or retrying.
+            dropped[doc_index] = true;
+            continue;
+        }
         if (failure.err == error.Cancelled) {
             dropped[doc_index] = true;
             retry.append(arena, .{
                 .doc = doc,
                 .attempts = prev,
+                .kills = prev_kill,
                 .next_retry_ns = now_ns,
             }) catch {
                 logOutOfMemory("setting documents aside to retry");
@@ -822,6 +873,7 @@ fn leaveOut(
             retry.append(arena, .{
                 .doc = doc,
                 .attempts = prev,
+                .kills = prev_kill,
                 .next_retry_ns = now_ns +| service.options.cache_write_backoff_ns,
             }) catch {
                 logOutOfMemory("setting documents aside to retry");
@@ -830,15 +882,17 @@ fn leaveOut(
             continue;
         }
         const next_attempts: u8 = prev +| 1;
-        // Not a Timeout: the wall clock says how busy the machine was.
+        const next_kills: u8 = if (failure.err == error.ToolKilled) prev_kill +| 1 else prev_kill;
+        // Only ToolKilled counts toward the permanent empty cap (MYP-755):
+        // Timeout and ToolMissing reflect machine load or missing tools.
         const permanent_tool_fail = failure.err == error.ToolKilled and
-            next_attempts >= extract_retries_max;
+            next_kills >= extract_retries_max;
         if (permanent_tool_fail) {
             if (service.text_cache.path(&cache_path_buffer, doc)) |text_path| {
                 if (sys.writeFileAtomic(text_path, "")) |_| {
                     log.warn(
                         "extraction of {s} failed {d} times ({t}); caching empty until modified",
-                        .{ doc.path, next_attempts, failure.err },
+                        .{ doc.path, next_kills, failure.err },
                     );
                     continue;
                 } else |_| {
@@ -855,6 +909,7 @@ fn leaveOut(
         retry.append(arena, .{
             .doc = doc,
             .attempts = next_attempts,
+            .kills = next_kills,
             .next_retry_ns = now_ns +| delay,
         }) catch {
             logOutOfMemory("setting documents aside to retry");
@@ -939,6 +994,9 @@ const Diff = struct {
     /// Of `gone`, the ids whose document is in `added` again as another
     /// file under the same text cache key (`replacedUnderSameKey`).
     replaced: []const u32 = &.{},
+    /// Phase 2 of the initial startup build (`publishReady`, MYP-738): segments
+    /// produced here belong to the whole build, not incremental updates.
+    initial_build: bool = false,
 };
 
 /// Called on the service thread, the only one that replaces the index, so
@@ -999,8 +1057,12 @@ fn diff(
 /// Whether `doc` is the file a build could not read, unchanged since and
 /// not due to be read again: reading it would fail again.
 fn stillUnreadable(entry: Unreadable, doc: content.DocIn, now_ns: u64) bool {
+    const retry_at_ns = entry.retry_at_ns orelse {
+        // Denied: stay suppressed across content writes while mode/uid/gid
+        // are unchanged (MYP-754).
+        return entry.sameVersion(doc) or entry.sameAccess(doc.path);
+    };
     if (!entry.sameVersion(doc)) return false;
-    const retry_at_ns = entry.retry_at_ns orelse return true;
     return now_ns < retry_at_ns;
 }
 
@@ -1085,11 +1147,15 @@ fn addUnreadable(
     const entries = &service.worker.unreadable;
     try entries.ensureUnusedCapacity(service.gpa, 1);
     const owned = try service.gpa.dupe(u8, doc.path);
+    const access = if (retry_at_ns == null) readAccess(doc.path) else null;
     entries.appendAssumeCapacity(.{
         .path = owned,
         .mtime = doc.mtime,
         .size = doc.size,
         .ctime = doc.ctime,
+        .mode = if (access) |a| a.mode else 0,
+        .uid = if (access) |a| a.uid else 0,
+        .gid = if (access) |a| a.gid else 0,
         .retry_at_ns = retry_at_ns,
         .attempts = attempts,
     });
@@ -1373,7 +1439,7 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     if (whole and service.index == null) {
         if (service.publishReady(arena, docs.?)) |pending| {
             whole = false;
-            changed = .{ .gone = &.{}, .added = pending };
+            changed = .{ .gone = &.{}, .added = pending, .initial_build = true };
         }
     }
     service.adoptMoved(arena, changed);
@@ -1722,10 +1788,20 @@ fn shouldRelistForModified(
     var left = unindexed.keyIterator();
     while (left.next()) |mod_path| {
         if (service.worker.unlisted.contains(mod_path.*)) continue;
+        if (service.isStillDenied(mod_path.*)) continue;
         if (!content_list.eligible(service.root, mod_path.*, service.worker.slow_mounts)) continue;
         relisted.append(arena, mod_path.*) catch return true;
     }
     return relisted.items.len > 0;
+}
+
+fn isStillDenied(service: *const ContentService, path: []const u8) bool {
+    for (service.worker.unreadable.items) |entry| {
+        if (entry.retry_at_ns != null) continue;
+        if (!std.mem.eql(u8, entry.path, path)) continue;
+        return entry.sameAccess(path);
+    }
+    return false;
 }
 
 /// After a listing, `docs`: remembers which of `relisted` (the modified
@@ -1870,6 +1946,7 @@ fn buildNext(
         .stop = &service.stop,
         .denied = &failures.denied,
         .unavailable = &failures.unavailable,
+        .count_as_whole = input == .update and input.update.initial_build,
     };
     if (std.mem.findScalarLast(u8, service.cache_path, '/')) |slash| {
         // The save below fails and says so; the index is served from memory.
@@ -2613,6 +2690,7 @@ test "content service: a document whose extraction failed in passing is left out
         docs,
         &.{0},
         &.{0},
+        &.{0},
         &[_]?ExtractContext.Failure{.{ .err = error.Timeout }},
         &.{},
         &.{},
@@ -2653,6 +2731,7 @@ test "content service: a document whose extraction failed in passing is left out
         changes_found.added,
         &.{0},
         &.{1},
+        &.{0},
         &[_]?ExtractContext.Failure{.{ .err = error.Timeout }},
         &.{},
         &.{},
@@ -2660,11 +2739,13 @@ test "content service: a document whose extraction failed in passing is left out
     ).?;
     try testing.expectEqual(@as(usize, 1), second.retry.len);
     try testing.expectEqual(@as(u8, 2), second.retry[0].attempts);
+    try testing.expectEqual(@as(u8, 0), second.retry[0].kills);
     const timed_out = service.leaveOut(
         arena,
         changes_found.added,
         &.{0},
         &.{extract_retries_max + 4},
+        &.{0},
         &[_]?ExtractContext.Failure{.{ .err = error.Timeout }},
         &.{},
         &.{},
@@ -2677,6 +2758,23 @@ test "content service: a document whose extraction failed in passing is left out
     try testing.expect(extract.wallMs(1) > extract.wallMs(0));
     try testing.expectEqual(4 * extract.wallMs(0), extract.wallMs(extract_retries_max + 4));
 
+    // MYP-755: prior timeouts do NOT count toward the ToolKilled cap: after 2
+    // timeouts, a single ToolKilled must still retry rather than cache empty.
+    const first_kill = service.leaveOut(
+        arena,
+        changes_found.added,
+        &.{0},
+        &.{2},
+        &.{0},
+        &[_]?ExtractContext.Failure{.{ .err = error.ToolKilled }},
+        &.{},
+        &.{},
+        now,
+    ).?;
+    try testing.expectEqual(@as(usize, 1), first_kill.retry.len);
+    try testing.expectEqual(@as(u8, 1), first_kill.retry[0].kills);
+    try testing.expect(!service.textCached(changes_found.added[0]));
+
     // The tool killed by its limits (CPU, memory) up to extract_retries_max:
     // an empty text cached, not retried.
     const third = service.leaveOut(
@@ -2684,9 +2782,9 @@ test "content service: a document whose extraction failed in passing is left out
         changes_found.added,
         &.{0},
         &.{2},
+        &.{extract_retries_max - 1},
         &[_]?ExtractContext.Failure{.{ .err = error.ToolKilled }},
         &.{},
-
         &.{},
         now,
     ).?;
@@ -2699,6 +2797,7 @@ test "content service: a document whose extraction failed in passing is left out
     const enospc = service.leaveOut(
         arena,
         changes_found.added,
+        &.{0},
         &.{0},
         &.{0},
         &[_]?ExtractContext.Failure{.{ .err = error.NoSpace, .cache_write = true }},
@@ -3362,12 +3461,14 @@ test "content service: an unreadable file costs one read per version, not an upd
     try testing.expectEqual(@as(u32, 1), service.status().builds);
     try testing.expectEqual(version, service.indexVersion());
 
-    // Edited (as root would): read again once, still unreadable.
+    // Edited (as root would, without changing permissions/ownership): still
+    // suppressed so frequent writes to an unreadable log do not rebuild on
+    // every check (MYP-754).
     try setMtimeNs(locked, 1_700_000_000, 0);
     try pokeAndWait(service);
-    try testing.expectEqual(@as(u32, 2), service.status().builds);
+    try testing.expectEqual(@as(u32, 1), service.status().builds);
     try pokeAndWait(service);
-    try testing.expectEqual(@as(u32, 2), service.status().builds);
+    try testing.expectEqual(@as(u32, 1), service.status().builds);
 
     // Made readable: chmod changes neither mtime nor size, only the ctime.
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(locked, 0o644)));
@@ -3530,6 +3631,7 @@ test "content service: shutdown cancellation does not poison TextCache with empt
         arena,
         &docs,
         &.{0},
+        &.{extract_retries_max - 1},
         &.{extract_retries_max - 1},
         &[_]?ExtractContext.Failure{.{ .err = error.Cancelled }},
         &.{},

@@ -15,8 +15,9 @@ const sys = @import("os");
 const excludes = [_][]const u8{
     "!**/node_modules/**", "!**/.git/**",    "!**/go/pkg/**", "!**/zig-pkg/**",
     "!**/.zig-cache/**",   "!**/zig-out/**", "!**/target/**", "!**/*cache*/**",
-    "!**/vendor/**",       "!**/dist/**",    "!**/build/**",  "!*.min.js",
-    "!*.map",              "!*.lock",        "!*-lock.json",  "!*.svg",
+    "!**/vendor/**",       "!**/dist/**",    "!**/build/**",  "!**/site-packages/**",
+    "!*.min.js",           "!*.map",         "!*.lock",       "!*-lock.json",
+    "!*.svg",
 };
 
 pub const ListError = std.process.RunError || std.mem.Allocator.Error || error{Failed};
@@ -351,7 +352,7 @@ pub fn eligible(root: []const u8, path: []const u8, not_under: []const []const u
 /// root, as ripgrep matches them): a `!**/<dirs>/**` glob, folders in a
 /// row among those above it; any other (no slash), its name or that of a
 /// folder above it, which ripgrep does not go into.
-fn excluded(relative: []const u8) bool {
+pub fn excluded(relative: []const u8) bool {
     const name = std.Io.Dir.path.basename(relative);
     const folders = relative[0 .. relative.len - name.len];
     for (excludes) |glob| {
@@ -837,4 +838,14 @@ test "runLister keeps exit 2 for warnings about ignore files and other errors be
     try testing.expectEqual(@as(usize, 2), got.len);
     try testing.expect(std.mem.endsWith(u8, got[0].path, "/ok/a.txt"));
     try testing.expect(std.mem.endsWith(u8, got[1].path, "/proj/notes.txt"));
+}
+
+test "excluded covers site-packages and build/cache directories (MYP-777)" {
+    try testing.expect(excluded("venv/lib/python3.12/site-packages/foo.py"));
+    try testing.expect(excluded("proj/build/out.txt"));
+    try testing.expect(excluded("proj/dist/app.js"));
+    try testing.expect(excluded("proj/zig-out/bin/lumen"));
+    try testing.expect(excluded("proj/vendor/lib.go"));
+    try testing.expect(excluded("proj/mycache/tmp.txt"));
+    try testing.expect(!excluded("proj/src/main.zig"));
 }

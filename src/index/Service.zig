@@ -28,6 +28,7 @@ const Watcher = @import("Watcher.zig");
 const Live = @import("Live.zig");
 const ContentService = @import("ContentService.zig");
 const sys = @import("os");
+const content_list = @import("content_list.zig");
 
 const Service = @This();
 
@@ -640,14 +641,39 @@ fn concernsContent(service: *Service, change: Watcher.Change) bool {
         .dir_gone => |raw_id| {
             const directory = service.live.pathOf(.fromRaw(raw_id), &path_buffer) orelse
                 return true;
-            return !service.underHidden(directory);
+            return !service.underHiddenOrExcluded(directory, "");
         },
         .unmounted => return false,
         .overflow => return true,
     };
     if (name.len > 0 and name[0] == '.' and !isIgnoreFile(name)) return false;
     const directory = service.live.pathOf(.fromRaw(parent), &path_buffer) orelse return true;
-    return !service.underHidden(directory);
+    // Ignore files (.gitignore, .ignore, .rgignore) matter whenever their
+    // containing folder is not hidden or excluded.
+    const check_name = if (isIgnoreFile(name)) "" else name;
+    return !service.underHiddenOrExcluded(directory, check_name);
+}
+
+/// Whether `directory` (or `directory`/`name`) is below a hidden component or
+/// excluded by `content_list.excluded` (build/, dist/, zig-out/, vendor/,
+/// *cache*, site-packages/, etc., MYP-777).
+fn underHiddenOrExcluded(service: *const Service, directory: []const u8, name: []const u8) bool {
+    if (service.underHidden(directory)) return true;
+    const root = service.roots[0];
+    const rel_dir = if (std.mem.startsWith(u8, directory, root))
+        std.mem.trimStart(u8, directory[root.len..], "/")
+    else
+        directory;
+    var rel_buf: paths.Buffer = undefined;
+    const relative = if (name.len == 0)
+        // Add a trailing placeholder so `content_list.excluded` checks the
+        // folder's own name as a folder component too (e.g. `build/`).
+        (std.mem.print(&rel_buf, "{s}/_", .{rel_dir}) catch return false)
+    else if (rel_dir.len == 0)
+        name
+    else
+        (std.mem.print(&rel_buf, "{s}/{s}", .{ rel_dir, name }) catch return false);
+    return content_list.excluded(relative);
 }
 
 /// Whether a component of `path` below the root starts with a dot.
