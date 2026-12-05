@@ -1185,12 +1185,28 @@ test "a confined run kills background processes on normal exit (MYP-765)" {
     const pid_text = std.mem.trim(u8, result.stdout, " \r\n");
     const bg_pid = try std.fmt.parseInt(linux.pid_t, pid_text, 10);
     // Give the kernel a brief moment to finish tearing down the killed process.
+    // In a container whose PID 1 does not reap orphans, a killed grandchild
+    // stays as a zombie ('Z'): treat both ESRCH (gone) and zombie as dead.
+    var stat_path_buf: [64]u8 = undefined;
+    const stat_path = try std.mem.printSentinel(&stat_path_buf, "/proc/{d}/stat", .{bg_pid}, 0);
+    var stat_buf: [256]u8 = undefined;
     var dead = false;
     var tries: usize = 0;
     while (tries < 50) : (tries += 1) {
         if (linux.errno(linux.syscall2(.kill, @intCast(bg_pid), 0)) == .SRCH) {
             dead = true;
             break;
+        }
+        const stat_text = os.readHead(stat_path, &stat_buf);
+        if (stat_text.len == 0) {
+            dead = true;
+            break;
+        }
+        if (std.mem.lastIndexOfScalar(u8, stat_text, ')')) |close| {
+            if (close + 2 < stat_text.len and (stat_text[close + 2] == 'Z' or stat_text[close + 2] == 'X')) {
+                dead = true;
+                break;
+            }
         }
         const pause: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
