@@ -72,7 +72,7 @@ fn primary(context: Context, item: *const Item) Outcome {
     return switch (item.action) {
         .app => |app_info| launch(app_info),
         .view => |view| .{ .open_view = view },
-        .system => |system_action| hideAfter(system(context, system_action)),
+        .system => |system_action| system(context, system_action),
         .layout => |layout| hideAfter(hypr.applyLayout(context.gpa, layout)),
         .window_operation => |operation| hideAfter(windowOperation(context, operation)),
         .focus_window => hideAfter(focusWindow(context, item)),
@@ -440,7 +440,7 @@ fn focusWindow(context: Context, item: *const Item) void {
     hypr.dispatch(context.gpa, .{ .focus_window = item.action.focus_window });
 }
 
-fn system(context: Context, system_action: item_mod.System) void {
+fn system(context: Context, system_action: item_mod.System) Outcome {
     switch (system_action) {
         .lock => if (proc.have("hyprlock")) {
             _ = proc.spawn(&.{"hyprlock"});
@@ -450,7 +450,17 @@ fn system(context: Context, system_action: item_mod.System) void {
         .sleep => _ = proc.spawn(&.{ "systemctl", "suspend" }),
         .restart => _ = proc.spawn(&.{ "systemctl", "reboot" }),
         .shutdown => _ = proc.spawn(&.{ "systemctl", "poweroff" }),
-        .logout => hypr.dispatch(context.gpa, .exit),
+        .logout => {
+            if (hypr.available()) {
+                hypr.dispatch(context.gpa, .exit);
+                return .hide;
+            }
+            const session_id = glib.env.getNonEmpty("XDG_SESSION_ID") orelse "self";
+            return if (proc.spawn(&.{ "loginctl", "terminate-session", session_id }))
+                .hide
+            else
+                .{ .failed = "Could not log out" };
+        },
         .volume_up => _ = proc.spawn(&.{
             "wpctl",
             "set-volume",
@@ -480,6 +490,7 @@ fn system(context: Context, system_action: item_mod.System) void {
         ),
         .empty_trash => _ = proc.spawn(&.{ "gio", "trash", "--empty" }),
     }
+    return .hide;
 }
 
 /// Window commands act on the active window: Lumen's overlay does not take

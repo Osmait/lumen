@@ -120,8 +120,10 @@ pub const Error = std.process.SpawnError || std.mem.Allocator.Error || error{Sys
 ///
 /// The run ends when the program itself exits, even if a program it left
 /// in the background (`gio open`, `sh -c "app &"`) still holds its outputs
-/// open: that one lives on. Its process group is killed only when the run
-/// is cut short (deadline, cancel, output cap).
+/// open: that one lives on. For unconfined runs its process group is killed
+/// only when the run is cut short (deadline, cancel, output cap); confined
+/// runs (`options.sandbox`) always kill their process group before reaping
+/// the leader so nothing an untrusted tool started can outlive it.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -201,6 +203,12 @@ pub fn run(
     const timed_out = end == .timed_out or cancelled or (end == .closed and !exited);
     var code: ?u8 = null;
     if (exited) {
+        if (options.sandbox) {
+            // A confined tool (pdftotext, unzip) has no reason to leave
+            // background processes behind; kill its process group before
+            // reaping `pid` so the PID cannot be recycled first (MYP-765).
+            _ = linux.kill(-pid, .KILL);
+        }
         // A wait that fails leaves the code unknown, as a signal does. It
         // also clears `child.id` (the deferred kill skips it), so the
         // child, which has exited, is reaped here.
