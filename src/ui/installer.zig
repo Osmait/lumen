@@ -752,7 +752,7 @@ pub fn update(ui: *Ui, caller: ?glib.CommandLine, name: ?[]const u8) void {
     var folder_bytes: [path_bytes_max]u8 = undefined;
     const file_allow: [*:0]const u8 = if (Ui.testMode()) "always" else "never";
     if (name) |extension_name| {
-        if (!Host.validId(extension_name)) {
+        if (!Host.validId(extension_name) or Host.reservedId(extension_name)) {
             return fail(ui, caller, "no extension named \"{s}\"", .{extension_name});
         }
         const folder = extensionFolder(ui, &folder_bytes, extension_name) orelse {
@@ -821,7 +821,9 @@ pub fn update(ui: *Ui, caller: ?glib.CommandLine, name: ?[]const u8) void {
 }
 
 pub fn uninstall(ui: *Ui, caller: ?glib.CommandLine, name: []const u8) void {
-    if (!Host.validId(name)) return fail(ui, caller, "no extension named \"{s}\"", .{name});
+    if (!Host.validId(name) or Host.reservedId(name)) {
+        return fail(ui, caller, "no extension named \"{s}\"", .{name});
+    }
     var folder_bytes: [path_bytes_max]u8 = undefined;
     const folder = extensionFolder(ui, &folder_bytes, name) orelse {
         return fail(ui, caller, "path too long", .{});
