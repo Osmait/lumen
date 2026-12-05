@@ -87,6 +87,9 @@ pub const TextReader = struct {
     denied: ?*std.ArrayList(u32) = null,
     /// When set, receives doc ids whose read failed otherwise (`.unavailable`).
     unavailable: ?*std.ArrayList(u32) = null,
+    /// When true, this update completes the initial build (`publishReady` phase
+    /// 2, MYP-738): record all resulting segments as `whole_segments_count`.
+    count_as_whole: bool = false,
 
     fn stopped(reader: TextReader) bool {
         const stop = reader.stop orelse return false;
@@ -396,7 +399,8 @@ fn updateInto(
     );
     try markUnavailable(sink, table, unavailable.items);
     build_stats.docs_indexed = added.len - unavailable.items.len;
-    const header = try finish(sink, directory.items, docs.len, table, old.whole_segments_count);
+    const whole_segments = if (text.count_as_whole) directory.items.len else old.whole_segments_count;
+    const header = try finish(sink, directory.items, docs.len, table, whole_segments);
     build_stats.report(start_ns, stats);
     return header;
 }
@@ -510,7 +514,8 @@ fn appendInto(
         .path_offsets_reused = old.path_offsets,
     });
     build_stats.docs_indexed = added.len - unavailable.items.len;
-    const header = try finish(sink, directory.items, docs.len, table, old.whole_segments_count);
+    const whole_segments = if (text.count_as_whole) directory.items.len else old.whole_segments_count;
+    const header = try finish(sink, directory.items, docs.len, table, whole_segments);
     build_stats.report(start_ns, stats);
     return header;
 }

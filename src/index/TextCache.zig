@@ -202,6 +202,10 @@ pub fn adoptLegacy(cache: TextCache, doc: DocIn) bool {
 pub fn adoptMoved(cache: TextCache, from: DocIn, to: DocIn) bool {
     var from_buffer: paths.Buffer = undefined;
     const from_path = cache.path(&from_buffer, from) orelse return false;
+    // Never adopt an empty failure marker across a move: let the new path be
+    // extracted fresh (MYP-776).
+    const from_info = sys.info(from_path) orelse return false;
+    if (from_info.size == 0) return false;
     var to_buffer: paths.Buffer = undefined;
     const to_path = cache.path(&to_buffer, to) orelse return false;
     const link_result = linux.linkat(linux.AT.FDCWD, from_path, linux.AT.FDCWD, to_path, 0);
@@ -712,4 +716,24 @@ test "retryFailed: empty texts cached before are deleted once, others kept" {
         .{ cache.directory, failures_retried_name },
         0,
     )));
+}
+
+test "adoptMoved refuses to adopt a 0-byte cached failure marker (MYP-776)" {
+    const testing = std.testing;
+    var test_dir: sys.TestDir = try .init();
+    defer test_dir.deinit();
+    var cache = try init(testing.allocator, test_dir.absolute);
+    defer cache.deinit(testing.allocator);
+
+    const from: DocIn = .{ .path = "/a/doc.odt", .mtime = 10, .size = 200, .source = .extracted };
+    const to: DocIn = .{ .path = "/b/doc.odt", .mtime = 10, .size = 200, .source = .extracted };
+    var from_buf: paths.Buffer = undefined;
+    var to_buf: paths.Buffer = undefined;
+    try sys.writeFile(cache.path(&from_buf, from).?, "");
+    try testing.expect(!cache.adoptMoved(from, to));
+    try testing.expect(!sys.exists(cache.path(&to_buf, to).?));
+
+    try sys.writeFile(cache.path(&from_buf, from).?, "extracted text");
+    try testing.expect(cache.adoptMoved(from, to));
+    try testing.expect(sys.exists(cache.path(&to_buf, to).?));
 }
