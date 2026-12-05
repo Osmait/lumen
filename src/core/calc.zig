@@ -235,8 +235,8 @@ const plain_fixed_max = 1e15;
 const plain_digits = 15;
 
 /// Formats for copying: no separators, no trailing zeros: "1234.5", with 15
-/// significant digits in fixed point, and full round-trip precision for
-/// scientific notation and exact integers up to 2^53.
+/// significant digits in both fixed point and scientific notation, and exact
+/// integers up to 2^53.
 pub fn formatPlain(plain_buffer: []u8, value: f64) []const u8 {
     if (!std.math.isFinite(value)) {
         return std.mem.print(plain_buffer, "{d}", .{value}) catch "?";
@@ -248,9 +248,30 @@ pub fn formatPlain(plain_buffer: []u8, value: f64) []const u8 {
         return std.mem.print(plain_buffer, "{d}", .{@as(i64, @intFromFloat(value))}) catch "?";
     }
     if (@abs(value) >= plain_fixed_max or @abs(value) < plain_fixed_min) {
-        return std.mem.print(plain_buffer, "{e}", .{value}) catch "?";
+        return scientific(plain_buffer, value, plain_digits - 1);
     }
     return fixed(plain_buffer, value, significantDecimals(value, plain_digits));
+}
+
+/// `value` in scientific notation with `decimals` fractional digits (i.e.
+/// `decimals + 1` significant digits), stripping trailing zeros in the
+/// mantissa so binary noise like `9.999999999999999e-10` formats cleanly as
+/// `1e-9` (MYP-760).
+fn scientific(text_buffer: []u8, value: f64, decimals: usize) []const u8 {
+    var raw: [64]u8 = undefined;
+    const text = std.mem.print(&raw, "{[0]e:.[1]}", .{ value, decimals }) catch return "?";
+    const exp_pos = std.mem.findScalar(u8, text, 'e') orelse return copyInto(text_buffer, text);
+    var mantissa_end = exp_pos;
+    if (std.mem.findScalar(u8, text[0..exp_pos], '.') != null) {
+        while (mantissa_end > 0 and text[mantissa_end - 1] == '0') mantissa_end -= 1;
+        if (mantissa_end > 0 and text[mantissa_end - 1] == '.') mantissa_end -= 1;
+    }
+    const mantissa = text[0..mantissa_end];
+    const exponent = text[exp_pos..];
+    var out: [64]u8 = undefined;
+    @memcpy(out[0..mantissa.len], mantissa);
+    @memcpy(out[mantissa.len .. mantissa.len + exponent.len], exponent);
+    return copyInto(text_buffer, out[0 .. mantissa.len + exponent.len]);
 }
 
 fn copyInto(destination: []u8, text: []const u8) []const u8 {
@@ -561,10 +582,10 @@ fn fuzzFormat(_: void, smith: *std.testing.Smith) anyerror!void {
     // What is copied reads back as the value.
     if (std.math.isFinite(value)) {
         const back = try std.fmt.parseFloat(f64, plain);
-        if (@abs(value) >= 1e15 or @abs(value) < 1e-6 or
-            (value == @trunc(value) and @abs(value) <= exact_int_max))
-        {
+        if (value == @trunc(value) and @abs(value) <= exact_int_max) {
             try std.testing.expectEqual(value, back);
+        } else if (@abs(value) >= plain_fixed_max or @abs(value) < plain_fixed_min) {
+            try std.testing.expect(@abs(back - value) <= @max(@abs(value) * 1e-13, std.math.floatTrueMin(f64)));
         } else {
             try std.testing.expect(@abs(back - value) <= @max(@abs(value) * 1e-9, 1e-10));
         }
@@ -589,6 +610,16 @@ test "small values, exact integers up to 2^53, and cancellation dust" {
 
     const sum_small = evaluate("1e-13 + 1e-13").?;
     try std.testing.expectEqualStrings("2e-13", formatPlain(&plain_buf, sum_small.value));
+
+    // MYP-760: scientific notation strips binary rounding noise.
+    const mg_to_t = evaluate("1 mg to t").?;
+    try std.testing.expectEqualStrings("1e-9", formatPlain(&plain_buf, mg_to_t.value));
+    try std.testing.expectEqualStrings("1e-9", formatDisplay(&display_buf, mg_to_t.value));
+    const big_mul = evaluate("1.1 * 1e15").?;
+    try std.testing.expectEqualStrings("1.1e15", formatPlain(&plain_buf, big_mul.value));
+    try std.testing.expectEqualStrings("1.1e15", formatDisplay(&display_buf, big_mul.value));
+    const tiny_mul = evaluate("0.1 * 0.000003").?;
+    try std.testing.expectEqualStrings("3e-7", formatPlain(&plain_buf, tiny_mul.value));
 
     const pow53 = evaluate("2^53").?;
     try std.testing.expectEqualStrings("9007199254740992", formatPlain(&plain_buf, pow53.value));
