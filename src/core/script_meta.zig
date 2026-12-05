@@ -134,10 +134,17 @@ fn mentionsArgument(text: []const u8) bool {
 }
 
 /// The key and the value of a header entry (`title Restart Waybar`), or
-/// null when the key is not one Lumen reads.
+/// null when the key is not one Lumen reads. Argument keys (`argument1..3`)
+/// are recognized even with no value or without whitespace before their JSON
+/// so malformed or bare argument declarations are never silently ignored
+/// (MYP-774).
 fn keyValue(entry: []const u8) ?struct { Key, []const u8 } {
-    const key_end = std.mem.findAny(u8, entry, " \t") orelse return null;
+    var key_end: usize = 0;
+    while (key_end < entry.len and std.ascii.isAlphanumeric(entry[key_end])) : (key_end += 1) {}
     const key = std.meta.stringToEnum(Key, entry[0..key_end]) orelse return null;
+    if (!isArgument(key) and (key_end == entry.len or (entry[key_end] != ' ' and entry[key_end] != '\t'))) {
+        return null;
+    }
     return .{ key, std.mem.trim(u8, entry[key_end..], " \t") };
 }
 
@@ -358,4 +365,19 @@ test "every mode, and modes and keys that are not known" {
     const meta = parse(source, .whole_file).?;
     try std.testing.expectEqualStrings("What it does", meta.description);
     try std.testing.expectEqualStrings("", meta.icon);
+}
+
+test "bare or unspaced argument headers still mark needs_arguments (MYP-774)" {
+    const cases = [_][]const u8{
+        "# @raycast.title A\n# @raycast.argument1\n",
+        "# @raycast.title B\n# @raycast.argument1   \n",
+        "# @raycast.title C\n# @raycast.argument1{\"type\":\"text\"}\n",
+        "# @lumen.title D\n# @lumen.argument2\n",
+    };
+    for (cases) |src| {
+        const meta = parse(src, .whole_file).?;
+        try std.testing.expect(meta.needs_arguments);
+    }
+    const optional_no_space = "# @raycast.title E\n# @raycast.argument1{\"type\":\"text\",\"optional\":true}\n";
+    try std.testing.expect(!parse(optional_no_space, .whole_file).?.needs_arguments);
 }

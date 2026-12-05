@@ -12,6 +12,17 @@ const os = @import("os");
 /// then the files are reloaded. `style`: the style in use; edits to the
 /// others' files change nothing.
 pub fn stamp(config_dir: []const u8, style: []const u8) u64 {
+    return stampIn(config_dir, style, homeDir());
+}
+
+fn homeDir() ?[]const u8 {
+    const raw = std.c.getenv("HOME") orelse return null;
+    const slice = std.mem.span(raw);
+    return if (slice.len > 0) slice else null;
+}
+
+/// Like `stamp`, with an explicit `home_dir` (for tests).
+pub fn stampIn(config_dir: []const u8, style: []const u8, home_dir: ?[]const u8) u64 {
     var hasher: std.hash.Wyhash = .init(0);
     var path_buffer: [4096]u8 = undefined;
     if (std.mem.printSentinel(&path_buffer, "{s}", .{config_dir}, 0)) |folder| {
@@ -27,13 +38,29 @@ pub fn stamp(config_dir: []const u8, style: []const u8) u64 {
     if (style.len > 0 and !std.mem.eql(u8, style, ".") and !std.mem.eql(u8, style, "..") and
         std.mem.findScalar(u8, style, '/') == null)
     {
-        const style_dir = std.mem.printSentinel(
+        if (std.mem.printSentinel(
             &path_buffer,
             "{s}/styles/{s}",
             .{ config_dir, style },
             0,
-        ) catch return hasher.final();
-        hashLua(&hasher, style_dir, stamp_depth_max);
+        )) |style_dir| {
+            hashLua(&hasher, style_dir, stamp_depth_max);
+        } else |_| {}
+        // The built-in Omarchy style follows Omarchy's active theme file;
+        // hashing its statx lets the next window open pick up theme changes
+        // even without a theme-set hook (MYP-768).
+        if (std.mem.eql(u8, style, "omarchy")) {
+            if (home_dir) |home| {
+                if (std.mem.printSentinel(
+                    &path_buffer,
+                    "{s}/.local/state/omarchy/current/theme/colors.toml",
+                    .{home},
+                    0,
+                )) |colors_path| {
+                    hashFile(&hasher, colors_path);
+                } else |_| {}
+            }
+        }
     }
     return hasher.final();
 }
@@ -270,4 +297,20 @@ test "hashLuaDir stops descending subfolders once entries_seen hits stamp_entrie
     const sum_second = hashLuaDir(root_path, 0, stamp_depth_max, &seen_second);
     try std.testing.expectEqual(@as(usize, stamp_entries_max), seen_second);
     try std.testing.expectEqual(sum_first, sum_second);
+}
+
+test "stampIn tracks Omarchy colors.toml when style is omarchy (MYP-768)" {
+    var test_dir = try os.TestDir.init();
+    defer test_dir.deinit();
+    try test_dir.write(".local/state/omarchy/current/theme/colors.toml", "background = \"#111111\"\n");
+
+    const before_omarchy = stampIn(test_dir.absolute, "omarchy", test_dir.absolute);
+    const before_other = stampIn(test_dir.absolute, "raycast", test_dir.absolute);
+
+    try test_dir.write(".local/state/omarchy/current/theme/colors.toml", "background = \"#222222\" # changed\n");
+    const after_omarchy = stampIn(test_dir.absolute, "omarchy", test_dir.absolute);
+    const after_other = stampIn(test_dir.absolute, "raycast", test_dir.absolute);
+
+    try std.testing.expect(before_omarchy != after_omarchy);
+    try std.testing.expectEqual(before_other, after_other);
 }

@@ -225,14 +225,21 @@ fn cLibraries(b: *std.Build, options: struct {
     lua.addIncludePath(lua_source.path("src"));
     libraries.lua.addIncludePath(lua_source.path("src"));
     luart_c.root_module.addIncludePath(lua_source.path("src"));
-    libraries.lua.linkLibrary(cLibrary(b, .{
+    const lua_lib = cLibrary(b, .{
         .target = target,
         .optimize = hot,
         .name = "lua",
         .root = lua_source.path("src"),
         .files = &lua_sources,
         .flags = &.{ "-DLUA_USE_LINUX", "-DLUA_COMPAT_5_3" },
-    }));
+    });
+    // Patched lgc.c bounds ephemeron convergence (MYP-763).
+    lua_lib.root_module.addIncludePath(lua_source.path("src"));
+    lua_lib.root_module.addCSourceFile(.{
+        .file = b.path("src/luart/lgc.c"),
+        .flags = &.{ "-DLUA_USE_LINUX", "-DLUA_COMPAT_5_3" },
+    });
+    libraries.lua.linkLibrary(lua_lib);
     return libraries;
 }
 
@@ -552,14 +559,15 @@ fn dependOnGitRevision(b: *std.Build, root: []const u8) void {
     }
 }
 
-/// Lua 5.4's library: everything in src/ but the two programs.
+/// Lua 5.4's library: everything in src/ except the two programs and lgc.c
+/// (compiled from src/luart/lgc.c with bounded ephemeron convergence, MYP-763).
 const lua_sources = [_][]const u8{
-    "lapi.c",     "lcode.c",    "lctype.c",  "ldebug.c",   "ldo.c",      "ldump.c",
-    "lfunc.c",    "lgc.c",      "llex.c",    "lmem.c",     "lobject.c",  "lopcodes.c",
-    "lparser.c",  "lstate.c",   "lstring.c", "ltable.c",   "ltm.c",      "lundump.c",
-    "lvm.c",      "lzio.c",     "lauxlib.c", "lbaselib.c", "lcorolib.c", "ldblib.c",
-    "liolib.c",   "lmathlib.c", "loadlib.c", "loslib.c",   "lstrlib.c",  "ltablib.c",
-    "lutf8lib.c", "linit.c",
+    "lapi.c",     "lcode.c",   "lctype.c",   "ldebug.c",   "ldo.c",      "ldump.c",
+    "lfunc.c",    "llex.c",    "lmem.c",     "lobject.c",  "lopcodes.c", "lparser.c",
+    "lstate.c",   "lstring.c", "ltable.c",   "ltm.c",      "lundump.c",  "lvm.c",
+    "lzio.c",     "lauxlib.c", "lbaselib.c", "lcorolib.c", "ldblib.c",   "liolib.c",
+    "lmathlib.c", "loadlib.c", "loslib.c",   "lstrlib.c",  "ltablib.c",  "lutf8lib.c",
+    "linit.c",
 };
 
 /// A static library of C sources. Third-party dependencies keep UBSan off and

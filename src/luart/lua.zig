@@ -269,17 +269,44 @@ const sandbox_prelude =
     \\  end
     \\  return a2
     \\end
-    \\local raw_load = load
+    \\local raw_load, str_sub = load, string.sub
+    \\local load_chunk = 1024
     \\function load(chunk, chunkname, mode, ...)
     \\  check_deadline()
     \\  if mode ~= nil and mode ~= "t" then
     \\    return nil, "load: binary chunks are not allowed"
     \\  end
     \\  local source = chunk
-    \\  if type(chunk) == "function" then
+    \\  if type(chunk) == "string" or type(chunk) == "number" then
+    \\    local text = tostring(chunk)
+    \\    if chunkname == nil then chunkname = text end
+    \\    local pos, len = 1, #text
     \\    source = function()
     \\      check_deadline()
-    \\      return chunk()
+    \\      if pos > len then return nil end
+    \\      local part = str_sub(text, pos, pos + load_chunk - 1)
+    \\      pos = pos + load_chunk
+    \\      return part
+    \\    end
+    \\  elseif type(chunk) == "function" then
+    \\    local buf, pos = nil, 1
+    \\    source = function()
+    \\      check_deadline()
+    \\      if buf then
+    \\        if pos <= #buf then
+    \\          local part = str_sub(buf, pos, pos + load_chunk - 1)
+    \\          pos = pos + load_chunk
+    \\          return part
+    \\        end
+    \\        buf = nil
+    \\      end
+    \\      local next_chunk = chunk()
+    \\      if type(next_chunk) == "string" and #next_chunk > load_chunk then
+    \\        buf = next_chunk
+    \\        pos = load_chunk + 1
+    \\        return str_sub(buf, 1, load_chunk)
+    \\      end
+    \\      return next_chunk
     \\    end
     \\  end
     \\  local fn, err
@@ -2987,4 +3014,82 @@ test "high-level stack and table helpers encapsulate C API operations" {
     };
     var check: Check = .{};
     try testing.expect(protect(L, arena_state.allocator(), Check, &check, Check.run) == null);
+}
+
+test "load respects deadline on quadratic or/and chains from string and reader (MYP-731)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // String chunk with quadratic parser input must stop promptly at deadline.
+    var budget1: Budget = .{
+        .bytes_max = 16 << 20,
+        .deadline_ns = os.monotonicNs() + 50 * std.time.ns_per_ms,
+    };
+    const L1 = try testState(&budget1);
+    defer close(L1);
+    const start_str = os.monotonicNs();
+    const err_str = runCode(
+        L1,
+        arena,
+        "local s = 'return a' .. string.rep(' or a', 120000); load(s)",
+    );
+    try testing.expect(err_str != null);
+    try testing.expect(os.monotonicNs() - start_str < 2 * std.time.ns_per_s);
+
+    // Reader returning one huge chunk must also be sliced and stop promptly.
+    var budget2: Budget = .{
+        .bytes_max = 16 << 20,
+        .deadline_ns = os.monotonicNs() + 50 * std.time.ns_per_ms,
+    };
+    const L2 = try testState(&budget2);
+    defer close(L2);
+    const start_fn = os.monotonicNs();
+    const err_fn = runCode(
+        L2,
+        arena,
+        "local done = false; local s = 'return a' .. string.rep(' or a', 120000); " ++
+            "load(function() if done then return nil end done = true return s end)",
+    );
+    try testing.expect(err_fn != null);
+    try testing.expect(os.monotonicNs() - start_fn < 2 * std.time.ns_per_s);
+}
+
+test "ephemeron (__mode = 'k') chain finishes GC in bounded time and collects normal weak keys (MYP-763)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var budget: Budget = .{
+        .bytes_max = 32 << 20,
+        .deadline_ns = os.monotonicNs() + 4 * std.time.ns_per_s,
+    };
+    const L = try testState(&budget);
+    defer close(L);
+
+    // Normal weak-key table still collects unreachable entries.
+    const normal_err = runCode(L, arena,
+        \\local w = setmetatable({}, { __mode = "k" })
+        \\do local k = {}; w[k] = { 1, 2, 3 } end
+        \\collectgarbage("collect")
+        \\assert(next(w) == nil, "weak key was not collected")
+    );
+    try testing.expect(normal_err == null);
+
+    // Pathological 32k weak-key chain must finish GC quickly instead of quadratic stall.
+    const start_ns = os.monotonicNs();
+    const chain_err = runCode(L, arena,
+        \\local n = 32000
+        \\local w = setmetatable({}, { __mode = "k" })
+        \\local first = {}
+        \\local prev = first
+        \\for i = 1, n do
+        \\  local cur = {}
+        \\  w[prev] = cur
+        \\  prev = cur
+        \\end
+        \\collectgarbage("collect")
+        \\assert(w[first] ~= nil)
+    );
+    try testing.expect(chain_err == null);
+    try testing.expect(os.monotonicNs() - start_ns < 2 * std.time.ns_per_s);
 }

@@ -154,13 +154,16 @@ fn runPrelude(L: *lua.State) void {
     lua.loadText(L, prelude, "=lumen");
     _ = lua.getGlobal(L, "lumen");
     lua.pushFn(L, writeStorage);
-    lua.call(L, 2, 1);
+    lua.call(L, 2, 2);
+    lua.setField(L, lua.registry_index, pref_kinds_registry_key);
     lua.setField(L, lua.registry_index, pref_defaults_registry_key);
 }
 
-/// Syncs parsed preference defaults from Zig into `lumen.preferences` so
-/// extensions returning plain tables (without calling `lumen.extension`) also
-/// observe typed default values in command callbacks.
+const pref_kinds_registry_key = "lumen_pref_kinds";
+
+/// Syncs parsed preference defaults and kinds from Zig into `lumen.preferences`
+/// so extensions returning plain tables (without calling `lumen.extension`)
+/// also observe typed values in command callbacks (MYP-758).
 pub fn setPreferenceDefaults(L: *lua.State, preferences: []const registry_mod.Preference) void {
     const mark: lua.StackMark = .init(L);
     defer mark.restore(L);
@@ -168,6 +171,8 @@ pub fn setPreferenceDefaults(L: *lua.State, preferences: []const registry_mod.Pr
         return;
     }
     const defaults_table = lua.absIndex(L, -1);
+    const has_kinds = lua.getField(L, lua.registry_index, pref_kinds_registry_key) == .table;
+    const kinds_table = lua.absIndex(L, -1);
     for (preferences) |pref| {
         if (pref.kind == .toggle) {
             lua.pushBool(L, std.mem.eql(u8, pref.default, "true"));
@@ -175,6 +180,10 @@ pub fn setPreferenceDefaults(L: *lua.State, preferences: []const registry_mod.Pr
             lua.pushString(L, pref.default);
         }
         lua.setField(L, defaults_table, pref.name);
+        if (has_kinds) {
+            lua.pushString(L, @tagName(pref.kind));
+            lua.setField(L, kinds_table, pref.name);
+        }
     }
 }
 
@@ -238,14 +247,16 @@ const prelude =
     \\  if err ~= noted then noted = err lumen.log("ignoring " .. err) end
     \\end
     \\
-    \\local defaults = {}
+    \\local defaults, kinds = {}, {}
     \\local function set_default(p)
     \\  if type(p) ~= "table" or type(p.name) ~= "string" then return end
+    \\  local kind = type(p.type) == "string" and p.type or "text"
+    \\  kinds[p.name] = kind
     \\  local d = p.default
-    \\  if p.type == "toggle" then
+    \\  if kind == "toggle" then
     \\    d = d == true
     \\  elseif d == nil then
-    \\    if p.type == "choice" and type(p.choices) == "table" then
+    \\    if kind == "choice" and type(p.choices) == "table" then
     \\      local first = p.choices[1]
     \\      d = type(first) == "table" and first.value or first
     \\    end
@@ -273,6 +284,16 @@ const prelude =
     \\      if values or not passing then saved = values or {} end
     \\    end
     \\    local v = saved and saved[name]
+    \\    local kind = kinds[name]
+    \\    if kind == "toggle" then
+    \\      if type(v) == "boolean" then return v end
+    \\      if type(v) == "string" then return v == "true" end
+    \\      return defaults[name]
+    \\    elseif kind ~= nil then
+    \\      if type(v) == "string" then return v end
+    \\      if type(v) == "boolean" then return v and "true" or "false" end
+    \\      return defaults[name]
+    \\    end
     \\    if v == nil then v = defaults[name] end
     \\    return v
     \\  end,
@@ -337,7 +358,7 @@ const prelude =
     \\  return out
     \\end
     \\lumen.storage = storage
-    \\return defaults
+    \\return defaults, kinds
 ;
 
 /// lumen.exec's arguments, checked.
@@ -1173,4 +1194,38 @@ test "writeCut preserves UTF-8 character boundaries and keymap bounds keys lengt
     probe.extension.load = &load_state;
     const err_msg = probe.run(script, std.time.ns_per_s) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, err_msg, "keys is too long") != null);
+}
+
+test "lumen.preferences coerces saved JSON values to declared preference types (MYP-758)" {
+    var test_dir = std.testing.tmpDir(.{});
+    defer test_dir.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const data = try testDataDir(&test_dir, &path_buffer);
+    try test_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = "preferences.json",
+        .data = "{\"flag_str\":\"false\",\"flag_true\":\"true\",\"flag_num\":123,\"txt_bool\":true,\"txt_num\":99,\"choice_tbl\":{}}",
+    });
+
+    var probe: TestExtension = undefined;
+    try probe.init(data);
+    defer probe.deinit();
+    const err = probe.run(
+        \\lumen.extension {
+        \\  preferences = {
+        \\    { name = "flag_str", type = "toggle", default = true },
+        \\    { name = "flag_true", type = "toggle", default = false },
+        \\    { name = "flag_num", type = "toggle", default = true },
+        \\    { name = "txt_bool", type = "text", default = "d" },
+        \\    { name = "txt_num", type = "text", default = "fallback" },
+        \\    { name = "choice_tbl", type = "choice", default = "a", choices = { "a", "b" } },
+        \\  }
+        \\}
+        \\assert(lumen.preferences.flag_str == false)
+        \\assert(lumen.preferences.flag_true == true)
+        \\assert(lumen.preferences.flag_num == true)
+        \\assert(lumen.preferences.txt_bool == "true")
+        \\assert(lumen.preferences.txt_num == "fallback")
+        \\assert(lumen.preferences.choice_tbl == "a")
+    , std.time.ns_per_s);
+    try std.testing.expect(err == null);
 }
