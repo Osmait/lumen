@@ -41,6 +41,9 @@ icons: std.ArrayList(IconOverride) = .empty,
 extensions: std.ArrayList(ExtensionInfo) = .empty,
 style_settings: std.ArrayList(SettingOverride) = .empty,
 layout: layout_mod.Layout = .{},
+/// Layout fields explicitly set by the user's `init.lua` (as opposed to the
+/// active style, MYP-778).
+user_layout: layout_mod.Layout = .{},
 has_layout: bool = false,
 problems: std.ArrayList(Problem) = .empty,
 /// What files that failed may still leave in the arena without counting
@@ -67,6 +70,7 @@ const ReplacedTheme = struct { index: usize, theme: Theme };
 pub const Mark = struct {
     lengths: [undone.len]usize,
     layout: layout_mod.Layout,
+    user_layout: layout_mod.Layout,
     has_layout: bool,
 };
 
@@ -74,6 +78,7 @@ pub fn mark(load: *const Load) Mark {
     var saved: Mark = .{
         .lengths = undefined,
         .layout = load.layout,
+        .user_layout = load.user_layout,
         .has_layout = load.has_layout,
     };
     inline for (undone, 0..) |field, index| {
@@ -101,6 +106,7 @@ pub fn rollback(load: *Load, saved: Mark) void {
         @field(load, field).shrinkRetainingCapacity(saved.lengths[index]);
     }
     load.layout = saved.layout;
+    load.user_layout = saved.user_layout;
     load.has_layout = saved.has_layout;
     assert(load.commands.items.len == load.worker_commands.items.len);
 }

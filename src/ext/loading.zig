@@ -284,6 +284,7 @@ fn registryFill(host: *Host, registry: *Registry, load: *Load) void {
     registry.extensions = load.extensions.items;
     registry.style_settings = load.style_settings.items;
     registry.layout = load.layout;
+    registry.user_layout = load.user_layout;
     registry.has_layout = load.has_layout;
     registry.problems = load.problems.items;
 }

@@ -674,26 +674,40 @@ pub const Settings = opaque {
 };
 
 pub const EventController = opaque {
-    pub fn newKey() *EventController {
+    pub fn newKey() *EventControllerKey {
         return @ptrCast(c.gtk_event_controller_key_new());
     }
 
-    pub fn newClick() *EventController {
+    pub fn newClick() *GestureClick {
         return @ptrCast(c.gtk_gesture_click_new());
     }
 
     pub fn setPropagationPhase(self: *EventController, phase: PropagationPhase) void {
         c.gtk_event_controller_set_propagation_phase(@ptrCast(self), @backingInt(phase));
     }
-
-    pub fn setGestureState(self: *EventController, state: EventSequenceState) bool {
-        return c.gtk_gesture_set_state(@ptrCast(self), @backingInt(state)) != 0;
-    }
 };
 
 pub const EventControllerKey = opaque {
     pub fn asController(self: *EventControllerKey) *EventController {
         return @ptrCast(self);
+    }
+
+    pub fn setPropagationPhase(self: *EventControllerKey, phase: PropagationPhase) void {
+        self.asController().setPropagationPhase(phase);
+    }
+};
+
+pub const GestureClick = opaque {
+    pub fn asController(self: *GestureClick) *EventController {
+        return @ptrCast(self);
+    }
+
+    pub fn setPropagationPhase(self: *GestureClick, phase: PropagationPhase) void {
+        self.asController().setPropagationPhase(phase);
+    }
+
+    pub fn setGestureState(self: *GestureClick, state: EventSequenceState) bool {
+        return c.gtk_gesture_set_state(@ptrCast(self), @backingInt(state)) != 0;
     }
 };
 

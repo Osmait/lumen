@@ -100,7 +100,9 @@ pub fn candidates(ui: *Ui, arena: std.mem.Allocator) []Item {
 pub fn pick(ui: *Ui, value: [:0]const u8) void {
     switch (ui.choosing) {
         .setting => |choice| {
-            _ = ui.settings.setChoice(choice, value);
+            if (!ui.settings.setChoice(choice, value)) {
+                return ui.showFailure("Could not save the settings");
+            }
             if (config.saveSettingsPatch(
                 ui,
                 .{ .choice = .{ .key = choice, .value = value } },
@@ -388,7 +390,7 @@ fn scanIconThemes(arena: std.mem.Allocator, roots: []const []const u8) []const O
         var iter: os.DirIter = .{ .fd = fd };
         while (iter.next() catch null) |entry| {
             const name = entry.name;
-            if (notAnIconTheme(name)) continue;
+            if (notAnIconTheme(name) or !settings_mod.isToken(name)) continue;
             var listed = false;
             for (out.items) |option| listed = listed or std.mem.eql(u8, option.value, name);
             if (listed) continue;
@@ -532,7 +534,12 @@ pub fn openWith(ui: *Ui, id: [:0]const u8, choice: OpenWithChoice) void {
 /// for; else what failed, to show.
 fn saveDefaultApp(ui: *Ui, path: []const u8, mime: []const u8, id: [:0]const u8) ?[:0]const u8 {
     var extension_bytes: [16]u8 = undefined;
-    const key = defaultAppKey(&extension_bytes, mime, std.Io.Dir.path.basename(path));
+    const key = defaultAppKey(
+        &ui.settings,
+        &extension_bytes,
+        mime,
+        std.Io.Dir.path.basename(path),
+    );
     if (key.len == 0) return null;
     ui.settings.setOpenWith(key, id) catch |err| {
         log.warn("default app for {s}: {t}", .{ key, err });
@@ -542,9 +549,17 @@ fn saveDefaultApp(ui: *Ui, path: []const u8, mime: []const u8, id: [:0]const u8)
 }
 
 /// The `[open-with]` key a default app for a file named `name` of type
-/// `mime` is saved under: its kind ("text"), else its extension (".log",
-/// in `extension_buffer`); empty when it has neither.
-fn defaultAppKey(extension_buffer: []u8, mime: []const u8, name: []const u8) []const u8 {
+/// `mime` is saved under: an existing extension key if one is already set for
+/// `name` (so "Open and Always Use" updates what `appForName` actually uses,
+/// MYP-735), else its kind ("text"), else its extension (".log", in
+/// `extension_buffer`); empty when it has neither.
+fn defaultAppKey(
+    settings: *const settings_mod.Settings,
+    extension_buffer: []u8,
+    mime: []const u8,
+    name: []const u8,
+) []const u8 {
+    if (settings.matchedExtensionKey(name, extension_buffer)) |existing| return existing;
     if (core.file_kind.of(mime, name, .file)) |kind| return @tagName(kind);
     return core.file_kind.extensionKey(extension_buffer, name);
 }
@@ -590,19 +605,50 @@ test "every listed choice is a value Settings accepts" {
 }
 
 test "Open With on a folder lists and saves for Folders, whatever its name (MYP-717)" {
+    var settings = settings_mod.Settings.init(std.testing.allocator);
+    defer settings.deinit();
     var extension_bytes: [16]u8 = undefined;
     for ([_][]const u8{ "chart.js", "conf.d", "Photos.jpg", "site.html", "Projects" }) |name| {
         const mime = openWithMime(.folder, "text/javascript");
         try std.testing.expectEqualStrings("inode/directory", mime);
-        try std.testing.expectEqualStrings("folder", defaultAppKey(&extension_bytes, mime, name));
+        try std.testing.expectEqualStrings("folder", defaultAppKey(&settings, &extension_bytes, mime, name));
     }
     // Files still go by their type, then their extension.
     try std.testing.expectEqualStrings("text/javascript", openWithMime(.file, "text/javascript"));
     try std.testing.expectEqualStrings(labels.mime_unknown, openWithMime(.file, null));
-    const image_key = defaultAppKey(&extension_bytes, "image/jpeg", "a.jpg");
+    const image_key = defaultAppKey(&settings, &extension_bytes, "image/jpeg", "a.jpg");
     try std.testing.expectEqualStrings("image", image_key);
     try std.testing.expectEqualStrings(
         ".xyz",
-        defaultAppKey(&extension_bytes, labels.mime_unknown, "notes.xyz"),
+        defaultAppKey(&settings, &extension_bytes, labels.mime_unknown, "notes.xyz"),
     );
+    // MYP-735: if an extension already has an explicit open_with rule,
+    // defaultAppKey returns that extension so Open and Always Use updates it.
+    try settings.setOpenWith(".log", "org.example.LogViewer.desktop");
+    try std.testing.expectEqualStrings(
+        ".log",
+        defaultAppKey(&settings, &extension_bytes, "text/plain", "server.log"),
+    );
+    try std.testing.expectEqualStrings(
+        "text",
+        defaultAppKey(&settings, &extension_bytes, "text/plain", "notes.txt"),
+    );
+}
+
+test "scanIconThemes skips non-token folder names (MYP-779)" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    try test_dir.write("Papirus-Dark/index.theme", "[Icon Theme]\nName=Papirus Dark\nDirectories=16x16\n");
+    try test_dir.write("Flat Remix/index.theme", "[Icon Theme]\nName=Flat Remix\nDirectories=16x16\n");
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const options = scanIconThemes(arena_state.allocator(), &.{test_dir.absolute});
+    var saw_papirus = false;
+    var saw_flat_remix = false;
+    for (options) |opt| {
+        if (std.mem.eql(u8, opt.value, "Papirus-Dark")) saw_papirus = true;
+        if (std.mem.eql(u8, opt.value, "Flat Remix")) saw_flat_remix = true;
+    }
+    try std.testing.expect(saw_papirus);
+    try std.testing.expect(!saw_flat_remix);
 }

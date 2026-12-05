@@ -14,42 +14,73 @@ const gdk = @import("gdk.zig");
 const widgets = @import("widgets.zig");
 
 /// What GTK passes a handler of a signal between the instance and the user
-/// data, and what it expects back.
+/// data, and what it expects back. Keyed on both the instance class and the
+/// signal name so a keyboard controller cannot connect to a click signal or
+/// vice versa (MYP-743).
 const Signature = struct {
     params: []const type,
     return_type: type,
 
-    fn of(comptime signal: []const u8) Signature {
+    fn lookup(comptime Instance: type, comptime signal: []const u8) ?Signature {
         const key_params = &[_]type{ c_uint, c_uint, gdk.ModifierType };
         const click_params = &[_]type{ c_int, f64, f64 };
         const eql = std.mem.eql;
-        if (eql(u8, signal, "startup") or eql(u8, signal, "shutdown") or
-            eql(u8, signal, "changed") or eql(u8, signal, "after-paint"))
-        {
-            return .{ .params = &.{}, .return_type = void };
+        if (Instance == *widgets.Application) {
+            if (eql(u8, signal, "startup") or eql(u8, signal, "shutdown")) {
+                return .{ .params = &.{}, .return_type = void };
+            }
+            if (eql(u8, signal, "command-line")) {
+                return .{ .params = &.{*glib.CommandLineRaw}, .return_type = c_int };
+            }
+            return null;
         }
-        if (eql(u8, signal, "command-line")) {
-            return .{ .params = &.{*glib.CommandLineRaw}, .return_type = c_int };
+        if (Instance == *widgets.Text or Instance == *glib.AppInfoMonitor) {
+            if (eql(u8, signal, "changed")) return .{ .params = &.{}, .return_type = void };
+            return null;
         }
-        if (std.mem.startsWith(u8, signal, "changed::")) {
-            return .{ .params = &.{[*:0]const u8}, .return_type = void };
+        if (Instance == *gdk.FrameClock) {
+            if (eql(u8, signal, "after-paint")) return .{ .params = &.{}, .return_type = void };
+            return null;
         }
-        if (eql(u8, signal, "row-activated")) {
-            return .{ .params = &.{*widgets.ListBoxRow}, .return_type = void };
+        if (Instance == *glib.Settings) {
+            if (std.mem.startsWith(u8, signal, "changed::")) {
+                return .{ .params = &.{[*:0]const u8}, .return_type = void };
+            }
+            return null;
         }
-        if (eql(u8, signal, "child-activated")) {
-            return .{ .params = &.{*widgets.FlowBoxChild}, .return_type = void };
+        if (Instance == *widgets.ListBox) {
+            if (eql(u8, signal, "row-activated")) {
+                return .{ .params = &.{*widgets.ListBoxRow}, .return_type = void };
+            }
+            return null;
         }
-        if (eql(u8, signal, "pressed") or eql(u8, signal, "released")) {
-            return .{ .params = click_params, .return_type = void };
+        if (Instance == *widgets.FlowBox) {
+            if (eql(u8, signal, "child-activated")) {
+                return .{ .params = &.{*widgets.FlowBoxChild}, .return_type = void };
+            }
+            return null;
         }
-        if (eql(u8, signal, "key-pressed")) {
-            return .{ .params = key_params, .return_type = glib.gboolean };
+        if (Instance == *widgets.GestureClick) {
+            if (eql(u8, signal, "pressed") or eql(u8, signal, "released")) {
+                return .{ .params = click_params, .return_type = void };
+            }
+            return null;
         }
-        if (eql(u8, signal, "key-released")) {
-            return .{ .params = key_params, .return_type = void };
+        if (Instance == *widgets.EventControllerKey) {
+            if (eql(u8, signal, "key-pressed")) {
+                return .{ .params = key_params, .return_type = glib.gboolean };
+            }
+            if (eql(u8, signal, "key-released")) {
+                return .{ .params = key_params, .return_type = void };
+            }
+            return null;
         }
-        @compileError("signal '" ++ signal ++ "' has no Signature: add GTK's");
+        return null;
+    }
+
+    fn of(comptime Instance: type, comptime signal: []const u8) Signature {
+        return lookup(Instance, signal) orelse
+            @compileError("signal '" ++ signal ++ "' is not valid for " ++ @typeName(Instance));
     }
 };
 
@@ -82,7 +113,7 @@ fn assertSignalHandler(
     if (!std.meta.eql(function.attrs.@"callconv", std.builtin.CallingConvention.c)) {
         @compileError("handler for '" ++ signal ++ "' must use callconv(.c)");
     }
-    const expected = Signature.of(signal);
+    const expected = Signature.of(Instance, signal);
     const params = function.param_types;
     if (params.len != expected.params.len + 2) {
         @compileError("handler for '" ++ signal ++ "' takes the wrong number of parameters");
@@ -233,14 +264,14 @@ pub fn onChildActivated(
 }
 
 pub fn onPressed(
-    gesture: *widgets.EventController,
+    gesture: *widgets.GestureClick,
     comptime T: type,
     ctx: *T,
-    comptime handler: fn (*widgets.EventController, f64, f64, *T) void,
+    comptime handler: fn (*widgets.GestureClick, f64, f64, *T) void,
 ) void {
     const Trampoline = struct {
         fn call(
-            ctrl: *widgets.EventController,
+            ctrl: *widgets.GestureClick,
             _: c_int,
             x: f64,
             y: f64,
@@ -254,14 +285,14 @@ pub fn onPressed(
 }
 
 pub fn onReleased(
-    gesture: *widgets.EventController,
+    gesture: *widgets.GestureClick,
     comptime T: type,
     ctx: *T,
-    comptime handler: fn (*widgets.EventController, f64, f64, *T) void,
+    comptime handler: fn (*widgets.GestureClick, f64, f64, *T) void,
 ) void {
     const Trampoline = struct {
         fn call(
-            ctrl: *widgets.EventController,
+            ctrl: *widgets.GestureClick,
             _: c_int,
             x: f64,
             y: f64,
@@ -275,14 +306,14 @@ pub fn onReleased(
 }
 
 pub fn onKeyPressed(
-    keys: *widgets.EventController,
+    keys: *widgets.EventControllerKey,
     comptime T: type,
     ctx: *T,
     comptime handler: fn (c_uint, c_uint, gdk.ModifierType, *T) bool,
 ) void {
     const Trampoline = struct {
         fn call(
-            _: *widgets.EventController,
+            _: *widgets.EventControllerKey,
             keyval: c_uint,
             keycode: c_uint,
             state: gdk.ModifierType,
@@ -296,14 +327,14 @@ pub fn onKeyPressed(
 }
 
 pub fn onKeyReleased(
-    keys: *widgets.EventController,
+    keys: *widgets.EventControllerKey,
     comptime T: type,
     ctx: *T,
     comptime handler: fn (c_uint, c_uint, gdk.ModifierType, *T) void,
 ) void {
     const Trampoline = struct {
         fn call(
-            _: *widgets.EventController,
+            _: *widgets.EventControllerKey,
             keyval: c_uint,
             keycode: c_uint,
             state: gdk.ModifierType,
@@ -327,7 +358,7 @@ test "every connector's trampoline matches GTK's signature for its signal" {
         fn afterPaint() void {}
         fn rowActivated(_: *widgets.ListBoxRow, _: *@This()) void {}
         fn childActivated(_: *widgets.FlowBoxChild, _: *@This()) void {}
-        fn click(_: *widgets.EventController, _: f64, _: f64, _: *@This()) void {}
+        fn click(_: *widgets.GestureClick, _: f64, _: f64, _: *@This()) void {}
         fn keyPressed(_: c_uint, _: c_uint, _: gdk.ModifierType, _: *@This()) bool {
             return false;
         }
@@ -353,4 +384,11 @@ test "every connector's trampoline matches GTK's signature for its signal" {
         onKeyPressed(undefined, State, state, State.keyPressed);
         onKeyReleased(undefined, State, state, State.keyReleased);
     }
+    // MYP-743: mismatched instance/signal pairs must have no Signature.
+    try std.testing.expect(comptime Signature.lookup(*widgets.EventControllerKey, "pressed") == null);
+    try std.testing.expect(comptime Signature.lookup(*widgets.GestureClick, "key-pressed") == null);
+    try std.testing.expect(comptime Signature.lookup(*widgets.EventController, "pressed") == null);
+    try std.testing.expect(comptime Signature.lookup(*widgets.ListBox, "child-activated") == null);
+    try std.testing.expect(comptime Signature.lookup(*widgets.GestureClick, "pressed") != null);
+    try std.testing.expect(comptime Signature.lookup(*widgets.EventControllerKey, "key-pressed") != null);
 }

@@ -23,7 +23,7 @@ pub fn makeBackdrop(ui: *Ui) *gtk.Window {
     gtk.layer_shell.setExclusiveZone(window, -1);
     const click = gtk.EventController.newClick();
     gtk.signal.onPressed(click, Ui, ui, onBackdropPressed);
-    gtk.widget(window).addController(click);
+    gtk.widget(window).addController(click.asController());
     return window;
 }
 
@@ -80,7 +80,7 @@ pub fn isOn(ui: *Ui, piece: anytype, x: f64, y: f64) bool {
 }
 
 pub fn onWindowPressed(
-    gesture: *gtk.EventController,
+    gesture: *gtk.GestureClick,
     x: f64,
     y: f64,
     self: *Ui,
@@ -106,7 +106,7 @@ pub fn onWindowPressed(
 }
 
 pub fn onBackdropPressed(
-    _: *gtk.EventController,
+    _: *gtk.GestureClick,
     _: f64,
     _: f64,
     self: *Ui,

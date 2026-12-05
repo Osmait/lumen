@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const c = @import("sqlite");
 const frecency = @import("core").frecency;
+const fold = @import("core").fold;
 const os = @import("os");
 
 const Db = @This();
@@ -485,11 +486,25 @@ pub fn addClip(db: *Db, content: []const u8, now: i64, keep: u32) Error!void {
     }
     // What is past the newest `keep`, found through the recency index
     // (last_copied DESC, seq DESC).
+    try db.trimClipsInTx(keep);
+    try db.exec("COMMIT");
+}
+
+/// Trims clipboard history to the newest `keep` entries (at least 1) so
+/// lowering `clipboard_keep` in Settings or running without a socket still
+/// enforces the limit (MYP-775).
+pub fn trimClips(db: *Db, keep: u32) Error!void {
+    try db.exec("BEGIN IMMEDIATE");
+    errdefer _ = c.sqlite3_exec(db.handle, "ROLLBACK", null, null, null);
+    try db.trimClipsInTx(keep);
+    try db.exec("COMMIT");
+}
+
+fn trimClipsInTx(db: *Db, keep: u32) Error!void {
     try db.execArgs(
         \\DELETE FROM clipboard WHERE id IN
         \\  (SELECT id FROM clipboard ORDER BY last_copied DESC, seq DESC LIMIT -1 OFFSET ?1)
     , .{@max(keep, 1)});
-    try db.exec("COMMIT");
 }
 
 /// A clipboard entry's rowid, so it cannot be passed where a time (the
@@ -547,33 +562,60 @@ pub fn recentClips(
 }
 
 /// The entries of more than `scored_bytes` bytes that hold `needle`
-/// anywhere (ASCII case aside), in `arena`. The clipboard filter scores
-/// only the first bytes of each entry's head: a match further on hid the
-/// entry (MYP-491).
+/// anywhere (case- and accent-folded, supporting multi-word non-contiguous
+/// queries, MYP-741), in `arena`. The clipboard filter scores only the first
+/// bytes of each entry's head: a match further on hid the entry (MYP-491).
 pub fn clipsContaining(
     db: *Db,
     arena: std.mem.Allocator,
     needle: []const u8,
     scored_bytes: usize,
 ) (Error || std.mem.Allocator.Error)![]ClipId {
-    // LIKE's wildcards in the needle stand for themselves.
-    var pattern: std.ArrayList(u8) = .empty;
-    try pattern.ensureTotalCapacity(arena, 2 * needle.len + 2);
-    pattern.appendAssumeCapacity('%');
-    for (needle) |byte| {
-        if (byte == '%' or byte == '_' or byte == '\\') pattern.appendAssumeCapacity('\\');
-        pattern.appendAssumeCapacity(byte);
-    }
-    pattern.appendAssumeCapacity('%');
+    return db.clipsContainingCancelable(arena, needle, scored_bytes, null) catch |err| switch (err) {
+        error.Canceled => unreachable,
+        else => |e| return e,
+    };
+}
+
+/// Like `clipsContaining`, checking `cancel` between rows so a newer query or
+/// `deleteClip`/`clearClips` can interrupt a long scan promptly (MYP-740).
+pub fn clipsContainingCancelable(
+    db: *Db,
+    arena: std.mem.Allocator,
+    needle: []const u8,
+    scored_bytes: usize,
+    cancel: ?*const std.atomic.Value(bool),
+) (Error || std.mem.Allocator.Error || error{Canceled})![]ClipId {
+    const folded_needle = try fold.foldAlloc(arena, needle);
+    const trimmed_needle = std.mem.trim(u8, folded_needle, " \t\r\n");
     const stmt = try db.prepare(
-        \\SELECT id FROM clipboard
-        \\WHERE length(CAST(content AS BLOB)) > ?2 AND content LIKE ?1 ESCAPE '\'
+        \\SELECT id, content FROM clipboard
+        \\WHERE length(CAST(content AS BLOB)) > ?1
     );
     defer _ = c.sqlite3_finalize(stmt);
-    try db.bind(stmt, .{ pattern.items, std.math.cast(i64, scored_bytes) orelse std.math.maxInt(i64) });
+    try db.bind(stmt, .{std.math.cast(i64, scored_bytes) orelse std.math.maxInt(i64)});
     var ids: std.ArrayList(ClipId) = .empty;
-    while (try db.nextRow(stmt)) try ids.append(arena, .of(c.sqlite3_column_int64(stmt, 0)));
+    var scratch: std.ArrayList(u8) = .empty;
+    while (try db.nextRow(stmt)) {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
+        const text = columnText(stmt, 1);
+        const needed = fold.foldedLen(text);
+        try scratch.resize(arena, needed);
+        const folded_text = fold.foldInto(scratch.items, text);
+        if (matchesFolded(folded_text, folded_needle, trimmed_needle)) {
+            try ids.append(arena, .of(c.sqlite3_column_int64(stmt, 0)));
+        }
+    }
     return ids.toOwnedSlice(arena);
+}
+
+fn matchesFolded(folded_text: []const u8, folded_needle: []const u8, trimmed_needle: []const u8) bool {
+    if (trimmed_needle.len == 0) return std.mem.find(u8, folded_text, folded_needle) != null;
+    var words = std.mem.tokenizeAny(u8, trimmed_needle, " \t\r\n");
+    while (words.next()) |word| {
+        if (std.mem.find(u8, folded_text, word) == null) return false;
+    }
+    return true;
 }
 
 /// All of entry `id`, in `arena`; null when it is gone.
@@ -1098,4 +1140,29 @@ fn expectNotOnDisk(test_dir: *const os.TestDir, text: []const u8) !void {
         try os.readUpTo(std.testing.allocator, fd, &bytes, 64 << 20);
         try std.testing.expect(std.mem.find(u8, bytes.items, text) == null);
     }
+}
+
+test "trimClips and folded cancelable clipsContaining (MYP-740, 741, 775)" {
+    var db = try Db.open(Db.in_memory);
+    defer db.close();
+    try db.addClip("older", 1, Db.clip_entries_max);
+    try db.addClip("newer", 2, Db.clip_entries_max);
+    try db.trimClips(1);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const kept = try db.recentClips(arena.allocator(), 10);
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("newer", kept[0].head);
+
+    const long_prefix = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    try db.addClip(long_prefix ++ " ACCIÓN Ñandú café Über", 10, 10);
+    for ([_][]const u8{ "accion", "acción", "nandu", "ñandú", "cafe", "uber", "accion uber" }) |q| {
+        const hits = try db.clipsContaining(arena.allocator(), q, 32);
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+    }
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(
+        error.Canceled,
+        db.clipsContainingCancelable(arena.allocator(), "accion", 32, &cancel),
+    );
 }

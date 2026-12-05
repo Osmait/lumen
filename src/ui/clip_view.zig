@@ -309,6 +309,13 @@ fn ask(
     return true;
 }
 
+/// Cancels any in-flight clipboard search worker query (e.g. before deleting
+/// or clearing entries so the WAL checkpoint never blocks on a worker read,
+/// MYP-740).
+pub fn cancelSearch(ui: *Ui) void {
+    stopAsking(&ui.clip);
+}
+
 fn stopAsking(state: *State) void {
     if (!state.query.pending) return;
     state.query.drop();
@@ -364,12 +371,34 @@ fn clipsContainingSorted(
         log.warn("clipboard search past each entry's head: {t}", .{err});
         return null;
     };
+    sortClipIds(ids);
+    return ids;
+}
+
+fn clipsContainingSortedCancelable(
+    db: *Db,
+    arena: std.mem.Allocator,
+    query_text: []const u8,
+    scored_bytes: usize,
+    cancel: *const ClipFilter.Cancel,
+) error{Canceled}!?[]Db.ClipId {
+    const ids = db.clipsContainingCancelable(arena, query_text, scored_bytes, cancel) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {
+            log.warn("clipboard search past each entry's head: {t}", .{err});
+            return null;
+        },
+    };
+    sortClipIds(ids);
+    return ids;
+}
+
+fn sortClipIds(ids: []Db.ClipId) void {
     std.mem.sort(Db.ClipId, ids, {}, struct {
         fn lessThan(_: void, x: Db.ClipId, y: Db.ClipId) bool {
             return ClipFilter.orderClipId(x, y) == .lt;
         }
     }.lessThan);
-    return ids;
 }
 
 /// The worker's own read-only connection to the database, for the entries
@@ -412,7 +441,9 @@ const PastHeadsReader = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) ?[]Db.ClipId {
+        cancel: *const ClipFilter.Cancel,
+    ) error{Canceled}!?[]Db.ClipId {
+        if (cancel.load(.acquire)) return error.Canceled;
         const reader: *PastHeadsReader = @ptrCast(@alignCast(context));
         if (reader.db == null) {
             const now_ns = os.monotonicNs();
@@ -423,7 +454,7 @@ const PastHeadsReader = struct {
                 return null;
             };
         }
-        return clipsContainingSorted(&reader.db.?, arena, query_text, scored_bytes);
+        return clipsContainingSortedCancelable(&reader.db.?, arena, query_text, scored_bytes, cancel);
     }
 };
 
@@ -441,7 +472,8 @@ test "the worker's own connection finds entries past their heads (MYP-727)" {
     const early_heads = early.pastHeads();
     var early_arena: std.heap.ArenaAllocator = .init(gpa);
     defer early_arena.deinit();
-    const nothing = early_heads.find_fn(early_heads.context, early_arena.allocator(), "q", 2000);
+    var early_cancel: ClipFilter.Cancel = .init(false);
+    const nothing = try early_heads.find_fn(early_heads.context, early_arena.allocator(), "q", 2000, &early_cancel);
     try std.testing.expect(nothing == null);
     try std.testing.expect(early.db == null and early.retry_ns > os.monotonicNs());
 
@@ -462,12 +494,12 @@ test "the worker's own connection finds entries past their heads (MYP-727)" {
     const reader = try PastHeadsReader.create(gpa, db.filename().?);
     defer reader.destroy(gpa);
     const past_heads = reader.pastHeads();
-    const found = past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max).?;
+    const found = (try past_heads.find_fn(past_heads.context, arena, "QUOKKA", detail_bytes_max, &early_cancel)).?;
     try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found);
-    try std.testing.expectEqual(0, past_heads.find_fn(past_heads.context, arena, "x", 2000).?.len);
+    try std.testing.expectEqual(0, (try past_heads.find_fn(past_heads.context, arena, "x", 2000, &early_cancel)).?.len);
     // Once the wait is over, the failed one opens and finds it too.
     early.retry_ns = 0;
-    const late = early_heads.find_fn(early_heads.context, arena, "quokka", detail_bytes_max);
+    const late = try early_heads.find_fn(early_heads.context, arena, "quokka", detail_bytes_max, &early_cancel);
     const found_late = late.?;
     try std.testing.expectEqualSlices(Db.ClipId, &.{clips[1].id}, found_late);
 
