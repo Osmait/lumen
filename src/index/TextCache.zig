@@ -51,7 +51,19 @@ pub fn init(gpa: std.mem.Allocator, cache_dir: []const u8) std.mem.Allocator.Err
     };
     // Older versions made it 0755.
     sys.makePrivate(directory);
+    writeCacheDirTag(directory);
     return .{ .directory = directory };
+}
+
+const cachedir_tag = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by Lumen text cache.\n";
+
+/// Marks the text cache folder with CACHEDIR.TAG so file-index scans skip it
+/// and extraction temp writes do not churn the name index delta (MYP-756).
+fn writeCacheDirTag(directory: []const u8) void {
+    var tag_buf: paths.Buffer = undefined;
+    const tag_path = std.mem.printSentinel(&tag_buf, "{s}/CACHEDIR.TAG", .{directory}, 0) catch return;
+    if (sys.exists(tag_path)) return;
+    sys.writeFileAtomic(tag_path, cachedir_tag) catch {};
 }
 
 /// Creates the folder again, private, if it is gone: a cleaner that empties

@@ -90,6 +90,8 @@ kids: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
 by_name: NameMap = .empty,
 /// Persistent engine over `store` (see `Live.engine_base`).
 engine: search.Engine = .empty,
+/// Live (non-tombstoned, non-scaffolding) entries currently in `builder`.
+live_count: u32 = 0,
 
 /// What a tombstone walk did. Out of memory, part of a subtree may stay
 /// searchable under dead paths: `complete` is false, and the caller asks
@@ -128,6 +130,11 @@ pub fn deinit(delta: *Delta, gpa: std.mem.Allocator) void {
 /// Entries pushed since the delta started, tombstoned ones included.
 pub fn len(delta: *const Delta) u32 {
     return delta.builder.len();
+}
+
+/// Live (non-tombstoned, non-scaffolding) entries currently in the delta.
+pub fn liveCount(delta: *const Delta) u32 {
+    return delta.live_count;
 }
 
 /// Whether delta entry `id` exists and is not tombstoned. Scaffolding
@@ -175,6 +182,7 @@ pub fn push(
     const id = try delta.builder.push(gpa, name, parent, entry_flags, depth);
     kids.value_ptr.appendAssumeCapacity(id);
     delta.by_name.putAssumeCapacityContext(id, {}, map_ctx);
+    delta.live_count += 1;
     return id;
 }
 
@@ -268,6 +276,7 @@ pub fn tombstoneTree(delta: *Delta, gpa: std.mem.Allocator, root_id: u32) Tombst
         );
         builder.tombstone(id);
         if (id < delta.store.len()) delta.store.tombstone(id);
+        delta.live_count -= 1;
         tombstoned.count += 1;
     }
     return tombstoned;

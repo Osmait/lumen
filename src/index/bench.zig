@@ -62,7 +62,10 @@ pub fn main(init: std.process.Init) !void {
 
 /// Scans `root` and prints how long it took and what it found.
 fn scanRoot(gpa: std.mem.Allocator, pool: *index.Pool, root: []const u8) !Store {
-    const config: index.scan.Config = .{ .roots = &.{root} };
+    // Avoid entering slow/network/FUSE/autofs mounts just like Service (MYP-757).
+    const not_opened = try sys.slowPathsUnder(gpa, root);
+    defer sys.freeList(gpa, not_opened);
+    const config: index.scan.Config = .{ .roots = &.{root}, .not_opened = not_opened };
     var stats: index.scan.Stats = .{};
     const store = try index.scan.scan(gpa, pool, &config, null, &stats);
     const scan_ms = ms(stats.elapsed_ns);

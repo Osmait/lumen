@@ -327,53 +327,7 @@ fn rereadMountsLocked(service: *Service, changed: []const []const u8) void {
 /// but the root (never opened, so never seen). Mounts stacked or nested on
 /// a share then come and go without a change; the root keeps its id, as it
 /// is opened whatever it is. Free with `sys.freeMounts`.
-fn effectiveMounts(
-    gpa: std.mem.Allocator,
-    root: []const u8,
-    mounts: []const sys.Mount,
-) std.mem.Allocator.Error![]sys.Mount {
-    const root_clean = std.mem.trimEnd(u8, root, "/");
-    // Path to whether it is slow, and the id of the mount on top.
-    const Point = struct { slow: bool, id: u32 };
-    var by_path: std.StringHashMapUnmanaged(Point) = .empty;
-    defer by_path.deinit(gpa);
-    try by_path.ensureTotalCapacity(gpa, @intCast(mounts.len));
-    for (mounts) |mount| {
-        const entry = by_path.getOrPutAssumeCapacity(mount.path);
-        const slow_before = entry.found_existing and entry.value_ptr.slow;
-        entry.value_ptr.* = .{ .slow = slow_before or mount.slow, .id = mount.id };
-    }
-    var kept: std.ArrayList(sys.Mount) = .empty;
-    errdefer {
-        for (kept.items) |mount| gpa.free(mount.path);
-        kept.deinit(gpa);
-    }
-    var entries = by_path.iterator();
-    next_mount: while (entries.next()) |entry| {
-        const path = entry.key_ptr.*;
-        var end = path.len;
-        while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
-            end = slash;
-            const above = if (slash == 0) "/" else path[0..slash];
-            if (std.mem.eql(u8, std.mem.trimEnd(u8, above, "/"), root_clean)) break;
-            if (by_path.get(above)) |point| if (point.slow) continue :next_mount;
-        }
-        try kept.ensureUnusedCapacity(gpa, 1);
-        const path_copy = try gpa.dupe(u8, path);
-        const point = entry.value_ptr.*;
-        // Which file system is on top of a share does not matter: it is
-        // never opened. The root is, slow or not.
-        const is_root = std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root_clean);
-        const id = if (point.slow and !is_root) 0 else point.id;
-        kept.appendAssumeCapacity(.{ .path = path_copy, .slow = point.slow, .id = id });
-    }
-    std.mem.sort(sys.Mount, kept.items, {}, mountBefore);
-    return kept.toOwnedSlice(gpa);
-}
-
-fn mountBefore(_: void, a: sys.Mount, b: sys.Mount) bool {
-    return std.mem.order(u8, a.path, b.path) == .lt;
-}
+const effectiveMounts = sys.effectiveMounts;
 
 /// The mount points whose folder must be read again going from `old` to
 /// `new` (both `effectiveMounts`): those that came, went, changed kind or,
@@ -688,6 +642,7 @@ fn concernsContent(service: *Service, change: Watcher.Change) bool {
                 return true;
             return !service.underHidden(directory);
         },
+        .unmounted => return false,
         .overflow => return true,
     };
     if (name.len > 0 and name[0] == '.' and !isIgnoreFile(name)) return false;
@@ -799,6 +754,7 @@ fn rescan(service: *Service) void {
 fn applyEvents(service: *Service, arena: std.mem.Allocator) bool {
     var scans: Live.Scans = .empty;
     var entries_max: usize = 0;
+    var saw_unmount = false;
     {
         service.lock.lockUncancelable(service.io);
         defer service.lock.unlock(service.io);
@@ -811,6 +767,11 @@ fn applyEvents(service: *Service, arena: std.mem.Allocator) bool {
         };
         var bumped_names = false;
         for (changes.items) |change| {
+            if (change == .unmounted) {
+                saw_unmount = true;
+                if (service.mountinfo_fd == null) service.live.pending_resync = true;
+                continue;
+            }
             if (!service.concernsContent(change)) continue;
             if (change == .modified and !isIgnoreFile(change.modified.name)) {
                 service.recordModifiedLocked(change.modified.parent, change.modified.name);
@@ -825,9 +786,17 @@ fn applyEvents(service: *Service, arena: std.mem.Allocator) bool {
             log.warn("applying file events: {t}", .{err});
             service.live.pending_resync = true;
         };
-        if (!service.live.scansPending()) return service.rescanDue();
-        scans = service.live.takeScans();
-        entries_max = service.live.limits.delta_entries_max;
+        if (!service.live.scansPending()) {
+            const due = service.rescanDue();
+            if (!saw_unmount or service.mountinfo_fd == null) return due;
+        } else {
+            scans = service.live.takeScans();
+            entries_max = service.live.limits.delta_entries_max;
+        }
+    }
+    if (saw_unmount and service.mountinfo_fd != null) {
+        // Reread only the unmounted folder(s) instead of a full rescan (MYP-736).
+        service.refreshMounts(.reread);
     }
     var round: usize = 0;
     while (round < new_directory_rounds_max) : (round += 1) {
@@ -903,7 +872,7 @@ fn rescanDue(service: *const Service) bool {
 fn retryWaitMs(service: *Service) i32 {
     service.lock.lockSharedUncancelable(service.io);
     defer service.lock.unlockShared(service.io);
-    if (service.live.retry_dirs.len == 0) {
+    if (service.live.retry_dirs.len == 0 and service.live.unwatched() == 0) {
         service.retry_backoff_ns = 0;
         service.next_retry_ns = 0;
         return -1;
@@ -976,7 +945,9 @@ fn probeRetryDirs(service: *Service, scratch: std.mem.Allocator) bool {
         service.advanceRetryBackoffLocked();
         return false;
     }
-    if (copy_list.items.len == 0) return false;
+    if (copy_list.items.len == 0) {
+        return service.probeWatchLimitRecovery();
+    }
     var path_buf: paths.Buffer = undefined;
     var still_locked: std.ArrayList([]u8) = .empty;
     defer still_locked.deinit(scratch);
@@ -1008,13 +979,39 @@ fn probeRetryDirs(service: *Service, scratch: std.mem.Allocator) bool {
             service.live.retry_dirs = kept;
         } else |_| {}
     }
-    if (service.live.retry_dirs.len == 0) {
+    if (service.live.retry_dirs.len == 0 and service.live.unwatched() == 0) {
         service.retry_backoff_ns = 0;
         service.next_retry_ns = 0;
     } else {
         service.advanceRetryBackoffLocked();
     }
     return false;
+}
+
+/// When directories went unwatched due to inotify's watch limit (`ENOSPC`),
+/// probes whether a fresh watch can now be created so a rescan can re-watch
+/// them and restore `nameChanges()` (MYP-764).
+fn probeWatchLimitRecovery(service: *Service) bool {
+    service.lock.lockSharedUncancelable(service.io);
+    const has_unwatched = service.live.unwatched() > 0;
+    service.lock.unlockShared(service.io);
+    if (!has_unwatched) return false;
+
+    const probe_fd_res = std.os.linux.inotify_init1(std.os.linux.IN.NONBLOCK | std.os.linux.IN.CLOEXEC);
+    var recovered = false;
+    if (std.os.linux.errno(probe_fd_res) == .SUCCESS) {
+        const probe_fd: i32 = @intCast(probe_fd_res);
+        defer sys.close(probe_fd);
+        var root_buf: paths.Buffer = undefined;
+        if (std.mem.printSentinel(&root_buf, "{s}", .{service.roots[0]}, 0)) |root_z| {
+            const wd = std.os.linux.inotify_add_watch(probe_fd, root_z.ptr, std.os.linux.IN.DELETE_SELF);
+            if (std.os.linux.errno(wd) == .SUCCESS) recovered = true;
+        } else |_| {}
+    }
+    service.lock.lockUncancelable(service.io);
+    defer service.lock.unlock(service.io);
+    service.advanceRetryBackoffLocked();
+    return recovered;
 }
 
 /// Maps the index the last run saved in place of the empty one `init` left.

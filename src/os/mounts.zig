@@ -281,6 +281,68 @@ pub fn freeList(gpa: std.mem.Allocator, list: []const []u8) void {
     gpa.free(list);
 }
 
+/// Mount points at or below `root` that decide what an index holds, sorted by
+/// path: one entry per mount point, using the top-most (last) mount stacked on
+/// that point — matching `onSlow` and `mountsForLinks` (MYP-737) — and none
+/// below a slow mount other than `root` itself. Free with `freeMounts`.
+pub fn effectiveMounts(
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    mounts: []const Mount,
+) std.mem.Allocator.Error![]Mount {
+    const root_clean = std.mem.trimEnd(u8, root, "/");
+    const Point = struct { slow: bool, id: u32 };
+    var by_path: std.StringHashMapUnmanaged(Point) = .empty;
+    defer by_path.deinit(gpa);
+    try by_path.ensureTotalCapacity(gpa, @intCast(mounts.len));
+    for (mounts) |mount| {
+        const entry = by_path.getOrPutAssumeCapacity(mount.path);
+        entry.value_ptr.* = .{ .slow = mount.slow, .id = mount.id };
+    }
+    var kept: std.ArrayList(Mount) = .empty;
+    errdefer {
+        for (kept.items) |mount| gpa.free(mount.path);
+        kept.deinit(gpa);
+    }
+    var entries = by_path.iterator();
+    next_mount: while (entries.next()) |entry| {
+        const path = entry.key_ptr.*;
+        var end = path.len;
+        while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
+            end = slash;
+            const above = if (slash == 0) "/" else path[0..slash];
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, above, "/"), root_clean)) break;
+            if (by_path.get(above)) |point| if (point.slow) continue :next_mount;
+        }
+        try kept.ensureUnusedCapacity(gpa, 1);
+        const path_copy = try gpa.dupe(u8, path);
+        const point = entry.value_ptr.*;
+        const is_root = std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root_clean);
+        const id = if (point.slow and !is_root) 0 else point.id;
+        kept.appendAssumeCapacity(.{ .path = path_copy, .slow = point.slow, .id = id });
+    }
+    std.mem.sort(Mount, kept.items, {}, struct {
+        fn lessThan(_: void, a: Mount, b: Mount) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.lessThan);
+    return kept.toOwnedSlice(gpa);
+}
+
+/// Slow mount paths under `root` (for `scan.Config.not_opened`, MYP-757).
+/// Free with `freeList`.
+pub fn slowPathsUnder(gpa: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![][]u8 {
+    var resolved_buf: [linux.PATH_MAX]u8 = undefined;
+    const resolved = resolvePath(root, &resolved_buf) orelse root;
+    const mountinfo = try readMountinfo(gpa);
+    defer gpa.free(mountinfo);
+    const under_root = try mountsIn(gpa, mountinfo, resolved);
+    defer freeMounts(gpa, under_root);
+    const effective = try effectiveMounts(gpa, resolved, under_root);
+    defer freeMounts(gpa, effective);
+    return slowPaths(gpa, effective);
+}
+
 /// File systems whose calls may block for as long as a server takes to
 /// answer: network ones, FUSE (any user program behind it), and autofs
 /// mount points (touching them can trigger a blocking mount).
@@ -504,4 +566,19 @@ test "mounts: a root on a local disk inside a share is clear, the share is not" 
     try std.testing.expect(reachesMount(link, &mounts, home));
     const share_file = try tree.path(&path_buffer, "nas/local/home/share/file.txt");
     try std.testing.expect(reachesMount(share_file, &mounts, home));
+}
+
+test "effectiveMounts and onSlow agree when a local disk is stacked over autofs (MYP-737)" {
+    const gpa = std.testing.allocator;
+    var path_buf = "/home/u/data".*;
+    const raw = [_]Mount{
+        .{ .path = &path_buf, .slow = true, .id = 10 },
+        .{ .path = &path_buf, .slow = false, .id = 11 },
+    };
+    const eff = try effectiveMounts(gpa, "/home/u", &raw);
+    defer freeMounts(gpa, eff);
+    try std.testing.expectEqual(@as(usize, 1), eff.len);
+    try std.testing.expect(!eff[0].slow);
+    try std.testing.expectEqual(@as(u32, 11), eff[0].id);
+    try std.testing.expectEqual(eff[0].slow, onSlow("/home/u/data", &raw));
 }
