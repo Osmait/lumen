@@ -178,10 +178,16 @@ fn writeSpans(writer: *std.Io.Writer, line: []const u8, depth: u8) Error!void {
             index + 1 < line.len and line[index + 1] == '*')
         {
             if (closing(line, index + 2, &bold)) |end| {
+                // `**bold *italic***`: when closing on a `***` run and the
+                // inner text opens a single `*`, let the first `*` close the
+                // inner italic span and the last `**` close bold (MYP-773).
+                const shared_triple = end + 2 < line.len and line[end + 2] == '*' and
+                    hasUnclosedSingleStar(line[index + 2 .. end]);
+                const inner_end = if (shared_triple) end + 1 else end;
                 try writer.writeAll("<b>");
-                try writeSpans(writer, line[index + 2 .. end], depth + 1);
+                try writeSpans(writer, line[index + 2 .. inner_end], depth + 1);
                 try writer.writeAll("</b>");
-                index = end + 2;
+                index = if (shared_triple) end + 3 else end + 2;
                 continue;
             }
         } else if (depth < span_depth_max and (char == '*' or char == '_')) {
@@ -192,6 +198,19 @@ fn writeSpans(writer: *std.Io.Writer, line: []const u8, depth: u8) Error!void {
             const skip_underscore = char == '_' and (after_word_char or adjacent_underscore);
             const finder = if (char == '*') &star else &underscore;
             const end_maybe = if (skip_underscore) null else closing(line, index + 1, finder);
+            // `*italic **bold***`: allow the final `*` of a `***` run to close
+            // an outer italic span when the inner text opens `**` (MYP-773).
+            const triple_maybe = if (char == '*') closing(line, index + 1, &triple_star) else null;
+            if (triple_maybe) |triple_end| {
+                const triple_first = end_maybe == null or triple_end < end_maybe.?;
+                if (triple_first and hasDoubleStar(line[index + 1 .. triple_end])) {
+                    try writer.writeAll("<i>");
+                    try writeSpans(writer, line[index + 1 .. triple_end + 2], depth + 1);
+                    try writer.writeAll("</i>");
+                    index = triple_end + 3;
+                    continue;
+                }
+            }
             if (end_maybe) |end| {
                 try writer.writeAll("<i>");
                 try writeSpans(writer, line[index + 1 .. end], depth + 1);
@@ -224,6 +243,58 @@ fn closing(line: []const u8, from: usize, marker: *Finder) ?usize {
     if (from >= line.len) return null;
     if (line[from] == ' ') return null;
     return marker.next(line, from + 1);
+}
+
+/// True if `slice` has an odd number of isolated `*` markers (an unclosed
+/// italic opener before a shared `***` closing run, MYP-773).
+fn hasUnclosedSingleStar(slice: []const u8) bool {
+    var open = false;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (slice[i] == '`') {
+            i = (std.mem.findScalarPos(u8, slice, i + 1, '`') orelse return open) + 1;
+            continue;
+        }
+        if (slice[i] == '*') {
+            var end = i;
+            while (end < slice.len and slice[end] == '*') end += 1;
+            if (end - i == 1) {
+                if (!open) {
+                    if (end < slice.len and slice[end] != ' ') open = true;
+                } else if (i > 0 and slice[i - 1] != ' ') {
+                    open = false;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    return open;
+}
+
+/// True if `slice` contains an unclosed `**` opener outside inline code
+/// (before a shared `***` closing run, MYP-773).
+fn hasDoubleStar(slice: []const u8) bool {
+    var open = false;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (slice[i] == '`') {
+            i = (std.mem.findScalarPos(u8, slice, i + 1, '`') orelse return open) + 1;
+            continue;
+        }
+        if (slice[i] == '*' and i + 1 < slice.len and slice[i + 1] == '*') {
+            if (!open) {
+                if (i + 2 < slice.len and slice[i + 2] != ' ') open = true;
+            } else if (i > 0 and slice[i - 1] != ' ') {
+                open = false;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return open;
 }
 
 /// Searches one line for `marker` from positions that only grow (the line
@@ -420,6 +491,10 @@ test "inline spans" {
     try expectMarkup("`<b>` is & stays", "<tt>&lt;b&gt;</tt> is &amp; stays");
     try expectMarkup("***bold italic***", "<b><i>bold italic</i></b>");
     try expectMarkup("*a **b** c*", "<i>a <b>b</b> c</i>");
+    try expectMarkup("**bold *italic***", "<b>bold <i>italic</i></b>");
+    try expectMarkup("*italic **bold***", "<i>italic <b>bold</b></i>");
+    try expectMarkup("**bold***", "<b>bold</b>*");
+    try expectMarkup("*italic***", "*italic***");
     try expectMarkup(
         "[Zig](https://en.wikipedia.org/wiki/Zig_(programming_language))",
         "<a href=\"https://en.wikipedia.org/wiki/Zig_(programming_language)\">Zig</a>",

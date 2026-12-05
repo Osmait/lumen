@@ -45,8 +45,9 @@ const Score = struct {
     const fuzzy_first_penalty_max = 50;
 
     /// A later field (keywords, subtitle) costs this much per position, so
-    /// a title hit wins.
-    const field_rank_penalty = 150;
+    /// any title substring hit beats a keywords/subtitle hit (MYP-761: max
+    /// intra-field substring spread is prefix + whole + position = 1000).
+    const field_rank_penalty = 1100;
 
     /// The lowest score a substring match can get.
     const substring_floor = substring_base - substring_position_penalty_max;
@@ -193,30 +194,33 @@ const Known = struct {
 /// says whether a word starts at `text[k]` (`Cased` or `Known`).
 inline fn scoreFolded(query: []const u8, text: []const u8, starts: anytype) i32 {
     assert(query.len > 0);
-    if (query.len > text.len) return no_match;
 
     // A plain substring is the strongest signal (see
     // `substring_outranks_fuzzy_chars_max`), and a prefix more so. An
     // earlier mid-word hit must not hide a word-start hit, but none after
     // the first word-start hit beats it (each is further from the start):
     // the occurrences are scored up to that one.
-    if (std.mem.find(u8, text, query)) |first_start| {
-        var result = scoreSubstring(text, starts, query.len, first_start);
-        var substring_start = first_start;
-        while (substring_start > 0 and !starts.at(text, substring_start)) {
-            substring_start = std.mem.findPos(u8, text, substring_start + 1, query) orelse break;
-            result = @max(result, scoreSubstring(text, starts, query.len, substring_start));
+    if (query.len <= text.len) {
+        if (std.mem.find(u8, text, query)) |first_start| {
+            var result = scoreSubstring(text, starts, query.len, first_start);
+            var substring_start = first_start;
+            while (substring_start > 0 and !starts.at(text, substring_start)) {
+                substring_start = std.mem.findPos(u8, text, substring_start + 1, query) orelse break;
+                result = @max(result, scoreSubstring(text, starts, query.len, substring_start));
+            }
+            assert(result >= Score.substring_floor);
+            return result;
         }
-        assert(result >= Score.substring_floor);
-        return result;
     }
     if (query.len > fuzzy_query_chars_max) return no_match;
+    const trimmed = std.mem.trim(u8, query, " ");
+    if (trimmed.len == 0) return no_match;
     // Most texts do not even hold the letters in order: one pass says so,
     // before `scoreFuzzy`'s 24 KB frame is set up.
-    if (!isSubsequence(query, text)) return no_match;
-    const result = scoreFuzzy(text, starts, query);
+    if (!isSubsequence(trimmed, text)) return no_match;
+    const result = scoreFuzzy(text, starts, trimmed);
     if (result != no_match) {
-        const letters: i32 = @intCast(query.len);
+        const letters: i32 = @intCast(trimmed.len);
         assert(result <= letters * Score.fuzzy_letter_max);
     }
     return result;
@@ -273,8 +277,17 @@ noinline fn scoreFuzzy(text: []const u8, starts: anytype, query: []const u8) i32
         previous.append(k, Score.fuzzy_letter + Score.fuzzy_boundary_bonus - first_penalty);
     }
     if (previous.len == 0) return no_match;
+    // Spaces in `query` act as word-boundary jumps rather than literal
+    // characters so multi-word prefix queries ("sys mon" -> "System Monitor",
+    // "lib wri" -> "LibreOffice Writer") match across word boundaries (MYP-762).
+    var require_boundary = false;
     for (query[1..]) |letter| {
-        rowFrom(text, starts, letter, previous, current);
+        if (letter == ' ') {
+            require_boundary = true;
+            continue;
+        }
+        rowFrom(text, starts, letter, require_boundary, previous, current);
+        require_boundary = false;
         // No place for this letter: none for the ones after it either.
         if (current.len == 0) return no_match;
         std.mem.swap(*Row, &previous, &current);
@@ -312,6 +325,7 @@ inline fn rowFrom(
     text: []const u8,
     starts: anytype,
     letter: u8,
+    require_boundary: bool,
     previous: *const Row,
     current: *Row,
 ) void {
@@ -331,14 +345,16 @@ inline fn rowFrom(
             far_end += 1;
         }
         const boundary = starts.at(text, k);
+        if (require_boundary and !boundary) continue;
         var best: i32 = unreached;
         if (boundary and far_best != unreached) best = far_best - gap_max;
         // The places reached less than `gap_max` before: right before is a
-        // run, 2 to gap_max - 1 before a gap, taken only at a word start.
+        // run (unless a space required a new word), 2 to gap_max - 1 before a
+        // gap, taken only at a word start.
         var near = far_end;
         while (near < previous.len and previous.places[near] < k) : (near += 1) {
             const distance = k - previous.places[near];
-            if (distance == 1) {
+            if (distance == 1 and !require_boundary) {
                 best = @max(best, previous.scores[near] + Score.fuzzy_run_bonus);
             } else if (boundary) {
                 best = @max(best, previous.scores[near] - @as(i32, @intCast(distance)));
@@ -350,13 +366,14 @@ inline fn rowFrom(
     }
 }
 
-/// Whether the letters of `query` appear in `text` in order. One search
-/// per letter: a loop over the text advancing the query on each match was
-/// compiled branch-free, every byte waiting on the previous comparison, and
-/// made a launcher list that matches nothing 25% slower (MYP-188).
+/// Whether the non-space letters of `query` appear in `text` in order. One
+/// search per letter: a loop over the text advancing the query on each match
+/// was compiled branch-free, every byte waiting on the previous comparison,
+/// and made a launcher list that matches nothing 25% slower (MYP-188).
 fn isSubsequence(query: []const u8, text: []const u8) bool {
     var position: usize = 0;
     for (query) |letter| {
+        if (letter == ' ') continue;
         const found = std.mem.findScalarPos(u8, text, position, letter) orelse return false;
         position = found + 1;
     }
@@ -399,6 +416,19 @@ test "word starts and runs" {
     try std.testing.expect(score("vsc", "Visual Studio Code") > 0);
     try std.testing.expectEqual(no_match, score("xff", "Firefox"));
     try std.testing.expectEqual(no_match, score("left", "File Manager"));
+    // MYP-762: multi-word prefix queries match across word boundaries.
+    try std.testing.expect(score("sys mon", "System Monitor") > 0);
+    try std.testing.expect(score("lib wri", "LibreOffice Writer") > 0);
+    try std.testing.expect(score("goo chr", "Google Chrome") > 0);
+    try std.testing.expect(score("vs code", "Visual Studio Code") > 0);
+    try std.testing.expect(score("gno term", "GNOME Terminal") > 0);
+    try std.testing.expect(score("  sys   mon  ", "System Monitor") > 0);
+    try std.testing.expectEqual(no_match, score("fire fox", "Firefox"));
+    try std.testing.expectEqual(no_match, score("   ", "Firefox"));
+    // MYP-761: title substring match beats keywords/subtitle prefix match.
+    const toggle_mute = scoreFields("mute", &.{ "Toggle Mute", "audio sound", "System" });
+    const toggle_mic = scoreFields("mute", &.{ "Toggle Microphone", "mute mic input", "System" });
+    try std.testing.expect(toggle_mute > toggle_mic);
 }
 
 test "any ASCII symbol starts a word (MYP-550)" {
