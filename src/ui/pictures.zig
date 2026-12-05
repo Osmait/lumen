@@ -112,10 +112,10 @@ pub fn decodeImage(
     return stored.applyEmbeddedOrientation();
 }
 
-/// The size to decode `data` at again when it was decoded at `size` for a
-/// box turned by its EXIF and the decoder turns nothing (`decoder_turns`
-/// false: gdk-pixbuf's own PNG and WebP loaders, without glycin): shown as
-/// stored, it is decoded for the box as it is. Null when what was decoded
+/// The size to decode `data` at again when our pre-decode `turn` disagrees
+/// with `decoder_turns` (both directions, MYP-742: e.g. gdk-pixbuf without
+/// glycin ignoring EXIF, or glycin applying an APP1 EXIF marker after SOF
+/// that `image_size.quarterTurn` stopped before). Null when what was decoded
 /// will do, the same size included.
 fn sizeUnturned(
     data: []const u8,
@@ -125,10 +125,11 @@ fn sizeUnturned(
     size: [2]c_int,
     decoder_turns: bool,
 ) ?[2]c_int {
-    if (turn != .after_scaling or decoder_turns) return null;
-    const unturned_size = decodeSizeTurned(data, box, limits, .none) orelse return null;
-    if (std.mem.eql(c_int, &unturned_size, &size)) return null;
-    return unturned_size;
+    const actual_turn: image_size.Turn = if (decoder_turns) .after_scaling else .none;
+    if (turn == actual_turn) return null;
+    const corrected = decodeSizeTurned(data, box, limits, actual_turn) orelse return null;
+    if (std.mem.eql(c_int, &corrected, &size)) return null;
+    return corrected;
 }
 
 /// `data` decoded at `size` (its aspect kept), as stored.

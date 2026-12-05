@@ -221,7 +221,14 @@ fn addLine(session: *Session, raw: []const u8) void {
                     // name: drawn as text, so made valid UTF-8.
                     const is_character = value.len > 0 and value[0] >= 0x80;
                     if (is_character) {
-                        line.icon = .{ .emoji = labels.displayText(arena, value) };
+                        // Cap non-ASCII dmenu icon text just like extension
+                        // emojis so a long string cannot widen the window (MYP-752).
+                        const emoji_bytes_max = 32;
+                        const capped = if (value.len > emoji_bytes_max)
+                            value[0..emoji_bytes_max]
+                        else
+                            value;
+                        line.icon = .{ .emoji = labels.displayText(arena, capped) };
                     } else {
                         const name = arena.dupeSentinel(u8, value, 0) catch continue;
                         line.icon = .byName(name);

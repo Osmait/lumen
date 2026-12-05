@@ -292,6 +292,7 @@ fn startupCallback(gtk_app: *gtk.Application, start: *Start) void {
         // current selection as it starts: started here, it was stored with
         // the file's values alone (MYP-568).
         if (ui.ext_host == null and ui.settings.clipboard) startClipboardWatcher();
+        if (ui.ext_host == null) ui.db.trimClips(ui.settings.clipboard_keep) catch {};
     } else {
         // Tests feed the clipboard store directly (`--clip-store`).
         _ = glib.loop.addTimeoutSecondsVoid(test_instance_lifetime_s, testWatchdogCallback);
@@ -844,6 +845,11 @@ fn settingsChangedCallback() void {
     // Until init.lua's settings arrive, the file's are not the ones in
     // effect: the first registry calls here again (MYP-568).
     if (effectiveSettingsPending(ui)) return;
+    // Enforce clipboard_keep when settings load or change (also covers running
+    // without a socket where --clip-store writes with clip_entries_max, MYP-775).
+    ui.db.trimClips(ui.settings.clipboard_keep) catch |err| {
+        log.warn("clipboard trim: {t}", .{err});
+    };
     const watcher = &daemon.clipboard_watcher;
     if (ui.settings.clipboard) {
         if (!watcher.running()) {

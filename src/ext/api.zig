@@ -769,6 +769,11 @@ fn layout(L: *lua.State) lua.Error!c_int {
         lua.pop(L, 1);
     }
     load.layout = layout_new;
+    if (std.mem.eql(u8, extensionOf(L).id, Host.config_extension_id)) {
+        if (layout_new.width != null) load.user_layout.width = layout_new.width;
+        if (layout_new.height != null) load.user_layout.height = layout_new.height;
+        if (layout_new.position != null) load.user_layout.position = layout_new.position;
+    }
     load.has_layout = true;
     return 0;
 }

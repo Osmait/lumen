@@ -143,20 +143,50 @@ pub fn applyOverrides(ui: *Ui) void {
     for (registry.settings) |override| _ = ui.settings.set(override.key, override.value);
 }
 
-/// Set by init.lua: Settings shows it but cannot change it.
-pub fn overridden(ui: *const Ui, key: []const u8) bool {
-    // lumen.layout's pixels and place win over these.
+/// Where a fixed setting comes from (MYP-778): user's `init.lua` vs the active
+/// style's `lumen.layout`.
+pub const OverrideSource = enum {
+    none,
+    init_lua,
+    style,
+
+    pub fn notice(source: OverrideSource) [:0]const u8 {
+        return switch (source) {
+            .none => "",
+            .init_lua => "Set in init.lua",
+            .style => "Set by the active style",
+        };
+    }
+};
+
+/// Where `key` is fixed, if anywhere: `init.lua` (`lumen.set` or
+/// `lumen.layout`), else the active style (`lumen.layout`).
+pub fn overrideSource(ui: *const Ui, key: []const u8) OverrideSource {
+    if (ui.ext_registry) |registry| {
+        for (registry.settings) |override| {
+            if (std.mem.eql(u8, override.key, key)) return .init_lua;
+        }
+    }
     if (std.meta.stringToEnum(LayoutSetting, key)) |layout_setting| {
+        const from_user = if (ui.ext_registry) |registry| switch (layout_setting) {
+            .width => registry.user_layout.width != null,
+            .height => registry.user_layout.height != null,
+            .position => registry.user_layout.position != null,
+        } else false;
+        if (from_user) return .init_lua;
         const fixed = switch (layout_setting) {
             .width => ui.layout.width != null,
             .height => ui.layout.height != null,
             .position => ui.layout.position != null,
         };
-        if (fixed) return true;
+        if (fixed) return .style;
     }
-    const registry = ui.ext_registry orelse return false;
-    for (registry.settings) |override| if (std.mem.eql(u8, override.key, key)) return true;
-    return false;
+    return .none;
+}
+
+/// Set by init.lua or the active style: Settings shows it but cannot change it.
+pub fn overridden(ui: *const Ui, key: []const u8) bool {
+    return overrideSource(ui, key) != .none;
 }
 
 /// Glyphs drawn without hinting, for Lumen's process only. GTK's automatic

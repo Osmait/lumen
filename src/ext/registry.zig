@@ -148,6 +148,9 @@ pub const Registry = struct {
     style: StyleName = .{},
     /// `lumen.layout { ... }`: the window's structure.
     layout: layout_mod.Layout = .{},
+    /// Layout fields explicitly set by the user's `init.lua` (not the style,
+    /// MYP-778).
+    user_layout: layout_mod.Layout = .{},
     /// Whether any file called lumen.layout (its size and place then win
     /// over Settings).
     has_layout: bool = false,

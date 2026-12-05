@@ -88,7 +88,8 @@ pub const PastHeads = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) ?[]ClipId,
+        cancel: *const ClipFilter.Cancel,
+    ) error{Canceled}!?[]ClipId,
 };
 
 pub const StartError = std.mem.Allocator.Error || std.Thread.SpawnError;
@@ -262,10 +263,20 @@ fn score(clip_search: *ClipSearch, corpus: *Corpus, taken: Taken, query: []const
         result.err = err;
         return result;
     };
-    // Not stopped by a newer query: it is one statement.
     const beyond: ?[]const ClipId = if (clip_search.past_heads) |past_heads| blk: {
         if (!cutsScoredText(corpus)) break :blk &.{};
-        break :blk past_heads.find_fn(past_heads.context, arena, query, corpus.detail_bytes_max);
+        break :blk past_heads.find_fn(
+            past_heads.context,
+            arena,
+            query,
+            corpus.detail_bytes_max,
+            &clip_search.newer,
+        ) catch |err| switch (err) {
+            error.Canceled => {
+                result.destroy(clip_search.gpa);
+                return null;
+            },
+        };
     } else &.{};
     result.hits = ClipFilter.run(corpus, arena, .{
         .query_text = query,
@@ -362,7 +373,8 @@ const FixedPastHeads = struct {
         arena: std.mem.Allocator,
         query_text: []const u8,
         scored_bytes: usize,
-    ) ?[]ClipId {
+        _: *const ClipFilter.Cancel,
+    ) error{Canceled}!?[]ClipId {
         const fixed: *FixedPastHeads = @ptrCast(@alignCast(context));
         assert(query_text.len > 0 and scored_bytes == ClipFilter.test_detail_bytes_max);
         fixed.thread_id.store(std.Thread.getCurrentId(), .release);

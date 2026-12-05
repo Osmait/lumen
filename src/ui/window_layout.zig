@@ -182,14 +182,14 @@ pub fn build(ui: *Ui) void {
     keys.setPropagationPhase(.capture);
     gtk.signal.onKeyPressed(keys, Ui, ui, onKey);
     gtk.signal.onKeyReleased(keys, Ui, ui, onKeyReleased);
-    gtk.widget(ui.window).addController(keys);
+    gtk.widget(ui.window).addController(keys.asController());
 
     // A click on the clear part of the surface hides the window, like one on
     // the backdrop. Capture phase: it sees every press, and claims none.
     const click = gtk.EventController.newClick();
     click.setPropagationPhase(.capture);
     gtk.signal.onPressed(click, Ui, ui, backdrop.onWindowPressed);
-    gtk.widget(ui.window).addController(click);
+    gtk.widget(ui.window).addController(click.asController());
 }
 
 /// The layer-shell window and the overlay everything goes in.
@@ -231,7 +231,7 @@ fn buildSearchBar(ui: *Ui, column: *gtk.Box) void {
     ui.search_bar.back.setCursorFromName("pointer");
     const back_click = gtk.EventController.newClick();
     gtk.signal.onReleased(back_click, Ui, ui, onBackClicked);
-    ui.search_bar.back.addController(back_click);
+    ui.search_bar.back.addController(back_click.asController());
     gtk.append(search, ui.search_bar.back);
     ui.search_bar.icon = gtk.widget(gtk.imageFromIconName("system-search-symbolic"));
     gtk.addClass(ui.search_bar.icon, "search-icon");
@@ -239,10 +239,14 @@ fn buildSearchBar(ui: *Ui, column: *gtk.Box) void {
     gtk.setVisible(ui.search_bar.icon, false);
     gtk.append(search, ui.search_bar.icon);
     ui.search_bar.prompt = widgets.label("", "prompt");
+    ui.search_bar.prompt.setEllipsize(.end);
+    ui.search_bar.prompt.setMaxWidthChars(24);
     gtk.setValign(ui.search_bar.prompt, .center);
     gtk.setVisible(ui.search_bar.prompt, false);
     gtk.append(search, ui.search_bar.prompt);
     ui.search_bar.scope = widgets.label("", "scope");
+    ui.search_bar.scope.setEllipsize(.end);
+    ui.search_bar.scope.setMaxWidthChars(24);
     gtk.setValign(ui.search_bar.scope, .center);
     gtk.setVisible(ui.search_bar.scope, false);
     gtk.append(search, ui.search_bar.scope);
@@ -314,6 +318,8 @@ fn buildFooter(ui: *Ui, column: *gtk.Box) void {
     ui.footer.title.setEllipsize(.end);
     gtk.append(ui.footer.box, ui.footer.title);
     ui.footer.action = widgets.label("", footer_action_class);
+    ui.footer.action.setEllipsize(.end);
+    ui.footer.action.setMaxWidthChars(24);
     gtk.append(ui.footer.box, ui.footer.action);
     ui.footer.enter = widgets.label(enter_key_text, widgets.css_class.keys);
     gtk.setValign(ui.footer.enter, .center);
@@ -553,7 +559,7 @@ fn onChanged(ui: *Ui) void {
 }
 
 fn onBackClicked(
-    _: *gtk.EventController,
+    _: *gtk.GestureClick,
     _: f64,
     _: f64,
     ui: *Ui,

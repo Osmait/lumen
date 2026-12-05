@@ -547,18 +547,31 @@ pub const Settings = struct {
         }
     }
 
-    /// The app chosen for the file called `name`: its longest extension
-    /// first (".tar.gz" before ".gz"), then as `appFor` does.
-    pub fn appForName(settings: *const Settings, name: []const u8, kind: ?Kind) ?[]const u8 {
+    /// The longest extension key in `open_with` matching `name` (".tar.gz"
+    /// before ".gz"), written lowercase into `buffer`, or null if none is set.
+    pub fn matchedExtensionKey(
+        settings: *const Settings,
+        name: []const u8,
+        buffer: []u8,
+    ) ?[]const u8 {
         // A leading dot starts a hidden name (".bashrc"), not an extension.
         var start: usize = 1;
         while (std.mem.findScalarPos(u8, name, start, '.')) |dot| : (start = dot + 1) {
             const suffix = name[dot..];
             if (suffix.len < 2) break;
-            if (suffix.len > extension_key_bytes_max) continue;
-            var lowercase_buffer: [extension_key_bytes_max]u8 = undefined;
-            const key = std.ascii.lowerString(&lowercase_buffer, suffix);
-            if (settings.open_with.get(key)) |app| return app;
+            if (suffix.len > extension_key_bytes_max or suffix.len > buffer.len) continue;
+            const key = std.ascii.lowerString(buffer[0..suffix.len], suffix);
+            if (settings.open_with.contains(key)) return key;
+        }
+        return null;
+    }
+
+    /// The app chosen for the file called `name`: its longest extension
+    /// first (".tar.gz" before ".gz"), then as `appFor` does.
+    pub fn appForName(settings: *const Settings, name: []const u8, kind: ?Kind) ?[]const u8 {
+        var lowercase_buffer: [extension_key_bytes_max]u8 = undefined;
+        if (settings.matchedExtensionKey(name, &lowercase_buffer)) |key| {
+            return settings.open_with.get(key);
         }
         return settings.appFor("", kind);
     }

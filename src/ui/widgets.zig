@@ -188,12 +188,13 @@ fn fileKey(path: [*:0]const u8, width_px: c_int, height_px: c_int) ?u64 {
     return hash.final();
 }
 
-/// Mounts whose file system can hang a stat or a read (`os.slowMounts`):
-/// a row's icon or a grid picture there is not looked at, as the detail
-/// pane does not preview a file there. Read again once older than
-/// `max_age_ns`, at most once per build. Main thread.
+/// Mounts whose file system can hang a stat or a read (`os.mountsIn` +
+/// `os.reachesMount`, MYP-767): a row's icon or a grid picture there — or a
+/// symlink targeting it — is not stat'ed or decoded, as the detail pane does
+/// not preview a file there. Read again once older than `max_age_ns`, at most
+/// once per build. Main thread.
 const SlowMounts = struct {
-    var list: [][]u8 = &.{};
+    var mounts: []os.Mount = &.{};
     var read_ns: ?u64 = null;
 
     /// Mounts come and go: a share mounted after the window opened counts
@@ -202,14 +203,11 @@ const SlowMounts = struct {
 
     fn holds(path: []const u8) bool {
         refresh();
-        const home = glib.env.homeDir();
-        for (list) |mount| {
-            // The mount the home folder is on (a home on NFS, or `/`) has
-            // every file looked at already: only the others are left alone.
-            if (os.isAtOrBelow(home, mount)) continue;
-            if (os.isAtOrBelow(path, mount)) return true;
-        }
-        return false;
+        return holdsWith(path, mounts, glib.env.homeDir());
+    }
+
+    fn holdsWith(path: []const u8, current_mounts: []const os.Mount, home: []const u8) bool {
+        return os.reachesMount(path, current_mounts, home);
     }
 
     fn refresh() void {
@@ -217,9 +215,11 @@ const SlowMounts = struct {
         if (read_ns) |at_ns| if (now_ns -| at_ns < max_age_ns) return;
         read_ns = now_ns;
         // Out of memory: the last list read stays.
-        const fresh = os.slowMounts(std.heap.c_allocator, "/") catch return;
-        os.freeList(std.heap.c_allocator, list);
-        list = fresh;
+        const mountinfo = os.readMountinfo(std.heap.c_allocator) catch return;
+        defer std.heap.c_allocator.free(mountinfo);
+        const fresh = os.mountsIn(std.heap.c_allocator, mountinfo, "/") catch return;
+        os.freeMounts(std.heap.c_allocator, mounts);
+        mounts = fresh;
     }
 };
 
@@ -371,11 +371,17 @@ pub fn itemRow(look: *const RowLook, item: Item, parts: *RowParts) *gtk.ListBoxR
             gtk.append(box, text);
         },
         .accessory => if (item.accessory.len > 0 and look.show.accessories) {
-            parts.accessory = gtk.widget(shortLabel(item.accessory, "accessory"));
+            const acc = shortLabel(item.accessory, "accessory");
+            acc.setEllipsize(.end);
+            acc.setMaxWidthChars(24);
+            parts.accessory = gtk.widget(acc);
             gtk.append(box, parts.accessory.?);
         },
         .hint => {
-            parts.hint = label("", "hint");
+            const hint_label = label("", "hint");
+            hint_label.setEllipsize(.end);
+            hint_label.setMaxWidthChars(24);
+            parts.hint = hint_label;
             gtk.setVisible(parts.hint.?, false);
             gtk.append(box, parts.hint.?);
         },
@@ -607,7 +613,12 @@ pub fn iconWidget(look: *const RowLook, icon: item_mod.Icon, size_px: c_int) *gt
             }
             return tileIcon(tile, size_px);
         },
-        .emoji => |emoji| return gtk.widget(label(emoji, "emoji")),
+        .emoji => |emoji| {
+            const emoji_label = label(emoji, "emoji");
+            emoji_label.setEllipsize(.end);
+            emoji_label.setMaxWidthChars(4);
+            return gtk.widget(emoji_label);
+        },
         .named => |name| {
             if (look.renamed.get(name)) |path| return iconWidget(look, .{ .file = path }, size_px);
             const image = gtk.imageFromIconName(name);

@@ -1077,6 +1077,11 @@ pub fn perform(self: *Ui, operation: item_mod.Operation) void {
             return;
         };
     }
+    if (operation == .clip_delete or operation == .clip_clear) {
+        // Cancel any in-flight past-heads worker read before deleting and
+        // checkpointing the WAL (MYP-740).
+        clip_view.cancelSearch(self);
+    }
     const outcome = run.perform(self.actionContext(), &whole, operation);
     switch (outcome) {
         .hide => self.hide(),

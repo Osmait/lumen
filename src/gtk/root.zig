@@ -40,6 +40,7 @@ pub const CssProvider = widgets.CssProvider;
 pub const Settings = widgets.Settings;
 pub const EventController = widgets.EventController;
 pub const EventControllerKey = widgets.EventControllerKey;
+pub const GestureClick = widgets.GestureClick;
 
 pub const widget = widgets.widget;
 pub const editable = widgets.editable;

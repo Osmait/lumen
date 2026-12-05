@@ -210,7 +210,8 @@ pub fn settingsCandidates(ui: *Ui, arena: std.mem.Allocator) []Item {
     // What init.lua fixes cannot be changed here.
     for (out.items) |*item| {
         const key = settingName(item.action.setting) orelse continue;
-        if (config.overridden(ui, key)) item.subtitle = "Set in init.lua";
+        const source = config.overrideSource(ui, key);
+        if (source != .none) item.subtitle = source.notice();
     }
     return out.items;
 }
@@ -449,7 +450,8 @@ fn lockKey(setting: item_mod.Setting) ?[]const u8 {
 /// Applies what a settings row does.
 pub fn performSetting(ui: *Ui, setting: item_mod.Setting, operation: item_mod.Operation) void {
     if (lockKey(setting)) |key| {
-        if (config.overridden(ui, key)) return ui.showFailure("Set in init.lua");
+        const source = config.overrideSource(ui, key);
+        if (source != .none) return ui.showFailure(source.notice());
     }
     switch (setting) {
         .toggle => |toggle| {
