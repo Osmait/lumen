@@ -14,7 +14,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     # The binaries link the system's GTK: built on Arch's, for glibc 2.36, so
-    # they run on any distribution with GTK 4.12+ and gtk4-layer-shell.
+    # they run on any distribution with GTK 4.16+ and gtk4-layer-shell.
     container: archlinux:latest
     steps:
       - name: Install dependencies
@@ -36,7 +36,13 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
 
       - name: Unit and integration tests
-        run: zig build test --summary all
+        # Run as a non-root user so permission tests (chmod 000 / EACCES)
+        # actually execute instead of skipping under uid 0 (MYP-744).
+        run: |
+          useradd -m ci
+          chown -R ci:ci "$GITHUB_WORKSPACE"
+          runuser -u ci -- env "PATH=$PATH" "HOME=/home/ci" zig build test --summary all
+          chown -R root:root "$GITHUB_WORKSPACE"
 
       - name: Build
         run: |

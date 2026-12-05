@@ -28,7 +28,11 @@ daemon_pid() {
         fi
     done
 }
-PID=$(daemon_pid)
+STATS=$("$LUMEN" --stats) || { echo "lumen is not running" >&2; exit 1; }
+PID=$(sed -n '1s/.*  pid \([0-9][0-9]*\) .*/\1/p' <<<"$STATS")
+if [[ -z "$PID" ]]; then
+    PID=$(daemon_pid)
+fi
 [[ -n "$PID" ]] || { echo "lumen is not running" >&2; exit 1; }
 TCK=$(getconf CLK_TCK)
 PMON_PID=""
@@ -208,7 +212,7 @@ scenario() {
 }
 
 section "Inside the daemon (lumen --stats)"
-"$LUMEN" --stats | sed 's/^/  /'
+sed 's/^/  /' <<<"$STATS"
 memory
 disk
 threads

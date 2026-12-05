@@ -33,8 +33,9 @@ To try a build without disturbing the Lumen you use every day, give it its
 own app id, config and data folders:
 
 ```sh
-LUMEN_APP_ID=dev.example.LumenDev XDG_CONFIG_HOME=/tmp/lumen-dev/config \
-  XDG_CACHE_HOME=/tmp/lumen-dev/cache XDG_DATA_HOME=/tmp/lumen-dev/data \
+dev=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/lumen-dev.XXXXXX")
+LUMEN_APP_ID=dev.example.LumenDev XDG_CONFIG_HOME="$dev/config" \
+  XDG_CACHE_HOME="$dev/cache" XDG_DATA_HOME="$dev/data" \
   zig-out/bin/lumen --daemon
 LUMEN_APP_ID=dev.example.LumenDev zig-out/bin/lumen
 ```

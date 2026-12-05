@@ -150,10 +150,12 @@ are rebuilt from a newer answer.
 Reloads are cheap to detect: the stat of `init.lua` and of each extension's
 `.lua` files, hashed and compared when the window opens.
 
-The tables rows come from are kept per command, one for its list and one for
-its root-search rows, so their actions always run against the table they
-were listed from. Root searches ask every provider in turn for the newest
-query only (3 s each), and stop early once a newer query is waiting.
+The tables rows come from are kept per command in two 4-entry `KeptRing`
+rings (one for its list and one for its root-search rows, released down to
+the newest past half the memory limit), so their actions always run against
+the table they were listed from. Root searches ask every provider in turn
+for the newest query only (3 s each), and stop early once a newer query is
+waiting.
 
 `lumen.preferences`, `lumen.storage` and `lumen.extension` are Lua, in a
 prelude over `lumen.json` and `io`; preferences.json is written by the UI
@@ -226,12 +228,19 @@ directory (2.8 s cold) and every core.
   text files up to 1 MB, plus PDFs (`pdftotext`) and docx/xlsx/pptx/odt/ods/odp
   (`unzip` + XML to text, `extract.zig`). Extracted text is cached per
   document version in `~/.cache/lumen/text/`; a document that cannot be
-  extracted is remembered, a passing failure (timeout, missing tool, memory)
-  is left out of the index and retried by the next check. The cache is keyed
-  by (path, mtime, size) and swept of files no document uses after each
-  check that listed every file (on start, texts extracted but not indexed
-  yet are kept). unzip gets `-P ''`, so an encrypted member fails instead
-  of prompting.
+  extracted is remembered, while a passing failure (timeout, missing tool,
+  memory) is retried with exponential backoff (5 to 80 minutes)—left out of
+  the index for a new document, or kept at its previously indexed version
+  when re-extraction of a replaced document fails. The initial build
+  publishes plain text and already-cached documents first, then adds newly
+  extracted documents as an update. Unreadable plain files are left out
+  (denied files until they change; transient errors like `EIO`/`EMFILE` on
+  the same 5 to 80 minute backoff). The cache is keyed by (path, mtime,
+  size); when a folder is renamed, cached texts with a unique (mtime, size)
+  key are adopted via hard link, and unused cache files are swept after
+  each check that listed every file (on start, texts extracted but not
+  indexed yet are kept). unzip gets `-P ''`, so an encrypted member fails
+  instead of prompting.
 
 - **Extractors are confined** (`src/os/sandbox.zig`): the documents are
   anyone's (a download), and poppler and unzip have had memory-corruption
