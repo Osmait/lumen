@@ -438,6 +438,7 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
             live.stats.removed += live.tombstoneTree(id);
             applied_count += 1;
         },
+        .unmounted => {},
         // Returned above: an overflow resyncs instead.
         .overflow => unreachable,
     };
@@ -451,7 +452,18 @@ pub fn apply(live: *Live, changes: []const Watcher.Change) std.mem.Allocator.Err
     }
     // With scans pending, `addScans` prunes once their watches re-pointed
     // the descriptors of a directory moved inside the tree.
-    if (live.scans.items.len == 0) live.pruneWatches();
+    if (live.scans.items.len == 0) {
+        live.pruneWatches();
+        // When every delta entry has been tombstoned (e.g. temp file churn),
+        // reclaim the delta in-place instead of letting dead entries force a
+        // full rescan (MYP-756).
+        if (live.delta.liveCount() == 0 and live.delta.len() > 0) {
+            if (Delta.init(live.gpa)) |empty_delta| {
+                live.delta.deinit(live.gpa);
+                live.delta = empty_delta;
+            } else |_| {}
+        }
+    }
     return applied_count;
 }
 
@@ -1245,7 +1257,9 @@ pub fn slowMountsBelow(
 pub fn needsCompaction(live: *const Live) bool {
     const graves = live.graves;
     const limits = live.limits;
-    const delta_full = live.delta.store.len() > limits.delta_entries_max;
+    const delta_live = live.delta.liveCount() + live.delta.roots.count();
+    const delta_full = delta_live > limits.delta_entries_max or
+        live.delta.store.len() > limits.delta_entries_max * 4;
     const graves_share = live.base.len() / limits.graves_divisor;
     const graves_many = graves > limits.graves_min and graves > graves_share;
     if (delta_full or graves_many) return true;
@@ -1816,6 +1830,14 @@ test "live: compaction thresholds" {
     tree.make("c.txt");
     _ = try tree.sync();
     try testing.expect(tree.live.needsCompaction());
+    // Deleting all delta entries reclaims the delta in-place instead of
+    // leaving tombstones to trigger compaction (MYP-756).
+    tree.remove("a.txt");
+    tree.remove("b.txt");
+    tree.remove("c.txt");
+    _ = try tree.sync();
+    try testing.expectEqual(@as(u32, 0), tree.live.delta.len());
+    try testing.expect(!tree.live.needsCompaction());
     tree.live.limits.delta_entries_max = 20_000;
 
     // Tombstones: over the minimum *and* over 5% of the base (41 entries:
