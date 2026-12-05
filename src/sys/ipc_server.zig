@@ -87,14 +87,21 @@ pub const ListenError = error{
     Listen,
 };
 
-/// Listens on $XDG_RUNTIME_DIR/lumen/<app_id>.sock. Without the socket
-/// `lumen` still works, through lumen-gtk, only slower: a failure is
-/// logged here, and the daemon runs on.
-pub fn start(allocator: std.mem.Allocator, app_id: []const u8, handler: Handler) void {
+/// Listens on $XDG_RUNTIME_DIR/lumen/<app_id>.sock. Returns `error.InUse`
+/// when another daemon already holds the instance lock or answers at the
+/// socket (so a second instance started without D-Bus can exit instead of
+/// running as an unreachable ghost, MYP-732). Any other failure is logged
+/// and swallowed so the daemon can still run over D-Bus.
+pub fn start(
+    allocator: std.mem.Allocator,
+    app_id: []const u8,
+    handler: Handler,
+) error{InUse}!void {
     os.assertMainThread();
     const runtime_dir = glib.env.get(ipc.env.runtime_dir) orelse "";
-    listenIn(allocator, runtime_dir, app_id, handler) catch |err| {
-        log.warn("no socket ({t}): `lumen` goes through lumen-gtk, slower", .{err});
+    listenIn(allocator, runtime_dir, app_id, handler) catch |err| switch (err) {
+        error.InUse => return error.InUse,
+        else => log.warn("no socket ({t}): `lumen` goes through lumen-gtk, slower", .{err}),
     };
 }
 

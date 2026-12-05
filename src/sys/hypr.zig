@@ -98,6 +98,10 @@ fn makeValidUtf8(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}
     return valid.items;
 }
 
+pub fn available() bool {
+    return hasHyprlandEnv();
+}
+
 fn hasHyprlandEnv() bool {
     return glib.env.getNonEmpty("HYPRLAND_INSTANCE_SIGNATURE") != null;
 }

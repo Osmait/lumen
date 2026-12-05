@@ -51,6 +51,9 @@ const Daemon = struct {
     app_id: [:0]const u8 = ipc.app_id_default,
     /// The window, built in `startupCallback`; see `readyUi`.
     ui: ?Ui = null,
+    /// Another daemon already holds this `app_id`'s lock or socket (no D-Bus
+    /// race, MYP-732): do not hold the application alive.
+    duplicate_instance: bool = false,
     shutting_down: std.atomic.Value(bool) = .init(false),
     clipboard_watcher: ClipboardWatcher = .{},
     content_index_idle_queued: std.atomic.Value(bool) = .init(false),
@@ -254,6 +257,14 @@ fn startupCallback(gtk_app: *gtk.Application, start: *Start) void {
     _ = std.os.linux.chdir(glib.env.homeDir().ptr);
     useCNumbers();
     quitOnSignals();
+    // Take the instance lock and bind the socket before opening the database,
+    // building the UI or holding the application alive: without a session bus,
+    // two daemons started at once both enter `startupCallback`, and the second
+    // must exit instead of staying alive as an unreachable ghost (MYP-732).
+    ipc_server.start(start.gpa, daemon.app_id, &socketCallback) catch {
+        daemon.duplicate_instance = true;
+        return;
+    };
     const path = dbPath() orelse {
         log.err("cannot create the data directory", .{});
         return;
@@ -286,9 +297,6 @@ fn startupCallback(gtk_app: *gtk.Application, start: *Start) void {
         _ = glib.loop.addTimeoutSecondsVoid(test_instance_lifetime_s, testWatchdogCallback);
     }
     startFileIndex(ui);
-    // The socket lets `lumen` (src/client.zig) reach the daemon without
-    // loading GTK (~40 ms per keypress).
-    ipc_server.start(start.gpa, daemon.app_id, &socketCallback);
     // Prewarm once the main loop is idle, so it does not delay startup.
     _ = glib.loop.addIdleVoid(prewarmCallback);
     stats.startup_ns = stats.now() - stats.started_ns;
@@ -582,6 +590,15 @@ fn printed(ok: bool) u8 {
 }
 
 fn runWindow(window: Request.Window, reply: *const Reply) u8 {
+    if (daemon.duplicate_instance) {
+        const plain_daemon = window.mode == .daemon and
+            window.view == null and
+            window.command == null and
+            window.query == null and
+            !window.dmenu and
+            window.extension_job == null;
+        return if (plain_daemon) status_ok else status_failed;
+    }
     const ui = readyUi() orelse return status_failed;
     if (window.extension_job != null or window.dmenu) {
         const command_line = reply.commandLine() orelse {
