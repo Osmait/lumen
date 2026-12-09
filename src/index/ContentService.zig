@@ -1425,6 +1425,9 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     var changed = found.changed;
     var docs = found.docs;
     var listed = found.listed;
+    // Judged before the documents re-extracted join `gone` (below): after a
+    // whole text cache was cleaned, this update may take out many rows, and
+    // the garbage they leave makes the next check build whole.
     var whole = service.wantsWhole(changed);
     // A whole build indexes every file: they must be listed.
     if (whole and docs == null) {
@@ -3088,6 +3091,7 @@ test "content service: missing cached text is re-extracted and kept instead of d
     }).?;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(cached_txt)));
     try testing.expect(!sys.exists(cached_txt));
+    const version_before = service.indexVersion();
 
     // Poke: re-extracted, then indexed again from that text as an update
     // (#77), which must NOT delete cached_txt as the text of a version gone.
@@ -3095,6 +3099,7 @@ test "content service: missing cached text is re-extracted and kept instead of d
     try testing.expectEqual(@as(u32, 2), service.status().extractions);
     try testing.expectEqual(@as(u32, 2), service.status().builds);
     try testing.expectEqual(@as(u32, 1), service.status().updates);
+    try testing.expect(service.indexVersion() > version_before);
     try testing.expect(sys.exists(cached_txt));
     try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "okapi")).len);
 
