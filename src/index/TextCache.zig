@@ -55,13 +55,13 @@ pub fn init(gpa: std.mem.Allocator, cache_dir: []const u8) std.mem.Allocator.Err
     return .{ .directory = directory };
 }
 
+const cachedir_tag_name = "CACHEDIR.TAG";
 const cachedir_tag = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by Lumen text cache.\n";
 
-/// Marks the text cache folder with CACHEDIR.TAG so file-index scans skip it
-/// and extraction temp writes do not churn the name index delta (MYP-756).
+/// Marks the text cache folder so tools that honor CACHEDIR.TAG can skip it.
 fn writeCacheDirTag(directory: []const u8) void {
     var tag_buf: paths.Buffer = undefined;
-    const tag_path = std.mem.printSentinel(&tag_buf, "{s}/CACHEDIR.TAG", .{directory}, 0) catch return;
+    const tag_path = std.mem.printSentinel(&tag_buf, "{s}/{s}", .{ directory, cachedir_tag_name }, 0) catch return;
     if (sys.exists(tag_path)) return;
     sys.writeFileAtomic(tag_path, cachedir_tag) catch {};
 }
@@ -394,7 +394,7 @@ pub const SweepOptions = struct {
 /// `dropStale` cannot know of, versions extracted and never indexed (out
 /// of memory, or deleted before they could be), half-written ones. A text
 /// cached under a name an older version used (`legacyName`) is renamed
-/// instead, not extracted again. Names starting with a dot are not texts.
+/// instead, not extracted again. Dotfiles and CACHEDIR.TAG are kept.
 /// Nothing is touched when `index` is damaged: its file truncated under the
 /// mapping reads as zeros, no document looks extracted, and every text was
 /// deleted.
@@ -418,6 +418,7 @@ pub fn sweep(
     while (iterator.next() catch return) |entry| {
         if (entry.kind == linux.DT.DIR) continue;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (std.mem.eql(u8, entry.name, cachedir_tag_name)) continue;
         var name_buffer: [256]u8 = undefined;
         const name = std.mem.printSentinel(&name_buffer, "{s}", .{entry.name}, 0) catch continue;
         const name_wanted = keep.get(entry.name) orelse {
@@ -529,6 +530,38 @@ test "texts cached under older names are renamed without an index, before extrac
     }
     try testing.expect(!cache.adoptLegacy(xlsx));
     try testing.expectEqual(@as(u64, 0), cache.size(xlsx));
+}
+
+test "TextCache sweep preserves CACHEDIR.TAG while deleting orphaned text" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var cache_dir = try sys.TestDir.init();
+    defer cache_dir.deinit();
+    var cache: TextCache = try .init(gpa, cache_dir.absolute);
+    defer cache.deinit(gpa);
+
+    const pool = try @import("Pool.zig").create(gpa, testing.io, 0);
+    defer pool.destroy();
+    const TestDocs = @import("content_testing.zig").TestDocs;
+    var test_docs: TestDocs = .{ .texts = &.{} };
+    var index = try content.build(gpa, pool, &.{}, .{
+        .read = TestDocs.readText,
+        .context = &test_docs,
+    }, null);
+    defer index.deinit(gpa);
+
+    var tag_buffer: paths.Buffer = undefined;
+    const tag_path = try cache_dir.path(&tag_buffer, "text/CACHEDIR.TAG");
+    try testing.expect(sys.exists(tag_path));
+    const orphan: DocIn = .{ .path = "/home/u/orphan.pdf", .mtime = 1, .size = 2, .source = .extracted };
+    var orphan_buffer: paths.Buffer = undefined;
+    const orphan_path = cache.path(&orphan_buffer, orphan).?;
+    try sys.writeFile(orphan_path, "orphaned text");
+
+    cache.sweep(gpa, &index, .{ .delete = true });
+
+    try testing.expect(!sys.exists(orphan_path));
+    try testing.expect(sys.exists(tag_path));
 }
 
 test "sweep renames a text named with the mtime in seconds instead of deleting it" {

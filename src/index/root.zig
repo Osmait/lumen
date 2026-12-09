@@ -28,4 +28,5 @@ pub fn trimHeap() void {
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("Delta.zig");
 }
