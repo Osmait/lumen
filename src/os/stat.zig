@@ -34,6 +34,24 @@ pub const Stamp = struct {
         };
     }
 
+    pub fn ofFd(fd: i32) Stamp {
+        var stx: linux.Statx = undefined;
+        const result = linux.statx(
+            fd,
+            "",
+            linux.AT.EMPTY_PATH,
+            .{ .SIZE = true, .MTIME = true, .INO = true },
+            &stx,
+        );
+        if (linux.errno(result) != .SUCCESS) return .{};
+        return .{
+            .mtime_s = stx.mtime.sec,
+            .mtime_subsecond_ns = stx.mtime.nsec,
+            .size = stx.size,
+            .inode = stx.ino,
+        };
+    }
+
     pub fn eql(left: Stamp, right: Stamp) bool {
         return std.meta.eql(left, right);
     }
