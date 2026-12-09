@@ -46,6 +46,12 @@ const modified_paths_max = 64;
 /// loop rewriting the index file.
 const backoff_min_ns = 1 * std.time.ns_per_s;
 const backoff_max_ns = 60 * std.time.ns_per_s;
+/// After a watch-limit rescan that watched no more of the folders left
+/// unwatched, under the same limit, the probe waits this long before it
+/// asks again, twice as long each time it again changed nothing (#80):
+/// another program may free its watches at any time, so the wait ends.
+const watch_limit_retry_min_ns = 15 * std.time.ns_per_min;
+const watch_limit_retry_max_ns = 4 * std.time.ns_per_hour;
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -763,6 +769,8 @@ fn rescan(service: *Service) void {
         service.lock.lockUncancelable(service.io);
         defer service.lock.unlock(service.io);
         const adopted = service.live.adopt(fresh) catch |err| break :blk err;
+        // It watched every folder: a later run into the limit starts over (#80).
+        if (service.live.unwatched() == 0) service.watch_limit_attempt = null;
         _ = service.name_changes.fetchAdd(1, .release);
         service.rescan_ns_last.store(sys.monotonicNs() -| start_ns, .monotonic);
         _ = service.rescans.fetchAdd(1, .monotonic);
@@ -904,6 +912,8 @@ fn retryWaitMs(service: *Service) i32 {
     if (service.live.retry_dirs.len == 0 and service.live.unwatched() == 0) {
         service.retry_backoff_ns = 0;
         service.next_retry_ns = 0;
+        // Every folder is watched: a later run into the limit starts over.
+        service.watch_limit_attempt = null;
         return -1;
     }
     const min_ns = service.live.limits.retry_dir_min_ns;
@@ -964,6 +974,16 @@ const Recovery = enum {
     /// The folders left unwatched at the inotify watch limit may fit now:
     /// worth a rescan, but not one sooner than the normal backoff allows.
     watch_limit,
+
+    /// Whether the rescan it asks for goes at once, past the normal backoff:
+    /// only for a folder readable again after a rescan that did not fail.
+    /// At the watch limit, rescans must not come any sooner (#80).
+    fn skipsBackoff(recovery: Recovery, last_rescan_failed: bool) bool {
+        return switch (recovery) {
+            .none, .watch_limit => false,
+            .dirs_readable => !last_rescan_failed,
+        };
+    }
 };
 
 /// Probes permission-denied folders outside the lock. Says whether any
@@ -1028,10 +1048,43 @@ fn probeRetryDirs(service: *Service, scratch: std.mem.Allocator) Recovery {
 }
 
 /// What the watch-limit probe last rescanned for: how many folders were
-/// unwatched then, under which `max_user_watches`.
+/// unwatched then, under which `max_user_watches`, when, and how long a
+/// probe that sees no progress since waits before it asks again.
 const WatchLimitAttempt = struct {
     unwatched: u32,
     max_user_watches: ?u64,
+    at_ns: u64,
+    wait_ns: u64,
+
+    /// The attempt a probe at `now_ns` makes after `last`: the wait doubles
+    /// when it comes only because the last one's ran out, and starts over
+    /// on progress or a changed limit.
+    fn next(
+        last: ?WatchLimitAttempt,
+        unwatched: u32,
+        max_user_watches: ?u64,
+        now_ns: u64,
+    ) WatchLimitAttempt {
+        const wait_ns = if (last) |attempt|
+            if (attempt.noProgress(unwatched, max_user_watches))
+                std.math.clamp(attempt.wait_ns *| 2, watch_limit_retry_min_ns, watch_limit_retry_max_ns)
+            else
+                watch_limit_retry_min_ns
+        else
+            watch_limit_retry_min_ns;
+        return .{
+            .unwatched = unwatched,
+            .max_user_watches = max_user_watches,
+            .at_ns = now_ns,
+            .wait_ns = wait_ns,
+        };
+    }
+
+    /// Whether as many folders are still unwatched since, under the same limit.
+    fn noProgress(attempt: WatchLimitAttempt, unwatched: u32, max_user_watches: ?u64) bool {
+        return std.meta.eql(attempt.max_user_watches, max_user_watches) and
+            unwatched >= attempt.unwatched;
+    }
 };
 
 /// When directories went unwatched due to inotify's watch limit (`ENOSPC`),
@@ -1049,36 +1102,43 @@ fn probeWatchLimitRecovery(service: *Service) bool {
         return false;
     }
     const max_user_watches = maxUserWatches();
-    const recovered = watchLimitMayFit(unwatched, watches, max_user_watches, service.watch_limit_attempt) and
+    const now_ns = sys.monotonicNs();
+    const last = service.watch_limit_attempt;
+    const recovered = watchLimitMayFit(unwatched, watches, max_user_watches, last, now_ns) and
         service.watchFree();
-    if (recovered) service.watch_limit_attempt = .{
-        .unwatched = unwatched,
-        .max_user_watches = max_user_watches,
-    };
+    if (recovered) service.watch_limit_attempt = .next(last, unwatched, max_user_watches, now_ns);
     service.lock.lockUncancelable(service.io);
     defer service.lock.unlock(service.io);
     service.advanceRetryBackoffLocked();
     return recovered;
 }
 
-/// Whether the `unwatched` folders the last rescan left at the watch limit
-/// may be watched by another: never when ours alone do not fit under
-/// `max_user_watches` (null: unreadable), nor when the last rescan asked
-/// for this watched no more of them and the limit is the same (other
-/// programs hold the rest: a freed watch here and there is no evidence).
+/// Whether a rescan may now watch the `unwatched` folders the last one left
+/// unwatched at the watch limit, at `now_ns`:
+/// - never when ours alone do not fit under `max_user_watches` (null:
+///   unreadable): a rescan stops at the same place;
+/// - not when the last rescan the probe asked for watched no more of them,
+///   under the same limit, until that attempt's wait runs out: other
+///   programs hold the rest, and a free watch here and there is no
+///   evidence, but they may let theirs go later (MYP-764).
+/// `unwatched` only grows until the next rescan: an unwatched folder
+/// deleted since still counts, so both checks may err on the side of no
+/// rescan. The wait running out bounds that for the second; for the first,
+/// any rescan that comes for another reason counts afresh.
 fn watchLimitMayFit(
     unwatched: u32,
     watches: usize,
     max_user_watches: ?u64,
     last_attempt: ?WatchLimitAttempt,
+    now_ns: u64,
 ) bool {
     if (unwatched == 0) return false;
     if (max_user_watches) |max| {
         if (@as(u64, watches) +| unwatched > max) return false;
     }
     if (last_attempt) |attempt| {
-        const same_limit = std.meta.eql(attempt.max_user_watches, max_user_watches);
-        if (same_limit and unwatched >= attempt.unwatched) return false;
+        if (attempt.noProgress(unwatched, max_user_watches) and
+            now_ns -| attempt.at_ns < attempt.wait_ns) return false;
     }
     return true;
 }
@@ -1170,16 +1230,13 @@ fn run(service: *Service) void {
                 {
                     switch (service.probeRetryDirs(service.gpa)) {
                         .none => {},
-                        .dirs_readable => {
-                            if (!service.last_rescan_failed) {
+                        .dirs_readable, .watch_limit => |recovery| {
+                            if (recovery.skipsBackoff(service.last_rescan_failed)) {
                                 service.last_rescan_end_ns = null;
                                 service.backoff_ns = 0;
                             }
                             service.rescan();
                         },
-                        // The normal backoff stays: at the watch limit,
-                        // rescans must not come any sooner (#80).
-                        .watch_limit => service.rescan(),
                     }
                 }
                 continue;
@@ -1951,21 +2008,63 @@ test "service: a link in the root to a slow mount elsewhere is on a slow mount" 
 }
 
 test "service: one free watch alone does not rescan for the folders left at the watch limit (#80)" {
-    const limit_attempt: WatchLimitAttempt = .{ .unwatched = 50, .max_user_watches = 1000 };
+    const min_ns = watch_limit_retry_min_ns;
+    const at_ns = 5 * std.time.ns_per_hour;
+    const limit_attempt: WatchLimitAttempt = .{
+        .unwatched = 50,
+        .max_user_watches = 1000,
+        .at_ns = at_ns,
+        .wait_ns = min_ns,
+    };
+    const soon_ns = at_ns + std.time.ns_per_min;
     // Nothing unwatched: nothing to rescan for.
-    try testing.expect(!watchLimitMayFit(0, 900, 1000, null));
+    try testing.expect(!watchLimitMayFit(0, 900, 1000, null, soon_ns));
     // Ours alone are over the limit: a rescan stops at the same place.
-    try testing.expect(!watchLimitMayFit(50, 980, 1000, null));
-    try testing.expect(watchLimitMayFit(50, 900, 1000, null));
-    try testing.expect(watchLimitMayFit(50, 900, null, null));
+    try testing.expect(!watchLimitMayFit(50, 980, 1000, null, soon_ns));
+    try testing.expect(watchLimitMayFit(50, 900, 1000, null, soon_ns));
+    try testing.expect(watchLimitMayFit(50, 900, null, null, soon_ns));
     // The last one watched no more of them, under the same limit.
-    try testing.expect(!watchLimitMayFit(50, 900, 1000, limit_attempt));
-    try testing.expect(!watchLimitMayFit(60, 890, 1000, limit_attempt));
-    try testing.expect(!watchLimitMayFit(50, 900, null, .{ .unwatched = 50, .max_user_watches = null }));
+    try testing.expect(!watchLimitMayFit(50, 900, 1000, limit_attempt, soon_ns));
+    try testing.expect(!watchLimitMayFit(60, 890, 1000, limit_attempt, soon_ns));
+    var unreadable_limit = limit_attempt;
+    unreadable_limit.max_user_watches = null;
+    try testing.expect(!watchLimitMayFit(50, 900, null, unreadable_limit, soon_ns));
     // It watched more of them, or the limit was raised since (MYP-764).
-    try testing.expect(watchLimitMayFit(20, 930, 1000, limit_attempt));
-    try testing.expect(watchLimitMayFit(50, 900, 4000, limit_attempt));
-    try testing.expect(watchLimitMayFit(50, 900, null, limit_attempt));
+    try testing.expect(watchLimitMayFit(20, 930, 1000, limit_attempt, soon_ns));
+    try testing.expect(watchLimitMayFit(50, 900, 4000, limit_attempt, soon_ns));
+    try testing.expect(watchLimitMayFit(50, 900, null, limit_attempt, soon_ns));
+    // Other programs may let their watches go later: the veto runs out.
+    try testing.expect(!watchLimitMayFit(50, 900, 1000, limit_attempt, at_ns + min_ns - 1));
+    try testing.expect(watchLimitMayFit(50, 900, 1000, limit_attempt, at_ns + min_ns));
+    try testing.expect(watchLimitMayFit(60, 890, 1000, limit_attempt, at_ns + min_ns));
+    // But never past ours not fitting at all.
+    try testing.expect(!watchLimitMayFit(50, 980, 1000, limit_attempt, at_ns + min_ns));
+}
+
+test "service: each watch-limit attempt that changed nothing waits twice as long, up to a cap (#80)" {
+    const min_ns = watch_limit_retry_min_ns;
+    const first: WatchLimitAttempt = .next(null, 50, 1000, 0);
+    try testing.expectEqual(min_ns, first.wait_ns);
+    // Its wait ran out with as many unwatched: the next one waits longer.
+    const second: WatchLimitAttempt = .next(first, 50, 1000, min_ns);
+    try testing.expectEqual(2 * min_ns, second.wait_ns);
+    try testing.expectEqual(min_ns, second.at_ns);
+    try testing.expect(!watchLimitMayFit(50, 900, 1000, second, min_ns + min_ns));
+    try testing.expect(watchLimitMayFit(50, 900, 1000, second, min_ns + 2 * min_ns));
+    var attempt = second;
+    for (0..20) |_| attempt = .next(attempt, 50, 1000, attempt.at_ns + attempt.wait_ns);
+    try testing.expectEqual(@as(u64, watch_limit_retry_max_ns), attempt.wait_ns);
+    // Progress, or a changed limit, starts the wait over.
+    try testing.expectEqual(min_ns, WatchLimitAttempt.next(attempt, 49, 1000, 0).wait_ns);
+    try testing.expectEqual(min_ns, WatchLimitAttempt.next(attempt, 50, 2000, 0).wait_ns);
+}
+
+test "service: only a readable folder after a good rescan skips the rescan backoff (#80)" {
+    try testing.expect(Recovery.dirs_readable.skipsBackoff(false));
+    try testing.expect(!Recovery.dirs_readable.skipsBackoff(true));
+    try testing.expect(!Recovery.watch_limit.skipsBackoff(false));
+    try testing.expect(!Recovery.watch_limit.skipsBackoff(true));
+    try testing.expect(!Recovery.none.skipsBackoff(false));
 }
 
 test "service: the watch-limit probe asks for one rescan, not one per probe (#80)" {
@@ -2010,6 +2109,27 @@ test "service: the watch-limit probe asks for one rescan, not one per probe (#80
     // That rescan left as many unwatched: a free watch is no reason for another.
     try testing.expectEqual(Recovery.none, service.probeRetryDirs(gpa));
     try testing.expectEqual(Recovery.none, service.probeRetryDirs(gpa));
+
+    // Until that attempt's wait runs out: then once more, and a wait again.
+    // (The monotonic clock may start at boot: a wait of 1 ns from 0 is over.)
+    service.watch_limit_attempt.?.at_ns = 0;
+    service.watch_limit_attempt.?.wait_ns = 1;
+    try testing.expectEqual(Recovery.watch_limit, service.probeRetryDirs(gpa));
+    try testing.expectEqual(watch_limit_retry_min_ns, service.watch_limit_attempt.?.wait_ns);
+    try testing.expectEqual(Recovery.none, service.probeRetryDirs(gpa));
+
+    // Every folder got watched (the wait for events sees it), and later as
+    // many went unwatched again: that is a new run into the limit.
+    service.lock.lockUncancelable(service.io);
+    service.live.watcher.unwatched = 0;
+    service.lock.unlock(service.io);
+    try testing.expectEqual(@as(i32, -1), service.retryWaitMs());
+    try testing.expectEqual(@as(?WatchLimitAttempt, null), service.watch_limit_attempt);
+    service.lock.lockUncancelable(service.io);
+    service.live.watcher.unwatched = 3;
+    service.lock.unlock(service.io);
+    try testing.expectEqual(Recovery.watch_limit, service.probeRetryDirs(gpa));
+    try testing.expectEqual(watch_limit_retry_min_ns, service.watch_limit_attempt.?.wait_ns);
 }
 
 test "service: a probe of unreadable folders that runs out of memory still waits" {
