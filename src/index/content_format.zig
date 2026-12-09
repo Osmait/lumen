@@ -26,7 +26,11 @@ const fold = @import("core").fold;
 /// 07: doc table stores nanosecond mtimes.
 /// 08: XLSX shared strings are read apart from the sheets (text cache -v3),
 /// and the doc table stores ctimes.
-pub const magic = "LUMCTX08";
+/// 09: no format change. Documents extracted again under an unchanged
+/// version (XLSX text cache -v4, empty failure texts deleted by
+/// `TextCache.retryFailed`) kept the postings of their older text; an
+/// index from then is rebuilt whole once, from the texts cached (#77).
+pub const magic = "LUMCTX09";
 pub const header_size = 64;
 
 /// The first bytes of the file. The doc table's columns and the segments'
