@@ -29,9 +29,33 @@ pub const Mount = struct {
 pub fn slowMounts(gpa: std.mem.Allocator, under: []const u8) std.mem.Allocator.Error![][]u8 {
     const mountinfo = try readMountinfo(gpa);
     defer gpa.free(mountinfo);
+    return slowMountsIn(gpa, mountinfo, under);
+}
+
+/// `slowMounts` from `mountinfo` (`readMountinfo`): where file systems are
+/// stacked on one point, the top one decides (`effectiveMounts`, MYP-737),
+/// so a local disk automounted over an autofs point is not slow. Every list
+/// of slow mounts is built this way, so they all agree (#76). Free with
+/// `freeList`.
+pub fn slowMountsIn(
+    gpa: std.mem.Allocator,
+    mountinfo: []const u8,
+    under: []const u8,
+) std.mem.Allocator.Error![][]u8 {
     const mounts = try mountsIn(gpa, mountinfo, under);
     defer freeMounts(gpa, mounts);
-    return slowPaths(gpa, mounts);
+    return effectiveSlowPaths(gpa, under, mounts);
+}
+
+/// The slow ones of `effectiveMounts(under, mounts)`. Free with `freeList`.
+fn effectiveSlowPaths(
+    gpa: std.mem.Allocator,
+    under: []const u8,
+    mounts: []const Mount,
+) std.mem.Allocator.Error![][]u8 {
+    const effective = try effectiveMounts(gpa, under, mounts);
+    defer freeMounts(gpa, effective);
+    return slowPaths(gpa, effective);
 }
 
 /// The text of /proc/self/mountinfo, for `mountsIn`: read once, it can be
@@ -174,7 +198,7 @@ fn parseMounts(
     return out.toOwnedSlice(gpa);
 }
 
-/// `parseMounts`, the slow ones only.
+/// `parseMounts`, the slow ones only, as `slowMountsIn` keeps them.
 fn parseSlowMounts(
     gpa: std.mem.Allocator,
     mountinfo: []const u8,
@@ -183,7 +207,7 @@ fn parseSlowMounts(
 ) std.mem.Allocator.Error![][]u8 {
     const mounts = try parseMounts(gpa, mountinfo, under, resolved_under);
     defer freeMounts(gpa, mounts);
-    return slowPaths(gpa, mounts);
+    return effectiveSlowPaths(gpa, under, mounts);
 }
 
 /// `path` is `root` itself or inside it ("/home/u" is below "/home", and
@@ -334,13 +358,7 @@ pub fn effectiveMounts(
 pub fn slowPathsUnder(gpa: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![][]u8 {
     var resolved_buf: [linux.PATH_MAX]u8 = undefined;
     const resolved = resolvePath(root, &resolved_buf) orelse root;
-    const mountinfo = try readMountinfo(gpa);
-    defer gpa.free(mountinfo);
-    const under_root = try mountsIn(gpa, mountinfo, resolved);
-    defer freeMounts(gpa, under_root);
-    const effective = try effectiveMounts(gpa, resolved, under_root);
-    defer freeMounts(gpa, effective);
-    return slowPaths(gpa, effective);
+    return slowMounts(gpa, resolved);
 }
 
 /// File systems whose calls may block for as long as a server takes to
@@ -437,17 +455,18 @@ test "slow mounts: symlinked root resolves and maps mounts back under requested 
 
     const mapped = try parseSlowMounts(gpa, sample, "/home/u", "/data/home/u");
     defer freeList(gpa, mapped);
+    // Sorted by path (`effectiveMounts`).
     try std.testing.expectEqual(@as(usize, 3), mapped.len);
-    try std.testing.expectEqualStrings("/home/u/nas", mapped[0]);
+    try std.testing.expectEqualStrings("/home/u", mapped[0]);
     try std.testing.expectEqualStrings("/home/u/my fuse", mapped[1]);
-    try std.testing.expectEqualStrings("/home/u", mapped[2]);
+    try std.testing.expectEqualStrings("/home/u/nas", mapped[2]);
 
     // Trailing slash on `under` does not double slashes.
     const mapped_slash = try parseSlowMounts(gpa, sample, "/home/u/", "/data/home/u");
     defer freeList(gpa, mapped_slash);
     try std.testing.expectEqual(@as(usize, 3), mapped_slash.len);
-    try std.testing.expectEqualStrings("/home/u/nas", mapped_slash[0]);
-    try std.testing.expectEqualStrings("/home/u", mapped_slash[2]);
+    try std.testing.expectEqualStrings("/home/u", mapped_slash[0]);
+    try std.testing.expectEqualStrings("/home/u/nas", mapped_slash[2]);
 }
 
 test "mounts: every mount under the root, slow or not, stacked ones in order" {
@@ -581,4 +600,16 @@ test "effectiveMounts and onSlow agree when a local disk is stacked over autofs 
     try std.testing.expect(!eff[0].slow);
     try std.testing.expectEqual(@as(u32, 11), eff[0].id);
     try std.testing.expectEqual(eff[0].slow, onSlow("/home/u/data", &raw));
+}
+
+test "slowMountsIn: a local disk stacked over autofs is not slow, an autofs point alone is (#76)" {
+    const gpa = std.testing.allocator;
+    const sample =
+        "10 1 0:1 / /nonexistent-lumen-test/u/data rw - autofs systemd-1 rw\n" ++
+        "11 10 0:2 / /nonexistent-lumen-test/u/data rw - ext4 /dev/sdb1 rw\n" ++
+        "12 1 0:3 / /nonexistent-lumen-test/u/nas rw - autofs systemd-1 rw\n";
+    const list = try slowMountsIn(gpa, sample, "/nonexistent-lumen-test/u");
+    defer freeList(gpa, list);
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+    try std.testing.expectEqualStrings("/nonexistent-lumen-test/u/nas", list[0]);
 }

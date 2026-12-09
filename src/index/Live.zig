@@ -1210,12 +1210,25 @@ pub fn adopt(live: *Live, fresh: Replaced) std.mem.Allocator.Error!Replaced {
 /// `sys.slowMounts` under every root, without the roots themselves
 /// (`slowMountsBelow`).
 fn slowMountsOf(gpa: std.mem.Allocator, config: *const scan.Config) std.mem.Allocator.Error![][]u8 {
+    const mountinfo = try sys.readMountinfo(gpa);
+    defer gpa.free(mountinfo);
+    return slowMountsFrom(gpa, config.roots, mountinfo);
+}
+
+/// `slowMountsOf` from `mountinfo`: the top of stacked mounts decides, as in
+/// `Service.readMounts`, so a rescan's `adopt` keeps the list it put in
+/// place (#76).
+fn slowMountsFrom(
+    gpa: std.mem.Allocator,
+    roots: []const []const u8,
+    mountinfo: []const u8,
+) std.mem.Allocator.Error![][]u8 {
     var all: std.ArrayList([]u8) = .empty;
     errdefer freeDirList(gpa, &all);
-    for (config.roots) |root| {
-        const list = try sys.slowMounts(gpa, root);
+    for (roots) |root| {
+        const list = try sys.slowMountsIn(gpa, mountinfo, root);
         defer sys.freeList(gpa, list);
-        const below = try slowMountsBelow(gpa, config.roots, list);
+        const below = try slowMountsBelow(gpa, roots, list);
         defer gpa.free(below);
         all.ensureUnusedCapacity(gpa, below.len) catch |err| {
             for (below) |mount| gpa.free(mount);
@@ -2230,6 +2243,21 @@ test "live: a root that is a slow mount itself keeps its recency" {
     try testing.expectEqual(@as(usize, 2), below.len);
     try testing.expectEqualStrings("/home/u/nas", below[0]);
     try testing.expectEqualStrings("/home/user", below[1]);
+}
+
+test "live: a rescan's slow-mount list leaves out a local disk stacked over autofs (#76)" {
+    const gpa = testing.allocator;
+    const roots = [_][]const u8{"/nonexistent-lumen-test/u"};
+    // ~/data: an x-systemd.automount ext4 disk, its autofs point below it.
+    const mountinfo =
+        "20 1 0:1 / /nonexistent-lumen-test/u rw - nfs4 server:/home rw\n" ++
+        "21 20 0:2 / /nonexistent-lumen-test/u/data rw - autofs systemd-1 rw\n" ++
+        "22 21 0:3 / /nonexistent-lumen-test/u/data rw - ext4 /dev/sdb1 rw\n" ++
+        "23 20 0:4 / /nonexistent-lumen-test/u/share rw - fuse.sshfs u@host: rw\n";
+    const slow = try slowMountsFrom(gpa, &roots, mountinfo);
+    defer sys.freeList(gpa, slow);
+    try testing.expectEqual(@as(usize, 1), slow.len);
+    try testing.expectEqualStrings("/nonexistent-lumen-test/u/share", slow[0]);
 }
 
 test "live: saveAndMap maps our own inode even when shared path is replaced by another writer" {

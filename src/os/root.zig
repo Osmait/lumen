@@ -87,6 +87,7 @@ pub const mappingPagesReplaced = mapguard.replacedPages;
 
 pub const Mount = mounts.Mount;
 pub const slowMounts = mounts.slowMounts;
+pub const slowMountsIn = mounts.slowMountsIn;
 pub const readMountinfo = mounts.readMountinfo;
 pub const mountsIn = mounts.mountsIn;
 pub const effectiveMounts = mounts.effectiveMounts;
