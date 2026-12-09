@@ -1984,7 +1984,12 @@ test "service: the watch-limit probe asks for one rescan, not one per probe (#80
     try settle(service);
     // This machine is at its own watch limit: nothing to tell.
     if (!service.watchFree()) return error.SkipZigTest;
-    if (maxUserWatches()) |max| if (max < service.live.watcher.count() + 3) return error.SkipZigTest;
+    const watches = watches: {
+        service.lock.lockSharedUncancelable(service.io);
+        defer service.lock.unlockShared(service.io);
+        break :watches service.live.watcher.count();
+    };
+    if (maxUserWatches()) |max| if (max < watches + 3) return error.SkipZigTest;
 
     // Due in an hour, and every probe waits an hour: the thread leaves it alone.
     const hour_ns = std.time.ns_per_hour;
