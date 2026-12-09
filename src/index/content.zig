@@ -91,4 +91,5 @@ test {
     _ = Index;
     _ = content_search;
     _ = content_find;
+    _ = @import("TextCache.zig");
 }

@@ -74,9 +74,10 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run unit tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Run unit tests matching these substrings") orelse &.{};
     const tested = [_]*std.Build.Module{ base.core, base.os, base.glibc, base.index, luart, glib, gtk, daemon, client };
     for (tested) |module| {
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = test_filters })).step);
     }
 }
 
