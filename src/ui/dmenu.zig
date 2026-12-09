@@ -51,7 +51,7 @@ const match_bytes_max = 1024;
 
 const Line = struct {
     /// What the row shows and filtering matches: valid UTF-8, on one line
-    /// (`labels.displayText`).
+    /// (`labels.displayTextAlloc`).
     text: [:0]const u8,
     /// The line's bytes as read, printed when it is chosen, when `text`
     /// shows them otherwise: not valid UTF-8 (a Latin-1 file name, shown
@@ -243,8 +243,7 @@ fn addLine(session: *Session, raw: []const u8) void {
     // Shown made valid and on one line, printed as is: left out, `find ~ |
     // lumen --dmenu` lost every file named in Latin-1 without a word
     // (MYP-447), and a U+2029 in a line took a row two lines (MYP-578).
-    line.text = labels.displayText(arena, text);
-    if (line.text.len == 0 and text.len > 0) return addLineOutOfMemory();
+    line.text = labels.displayTextAlloc(arena, text) catch return addLineOutOfMemory();
     if (!std.mem.eql(u8, line.text, text)) {
         line.raw = arena.dupe(u8, text) catch return addLineOutOfMemory();
     }
@@ -349,11 +348,16 @@ fn writeStdout(bytes: []const u8) void {
 /// Enter on a row.
 pub fn choose(ui: *Ui, index: u32) void {
     const session = ui.picker orelse return;
-    if (index >= session.lines.items.len) return;
-    const line = session.lines.items[index];
-    if (!line.selectable) return;
-    finish(ui, line.raw orelse line.text);
+    const choice = choiceAt(session.lines.items, index) orelse return;
+    finish(ui, choice);
     ui.hide();
+}
+
+fn choiceAt(lines: []const Line, index: u32) ?[]const u8 {
+    if (index >= lines.len) return null;
+    const line = lines[index];
+    if (!line.selectable) return null;
+    return line.raw orelse line.text;
 }
 
 /// Ctrl+Enter, or Enter when no row matches: answers with the typed text.
@@ -527,6 +531,41 @@ test "addLine parses rofi options and marks nonselectable rows" {
     const separated = session.lines.items[4];
     try std.testing.expectEqualStrings("report.pdf .sh", separated.text);
     try std.testing.expectEqualStrings("report.pdf\u{2029}.sh", separated.raw.?);
+}
+
+test "bidi-only dmenu lines keep a selectable blank row and their raw bytes (#82)" {
+    const bidi = "\xe2\x80\x8e";
+    const inputs = [_][]const u8{
+        "a\n" ++ bidi ++ "\nb\n",
+        "a\n" ++ bidi ++ "\x00meta\x1fwork docs\nb\n",
+    };
+    for (inputs) |input| {
+        var session: Session = .{
+            .gpa = std.testing.allocator,
+            .caller = undefined,
+            .stream = null,
+            .cancellable = undefined,
+            .arena = .init(std.testing.allocator),
+            .prompt = "",
+            .ui = undefined,
+        };
+        defer session.arena.deinit();
+        defer session.lines.deinit(session.gpa);
+
+        var lines = std.mem.splitScalar(u8, input[0 .. input.len - 1], '\n');
+        while (lines.next()) |raw| addLine(&session, raw);
+
+        try std.testing.expectEqual(3, session.lines.items.len);
+        const middle = session.lines.items[1];
+        try std.testing.expectEqualStrings(bidi, middle.raw.?);
+        const item = itemOf(session.arena.allocator(), middle, 1);
+        try std.testing.expectEqualStrings("", item.title);
+        try std.testing.expect(row_list.isSelectable(item));
+        try std.testing.expectEqual(1, item.action.pick.index);
+        try std.testing.expectEqualStrings("a", choiceAt(session.lines.items, 0).?);
+        try std.testing.expectEqualStrings(bidi, choiceAt(session.lines.items, item.action.pick.index).?);
+        try std.testing.expectEqualStrings("b", choiceAt(session.lines.items, 2).?);
+    }
 }
 
 test "headers do not take the room of the lines to choose (MYP-473)" {
