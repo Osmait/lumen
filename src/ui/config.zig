@@ -75,10 +75,10 @@ pub fn loadCss(ui: *Ui) void {
 /// Reads the settings file again and applies it, init.lua's settings over it.
 pub fn reloadSettings(ui: *Ui) void {
     os.assertMainThread();
-    const fresh = Settings.load(ui.gpa, ui.settings_path.ptr);
+    const loaded = Settings.loadStamped(ui.gpa, ui.settings_path.ptr);
     ui.settings.deinit();
-    ui.settings = fresh;
-    ui.settings_stamp = settings_mod.Stamp.of(ui.settings_path.ptr);
+    ui.settings = loaded.settings;
+    ui.settings_stamp = loaded.stamp;
     applyOverrides(ui);
     applyAppearance(ui, null);
     window_layout.applyLayout(ui);
@@ -116,20 +116,21 @@ pub fn saveSettingsPatch(ui: *Ui, patch: Settings.Patch) ?[:0]const u8 {
         }
     }
     var failure: ?[:0]const u8 = null;
-    ui.settings.savePatch(
+    if (ui.settings.savePatch(
         ui.gpa,
         ui.settings_path,
         kept[0..kept_count],
         patch,
-    ) catch |err| {
+    )) |written_stamp| {
+        ui.settings_stamp = written_stamp;
+    } else |err| {
         log.warn("saving settings: {t}", .{err});
         failure = switch (err) {
             error.TooLarge => "Settings not saved: settings.conf would pass 64 KB",
             else => "Could not save the settings",
         };
-    };
+    }
     applyOverrides(ui);
-    ui.settings_stamp = settings_mod.Stamp.of(ui.settings_path.ptr);
     applyAppearance(ui, null);
     window_layout.applyLayout(ui);
     applyIconTheme(ui);

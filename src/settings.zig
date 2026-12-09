@@ -175,7 +175,7 @@ pub const Settings = struct {
         // version does not take leaves the setting as it is, and is not
         // what a save writes for it (MYP-576).
         var applied_keys: std.StringHashMapUnmanaged(void) = .empty;
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        var lines = std.mem.splitScalar(u8, stripUtf8Bom(text), '\n');
         while (lines.next()) |raw_line| {
             const raw_trimmed = std.mem.trim(u8, raw_line, " \t\r");
             if (raw_trimmed.len == 0) continue;
@@ -867,10 +867,12 @@ pub const Settings = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
+        const body = stripUtf8Bom(original);
+
         // The `[open-with]` keys the file has a line for, as `open_with`
         // holds them.
         var open_with_in_file: std.StringHashMapUnmanaged(void) = .empty;
-        var scan: FileLines = .{ .rest = original };
+        var scan: FileLines = .{ .rest = body };
         while (scan.next()) |line| {
             if (line.section != .open_with) continue;
             const key = line.key orelse continue;
@@ -889,9 +891,9 @@ pub const Settings = struct {
         var blank_from: ?usize = null;
         // Whether the part of the file being written has a line yet.
         var part_written = false;
-        var lines: FileLines = .{ .rest = original };
+        var lines: FileLines = .{ .rest = body };
         while (lines.next()) |line| {
-            const offset = @intFromPtr(line.raw.ptr) - @intFromPtr(original.ptr);
+            const offset = @intFromPtr(line.raw.ptr) - @intFromPtr(body.ptr);
             if (line.blank) {
                 if (blank_from == null) blank_from = offset;
                 continue;
@@ -910,7 +912,7 @@ pub const Settings = struct {
                 section = line.section;
                 part_written = false;
             }
-            if (blank_from) |from| try writer.writeAll(original[from..offset]);
+            if (blank_from) |from| try writer.writeAll(body[from..offset]);
             blank_from = null;
             part_written = true;
             const key = line.key orelse {
@@ -958,7 +960,7 @@ pub const Settings = struct {
             _ = try settings.writeMissingOpenWith(writer, &open_with_in_file);
             open_with_added = true;
         }
-        if (blank_from) |from| try writer.writeAll(original[from..]);
+        if (blank_from) |from| try writer.writeAll(body[from..]);
         if (!open_with_added and settings.hasOpenWithMissing(&open_with_in_file)) {
             try writer.writeAll("\n" ++ open_with_heading);
             _ = try settings.writeMissingOpenWith(writer, &open_with_in_file);
@@ -1008,6 +1010,31 @@ pub const Settings = struct {
     ) bool {
         for (settings.open_with.keys()) |key| if (!in_file.contains(key)) return true;
         return false;
+    }
+
+    pub const Loaded = struct {
+        settings: Settings,
+        stamp: Stamp,
+    };
+
+    /// Reads `path` and returns its settings with the `Stamp` taken before
+    /// reading: a change landing during the read then causes one extra reload
+    /// instead of being marked as seen and lost.
+    pub fn loadStamped(gpa: std.mem.Allocator, path: [*:0]const u8) Loaded {
+        return loadStampedWithHook(gpa, path, null);
+    }
+
+    fn loadStampedWithHook(
+        gpa: std.mem.Allocator,
+        path: [*:0]const u8,
+        after_stamp: ?*const fn ([*:0]const u8) void,
+    ) Loaded {
+        const stamp = Stamp.of(path);
+        if (after_stamp) |hook| hook(path);
+        return .{
+            .settings = load(gpa, path),
+            .stamp = stamp,
+        };
     }
 
     /// Reads `path`; a missing or unreadable file gives the defaults. When the
@@ -1069,13 +1096,14 @@ pub const Settings = struct {
 
     /// Re-reads `path` before applying `patch` so external edits made while
     /// Settings was open are preserved instead of overwritten from memory.
+    /// Returns the `Stamp` of the file written.
     pub fn savePatch(
         settings: *Settings,
         gpa: std.mem.Allocator,
         path: [:0]const u8,
         kept: []const []const u8,
         patch: Patch,
-    ) SaveError!void {
+    ) SaveError!Stamp {
         if (patch == .all) return settings.save(gpa, path, kept);
         if (settings.incomplete) return error.Incomplete;
         var disk = load(gpa, path.ptr);
@@ -1111,9 +1139,10 @@ pub const Settings = struct {
             },
         }
         if (disk.incomplete) return error.Incomplete;
-        try disk.save(gpa, path, kept);
+        const written_stamp = try disk.save(gpa, path, kept);
         settings.deinit();
         settings.* = disk;
+        return written_stamp;
     }
 
     pub const SaveError = sys.Error || WriteOverError || error{ Incomplete, TooLarge };
@@ -1123,12 +1152,13 @@ pub const Settings = struct {
     /// files. The keys in `kept` keep the values the file has now. An
     /// existing file keeps its layout and the user's comments (`writeOver`);
     /// a new or empty one is written whole, with a comment for each setting.
+    /// Returns the `Stamp` of the committed inode before `rename`.
     pub fn save(
         settings: *const Settings,
         gpa: std.mem.Allocator,
         path: [:0]const u8,
         kept: []const []const u8,
-    ) SaveError!void {
+    ) SaveError!Stamp {
         if (settings.incomplete) return error.Incomplete;
         if (std.mem.findScalarLast(u8, path, '/')) |slash| try sys.mkdirP(path[0..slash]);
         var original: std.ArrayList(u8) = .empty;
@@ -1137,15 +1167,16 @@ pub const Settings = struct {
             .missing, .whole => {},
             .cut, .failed => return error.Incomplete,
         }
-        var file = parse(gpa, original.items);
+        const original_text = stripUtf8Bom(original.items);
+        var file = parse(gpa, original_text);
         defer file.deinit();
         if (file.incomplete) return error.Incomplete;
         var output: std.Io.Writer.Allocating = .init(gpa);
         defer output.deinit();
-        if (std.mem.trim(u8, original.items, " \t\r\n").len == 0) {
+        if (std.mem.trim(u8, original_text, " \t\r\n").len == 0) {
             try settings.writeKeeping(&output.writer, &file, kept);
         } else {
-            try settings.writeOver(gpa, &output.writer, original.items, &file, kept);
+            try settings.writeOver(gpa, &output.writer, original_text, &file, kept);
         }
         // `load` reads no more than this: a longer file would come back
         // incomplete and refuse every later save. The file on disk stays.
@@ -1155,7 +1186,10 @@ pub const Settings = struct {
         // repository (stow, home-manager) silently became a copy.
         var target_buffer: [glibc.path_max:0]u8 = undefined;
         const target = linkTarget(path, &target_buffer) orelse path;
-        try sys.writeFileAtomic(target, output.written());
+        var atomic = try sys.AtomicFile.create(target);
+        errdefer atomic.abort();
+        try atomic.write(output.written());
+        return try atomic.commitStamped();
     }
 
     /// What `path` resolves to when it is a symbolic link to an existing
@@ -1197,6 +1231,12 @@ pub const Settings = struct {
 };
 
 pub const Stamp = sys.Stamp;
+
+const utf8_bom = "\xEF\xBB\xBF";
+
+fn stripUtf8Bom(text: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, text, utf8_bom)) text[utf8_bom.len..] else text;
+}
 
 fn parseBool(text: []const u8) ?bool {
     const words_true = [_][]const u8{ "true", "on", "yes", "1" };
@@ -1402,8 +1442,8 @@ test "save is atomic and owner-only; load survives a missing file" {
     var settings = Settings.init(testing.allocator);
     defer settings.deinit();
     try testing.expect(settings.setChoice(.text_size, "small"));
-    try settings.save(testing.allocator, path, &.{});
-    const before = Stamp.of(path);
+    const before = try settings.save(testing.allocator, path, &.{});
+    try testing.expect(before.eql(Stamp.of(path)));
     var back = Settings.load(testing.allocator, path);
     defer back.deinit();
     try testing.expectEqual(TextSize.small, back.text_size);
@@ -1414,13 +1454,14 @@ test "save is atomic and owner-only; load survives a missing file" {
     try testing.expectEqual(@as(u32, 0o600), status.mode & 0o777);
 
     try testing.expect(settings.setChoice(.text_size, "large"));
-    try settings.save(testing.allocator, path, &.{});
-    try testing.expect(!Stamp.of(path).eql(before));
+    const after = try settings.save(testing.allocator, path, &.{});
+    try testing.expect(after.eql(Stamp.of(path)));
+    try testing.expect(!after.eql(before));
 
     // Keys init.lua sets keep the file's values when saving.
     try testing.expect(settings.setChoice(.width, "wide"));
     try testing.expect(settings.setChoice(.text_size, "small"));
-    try settings.save(testing.allocator, path, &.{"width"});
+    _ = try settings.save(testing.allocator, path, &.{"width"});
     var kept = Settings.load(testing.allocator, path);
     defer kept.deinit();
     try testing.expectEqual(Width.default, kept.width);
@@ -1506,7 +1547,8 @@ test "saving through a link writes where it points, the link stays" {
     var settings = Settings.load(testing.allocator, link.ptr);
     defer settings.deinit();
     try testing.expect(settings.setChoice(.editor, "hx"));
-    try settings.save(testing.allocator, link, &.{});
+    const link_stamp = try settings.save(testing.allocator, link, &.{});
+    try testing.expect(link_stamp.eql(Stamp.of(link.ptr)));
     var back = Settings.load(testing.allocator, real.ptr);
     defer back.deinit();
     try testing.expectEqualStrings("hx", back.editor);
@@ -1584,9 +1626,10 @@ test "savePatch preserves external edits to settings.conf made after load" {
     try sys.writeFile(path, "width = wide\nsuggestions = true\nfuture_manual = preserve-me\n");
 
     settings.setToggle(.suggestions, false);
-    try settings.savePatch(testing.allocator, path, &.{}, .{
+    const patch_stamp = try settings.savePatch(testing.allocator, path, &.{}, .{
         .toggle = .{ .key = .suggestions, .value = false },
     });
+    try testing.expect(patch_stamp.eql(Stamp.of(path)));
 
     var reloaded = Settings.load(testing.allocator, path);
     defer reloaded.deinit();
@@ -1851,7 +1894,7 @@ test "save keeps an existing file's comments, a new one is written whole (MYP-56
 
     var settings = Settings.load(testing.allocator, path);
     defer settings.deinit();
-    try settings.save(testing.allocator, path, &.{});
+    _ = try settings.save(testing.allocator, path, &.{});
     var whole: std.Io.Writer.Allocating = .init(testing.allocator);
     defer whole.deinit();
     try settings.write(&whole.writer);
@@ -1871,7 +1914,7 @@ test "save keeps an existing file's comments, a new one is written whole (MYP-56
     );
     defer testing.allocator.free(edited);
     try sys.writeFile(path, edited);
-    try settings.savePatch(testing.allocator, path, &.{}, .{
+    _ = try settings.savePatch(testing.allocator, path, &.{}, .{
         .text = .{ .key = .theme, .value = "nord" },
     });
     text.clearRetainingCapacity();
@@ -1886,4 +1929,86 @@ test "save keeps an existing file's comments, a new one is written whole (MYP-56
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, text.items);
     try testing.expectEqualStrings("nord", settings.theme);
+}
+
+test "UTF-8 BOM at the start of settings.conf is stripped on parse and repaired on save (#83)" {
+    var parsed = Settings.parse(testing.allocator, "\xEF\xBB\xBFtheme = nord\ntext_size = large\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("nord", parsed.theme);
+    try testing.expectEqual(TextSize.large, parsed.text_size);
+    try testing.expectEqual(@as(usize, 0), parsed.unknown.items.len);
+
+    // Saving / patching over a BOM-prefixed file strips the BOM and keeps the
+    // first setting effective.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try sys.tmpDirPath(&tmp_dir, &dir_buffer);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, "{s}/settings.conf", .{dir}, 0);
+
+    try sys.writeFile(path, "\xEF\xBB\xBFtheme = nord\ntext_size = small\n");
+    var settings = Settings.load(testing.allocator, path);
+    defer settings.deinit();
+    try testing.expectEqualStrings("nord", settings.theme);
+    try testing.expectEqual(TextSize.small, settings.text_size);
+
+    _ = try settings.savePatch(testing.allocator, path, &.{}, .{
+        .choice = .{ .key = .text_size, .value = "large" },
+    });
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(testing.allocator);
+    try testing.expectEqual(Settings.Read.whole, Settings.readText(testing.allocator, path, &raw));
+    try testing.expect(!std.mem.startsWith(u8, raw.items, utf8_bom));
+    try testing.expectStringStartsWith(raw.items, "theme = nord\ntext_size = large\n");
+
+    var reloaded = Settings.load(testing.allocator, path);
+    defer reloaded.deinit();
+    try testing.expectEqualStrings("nord", reloaded.theme);
+    try testing.expectEqual(TextSize.large, reloaded.text_size);
+
+    // A BOM-only file is treated as empty and written cleanly without a BOM.
+    try sys.writeFile(path, "\xEF\xBB\xBF\n");
+    _ = try reloaded.save(testing.allocator, path, &.{});
+    raw.clearRetainingCapacity();
+    try testing.expectEqual(Settings.Read.whole, Settings.readText(testing.allocator, path, &raw));
+    try testing.expect(!std.mem.startsWith(u8, raw.items, utf8_bom));
+}
+
+test "loadStamped takes the stamp before reading so a concurrent replace reloads (#84)" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try sys.tmpDirPath(&tmp_dir, &dir_buffer);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, "{s}/settings.conf", .{dir}, 0);
+
+    try sys.writeFileAtomic(path, "theme = dracula\n");
+
+    // Simulate an editor rename-saving a new file right after the stamp is
+    // taken and before Settings.load reads it.
+    var first = Settings.loadStampedWithHook(testing.allocator, path, struct {
+        fn replace(target: [*:0]const u8) void {
+            sys.writeFileAtomic(std.mem.span(target), "theme = nord\n") catch unreachable;
+        }
+    }.replace);
+    defer first.settings.deinit();
+
+    // The stamp belongs to the file before the replacement, so the next check
+    // sees a mismatch and reloads the newer file.
+    try testing.expect(!first.stamp.eql(Stamp.of(path)));
+
+    var second = Settings.loadStamped(testing.allocator, path);
+    defer second.settings.deinit();
+    try testing.expectEqualStrings("nord", second.settings.theme);
+    try testing.expect(second.stamp.eql(Stamp.of(path)));
+
+    // savePatch returns the stamp of the inode it wrote; an external
+    // replacement right after save still mismatches it.
+    const written_stamp = try second.settings.savePatch(testing.allocator, path, &.{}, .{
+        .choice = .{ .key = .text_size, .value = "large" },
+    });
+    try testing.expect(written_stamp.eql(Stamp.of(path)));
+    try sys.writeFileAtomic(path, "theme = gruvbox\ntext_size = large\n");
+    try testing.expect(!written_stamp.eql(Stamp.of(path)));
 }

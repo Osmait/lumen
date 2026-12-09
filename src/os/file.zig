@@ -350,9 +350,17 @@ pub const AtomicFile = struct {
     }
 
     pub fn commit(file: *AtomicFile) Error!void {
+        _ = try file.commitStamped();
+    }
+
+    /// Commits the file and returns the `Stamp` of the committed inode,
+    /// taken from its open descriptor before `rename` so a concurrent
+    /// replacement after `rename` cannot be mistaken for this write.
+    pub fn commitStamped(file: *AtomicFile) Error!os.Stamp {
         assert(file.fd >= 0);
         errdefer file.abort();
         _ = try check(linux.fsync(file.fd));
+        const written_stamp = os.Stamp.ofFd(file.fd);
         close(file.fd);
         file.fd = -1;
         try rename(
@@ -360,6 +368,7 @@ pub const AtomicFile = struct {
             file.final_path[0..file.final_path_len :0],
         );
         fsyncParentDir(file.final_path[0..file.final_path_len]);
+        return written_stamp;
     }
 
     /// Safe to call after a failed `commit` (it already aborted).
