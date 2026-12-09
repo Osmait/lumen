@@ -143,6 +143,7 @@ fn writeSpans(writer: *std.Io.Writer, line: []const u8, depth: u8) Error!void {
     assert(depth <= span_depth_max);
     // Searches for closing markers, each picking up where the last ended.
     var triple_star: Finder = .{ .marker = "***", .after_text = true };
+    var triple_double: TripleDoubleStar = .{};
     var bold: Finder = .{ .marker = "**", .after_text = true };
     var star: Finder = .{ .marker = "*", .after_text = true, .single_marker_only = true };
     var underscore: Finder = .{
@@ -203,7 +204,7 @@ fn writeSpans(writer: *std.Io.Writer, line: []const u8, depth: u8) Error!void {
             const triple_maybe = if (char == '*') closing(line, index + 1, &triple_star) else null;
             if (triple_maybe) |triple_end| {
                 const triple_first = end_maybe == null or triple_end < end_maybe.?;
-                if (triple_first and hasDoubleStar(line[index + 1 .. triple_end])) {
+                if (triple_first and triple_double.has(line, index + 1, triple_end)) {
                     try writer.writeAll("<i>");
                     try writeSpans(writer, line[index + 1 .. triple_end + 2], depth + 1);
                     try writer.writeAll("</i>");
@@ -271,6 +272,56 @@ fn hasUnclosedSingleStar(slice: []const u8) bool {
         i += 1;
     }
     return open;
+}
+
+/// Maximum total bytes `TripleDoubleStar` may scan per line, as a multiple of
+/// `line.len`. Past this cap, further rescans treat the run as having no `**`
+/// (plain text), keeping rendering linear even when unclosed `*` markers are
+/// separated by `**` or `` ` `` before a trailing `***`.
+const double_star_scan_factor = 32;
+
+/// Memoizes whether `line[start..triple_end]` has an unclosed `**` opener
+/// outside inline code (before a shared `***` closing run, MYP-773), so
+/// repeated unclosed `*` markers before the same `***` do not rescan to
+/// `triple_end` (quadratic).
+const TripleDoubleStar = struct {
+    checked_start: usize = 0,
+    checked_end: ?usize = null,
+    has_double: bool = false,
+    scanned_bytes: usize = 0,
+
+    fn has(cache: *TripleDoubleStar, line: []const u8, start: usize, triple_end: usize) bool {
+        assert(start <= triple_end and triple_end <= line.len);
+        if (cache.checked_end == triple_end and start >= cache.checked_start) {
+            if (!gapCanChangeState(line, cache.checked_start, start, triple_end)) {
+                cache.checked_start = start;
+                return cache.has_double;
+            }
+        }
+        const scan_budget = line.len *| double_star_scan_factor;
+        if (cache.scanned_bytes >= scan_budget) {
+            cache.checked_end = null;
+            return false;
+        }
+        const result = hasDoubleStar(line[start..triple_end]);
+        cache.scanned_bytes +|= triple_end - start;
+        cache.checked_start = start;
+        cache.checked_end = triple_end;
+        cache.has_double = result;
+        return result;
+    }
+};
+
+/// Whether scanning `line[start..end]` could diverge from the cached scan of
+/// `line[cached_start..end]`: any `` ` `` or `**` starting in the gap
+/// `[cached_start, start)` (including a `**` straddling `start`) can change
+/// the `**`-open state or backtick pairing.
+fn gapCanChangeState(line: []const u8, cached_start: usize, start: usize, end: usize) bool {
+    assert(cached_start <= start and start <= end);
+    if (cached_start == start) return false;
+    if (std.mem.findScalar(u8, line[cached_start..start], '`') != null) return true;
+    const star_end = @min(start + 1, end);
+    return std.mem.find(u8, line[cached_start..star_end], "**") != null;
 }
 
 /// True if `slice` contains an unclosed `**` opener outside inline code
@@ -495,6 +546,8 @@ test "inline spans" {
     try expectMarkup("*italic **bold***", "<i>italic <b>bold</b></i>");
     try expectMarkup("**bold***", "<b>bold</b>*");
     try expectMarkup("*italic***", "*italic***");
+    try expectMarkup("*open ` *italic **bold***", "*open ` <i>italic <b>bold</b></i>");
+    try expectMarkup("*a *** *b c**d***", "*a *** <i>b c<b>d</b></i>");
     try expectMarkup(
         "[Zig](https://en.wikipedia.org/wiki/Zig_(programming_language))",
         "<a href=\"https://en.wikipedia.org/wiki/Zig_(programming_language)\">Zig</a>",
@@ -596,6 +649,35 @@ test "searches that pick up where the last ended find what a fresh one does" {
     }
 }
 
+test "memoized double-star checks match a fresh scan" {
+    var prng: std.Random.DefaultPrng = .init(13);
+    const random = prng.random();
+    const alphabet = "**` a";
+    var line: [64]u8 = undefined;
+    for (0..2000) |_| {
+        for (&line) |*char| char.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        // Fixed end (same `***` run for all openers).
+        var cache: TripleDoubleStar = .{};
+        var start: usize = 0;
+        while (start <= line.len) : (start += 1 + random.uintLessThan(usize, 4)) {
+            const want = hasDoubleStar(line[start..]);
+            try testing.expectEqual(want, cache.has(&line, start, line.len));
+        }
+        // Non-decreasing `end` (advancing across multiple `***` runs).
+        var advancing: TripleDoubleStar = .{};
+        var end: usize = 0;
+        start = 0;
+        while (start <= line.len) : (start += 1 + random.uintLessThan(usize, 4)) {
+            if (end < start) end = start;
+            if (end < line.len and random.boolean()) {
+                end += random.uintLessThan(usize, line.len - end + 1);
+            }
+            const want = hasDoubleStar(line[start..end]);
+            try testing.expectEqual(want, advancing.has(&line, start, end));
+        }
+    }
+}
+
 test "a long line of unclosed markers takes linear time" {
     // Each pattern opened a span the rest of the line could not close: a
     // search to the end of the line for every marker (minutes, not ms, at
@@ -628,6 +710,21 @@ test "a long line of unclosed markers takes linear time" {
     markup.clearRetainingCapacity();
     try toMarkup(&markup.writer, source);
     try testing.expect(markup.written().len >= source.len);
+
+    // Many unclosed `*` markers before a trailing `***`: linear even when
+    // separated by `**` or `` ` `` (#78).
+    const triple_patterns = [_][]const u8{ " *a", " *a **b** ", " *a b**c", " *a `b` " };
+    const trailer = "a***";
+    for (triple_patterns) |pattern| {
+        const repeats = 200_000 / pattern.len;
+        const triple_source = try testing.allocator.alloc(u8, repeats * pattern.len + trailer.len);
+        defer testing.allocator.free(triple_source);
+        for (0..repeats) |i| @memcpy(triple_source[i * pattern.len ..][0..pattern.len], pattern);
+        @memcpy(triple_source[repeats * pattern.len ..], trailer);
+        markup.clearRetainingCapacity();
+        try toMarkup(&markup.writer, triple_source);
+        try testing.expect(markup.written().len >= triple_source.len);
+    }
 }
 
 test "spans nest no deeper than span_depth_max, whatever the input" {

@@ -87,6 +87,7 @@ pub fn parseItems(
     const rows_count = @min(lua.rawLen(L, rows), rows_max);
     const items = arena.alloc(Item, rows_count) catch lua.oom(L);
     for (items, 0..) |*item, row_index| {
+        if (lua.pastDeadline(L)) lua.raise(L, "timed out", .{});
         const mark: lua.StackMark = .init(L);
         defer mark.restore(L);
         var where_buffer: [24]u8 = undefined;
@@ -544,4 +545,33 @@ test "long markdown is cut at a line's end, short markdown is whole" {
     long[markdown_shown_bytes_max - 10] = '\n';
     const shown = markdownShown(&long);
     try std.testing.expectEqual(@as(usize, markdown_shown_bytes_max - 10), shown.len);
+}
+
+test "parseItems stops when past the deadline" {
+    var budget: lua.Budget = .{ .bytes_max = 1 << 20 };
+    const L = lua.newState(&budget) orelse return error.OutOfMemory;
+    defer lua.close(L);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const Context = struct {
+        arena: std.mem.Allocator,
+        budget: *lua.Budget,
+        fn run(state: *lua.State, ctx: *@This()) void {
+            // Row 2 is invalid (number); if `parseItems` did not check the
+            // deadline between rows it would fail with a type error instead.
+            lua.loadString(state, "return { 'row one', 123 }");
+            lua.call(state, 0, 1);
+            ctx.budget.deadline_ns = 0;
+            _ = parseItems(state, ctx.arena, lua.absIndex(state, -1), .{
+                .list_generation = @fromBackingInt(@intCast(1)),
+                .command = @fromBackingInt(@intCast(0)),
+                .extension_id = "test",
+            }, items_max);
+        }
+    };
+    var context: Context = .{ .arena = arena.allocator(), .budget = &budget };
+    const message = lua.protect(L, arena.allocator(), Context, &context, Context.run) orelse
+        return error.TestExpectedError;
+    try std.testing.expect(std.mem.find(u8, message, "timed out") != null);
 }
