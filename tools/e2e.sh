@@ -37,7 +37,8 @@ BIN=$(realpath "${1:-zig-out/bin/lumen}")
 [[ -n "${WAYLAND_DISPLAY:-}" ]] || { echo "e2e: no Wayland session, skipping"; exit 0; }
 # A window cannot draw on a monitor that is off: GTK waits for a frame that
 # never comes, and so would every --dump after it.
-if command -v hyprctl >/dev/null && hyprctl -j monitors 2>/dev/null | grep -q '"dpmsStatus": *false'; then
+if command -v hyprctl >/dev/null && monitors=$(hyprctl -j monitors 2>/dev/null) &&
+    grep -q '"dpmsStatus": *false' <<<"$monitors"; then
     echo "e2e: a monitor is off (DPMS); turn it on (hyprctl dispatch dpms on) and run again" >&2
     exit 2
 fi
