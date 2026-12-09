@@ -2230,7 +2230,8 @@ fn setMtime(path: [:0]const u8, mtime_s: i64) !void {
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
 }
 
-/// Counts files whose names start with `prefix`, excluding cache markers.
+/// Files in the text cache whose name starts with `prefix`, excluding dot-names
+/// (`TextCache.retryFailed`'s markers) and `CACHEDIR.TAG`.
 fn countText(service: *ContentService, prefix: []const u8) !usize {
     var text_dir_buffer: paths.Buffer = undefined;
     const directory = service.text_cache.directory;
