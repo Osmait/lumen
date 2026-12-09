@@ -564,8 +564,8 @@ test "parseItems stops when past the deadline" {
             lua.call(state, 0, 1);
             ctx.budget.deadline_ns = 0;
             _ = parseItems(state, ctx.arena, lua.absIndex(state, -1), .{
-                .list_generation = @enumFromInt(1),
-                .command = @enumFromInt(0),
+                .list_generation = @fromBackingInt(@intCast(1)),
+                .command = @fromBackingInt(@intCast(0)),
                 .extension_id = "test",
             }, items_max);
         }
