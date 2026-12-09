@@ -989,7 +989,14 @@ fn logOutOfMemory(what: []const u8) void {
 const Diff = struct {
     gone: []u32,
     added: []content.DocIn,
+    /// Unchanged indexed documents whose extracted text is missing from the
+    /// cache. Once extracted again they are indexed again as well
+    /// (`reindexReextracted`): the new text need not be the one their
+    /// postings came from (`TextCache.retryFailed`, a cache key suffix
+    /// bumped, an extractor upgraded before the cache was cleaned).
     reextract: []content.DocIn = &.{},
+    /// One per `reextract`: its id in the index.
+    reextract_ids: []const u32 = &.{},
     /// Documents to retry that still wait out their backoff, as they were
     /// (`indexedChanges`): kept for the next check.
     waiting: []const RetryEntry = &.{},
@@ -1025,6 +1032,7 @@ fn diff(
     var gone: std.ArrayList(u32) = .empty;
     var added: std.ArrayList(content.DocIn) = .empty;
     var reextract: std.ArrayList(content.DocIn) = .empty;
+    var reextract_ids: std.ArrayList(u32) = .empty;
     var replaced: std.ArrayList(u32) = .empty;
     for (docs) |doc| {
         if (ids.get(doc.path)) |id| {
@@ -1032,6 +1040,7 @@ fn diff(
             if (unchanged(index, id, doc)) {
                 if (doc.source == .extracted and !service.textCached(doc)) {
                     try reextract.append(arena, doc);
+                    try reextract_ids.append(arena, id);
                 }
                 continue;
             }
@@ -1052,6 +1061,7 @@ fn diff(
         .gone = gone.items,
         .added = added.items,
         .reextract = reextract.items,
+        .reextract_ids = reextract_ids.items,
         .replaced = replaced.items,
     };
 }
@@ -1239,6 +1249,7 @@ fn indexedChanges(
     var gone: std.ArrayList(u32) = .empty;
     var added: std.ArrayList(content.DocIn) = .empty;
     var reextract: std.ArrayList(content.DocIn) = .empty;
+    var reextract_ids: std.ArrayList(u32) = .empty;
     var replaced: std.ArrayList(u32) = .empty;
     var path_buffer: paths.Buffer = undefined;
     for (0..index.docs_count) |doc_index| {
@@ -1259,8 +1270,9 @@ fn indexedChanges(
             const same = stat.mtime == doc.mtime and
                 stat.size == doc.size and
                 stat.ctime == doc.ctime;
-            // Its extracted text gone from the cache (a cleaner emptied it):
-            // re-extract into the cache without rebuilding the index.
+            // Its extracted text gone from the cache (a cleaner emptied it,
+            // `retryFailed`, a cache key suffix bumped): extracted again,
+            // then indexed again (`reindexReextracted`).
             if (same) {
                 if (doc.source == .extracted and !service.textCached(doc)) {
                     try reextract.append(arena, .{
@@ -1270,6 +1282,7 @@ fn indexedChanges(
                         .source = doc.source,
                         .ctime = doc.ctime,
                     });
+                    try reextract_ids.append(arena, id);
                 }
                 continue;
             }
@@ -1318,6 +1331,7 @@ fn indexedChanges(
         .gone = gone.items,
         .added = added.items,
         .reextract = reextract.items,
+        .reextract_ids = reextract_ids.items,
         .waiting = waiting.items,
         .replaced = replaced.items,
     };
@@ -1353,15 +1367,6 @@ fn slowMountsBelow(arena: std.mem.Allocator, root: []const u8) []const []const u
     return below.items;
 }
 
-fn publishVersionBump(service: *ContentService) void {
-    const next_version = service.version.load(.monotonic) + 1;
-    service.lock.lockUncancelable(service.io);
-    service.index.?.version.store(next_version, .release);
-    service.version.store(next_version, .release);
-    service.lock.unlock(service.io);
-    if (service.options.on_published) |hook| hook.callback(hook.context);
-}
-
 fn refresh(service: *ContentService) void {
     service.assertWorkerThread();
     service.counters.check_ns_last.store(sys.monotonicNs(), .release);
@@ -1390,23 +1395,12 @@ fn refresh(service: *ContentService) void {
         changed.added.len == 0 and
         changed.reextract.len == 0)
     {
-        return service.finishUnbuilt(listed, null, false);
+        return service.finishUnbuilt(listed, null);
     }
 
     service.counters.building.store(true, .release);
     defer service.counters.building.store(false, .release);
     defer @import("root.zig").trimHeap();
-    // Only missing cached texts for unchanged indexed documents: extract them
-    // back into TextCache without rebuilding or deleting them via dropStale.
-    if (service.index != null and !damaged and changed.gone.len == 0 and changed.added.len == 0) {
-        const extract_start_ns = sys.monotonicNs();
-        const reextracted = service.extractMissing(arena, changed.reextract, true, null) orelse
-            return;
-        service.counters.extract_ns_last.store(sys.monotonicNs() - extract_start_ns, .monotonic);
-        if (service.stop.load(.acquire)) return;
-        const retry = [_][]const RetryEntry{ reextracted.retry, changed.waiting };
-        return service.finishUnbuilt(listed, &retry, reextracted.docs.len > 0);
-    }
     service.rebuild(arena, .{
         .changed = changed,
         .docs = docs,
@@ -1431,6 +1425,9 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     var changed = found.changed;
     var docs = found.docs;
     var listed = found.listed;
+    // Judged before the documents re-extracted join `gone` (below): after a
+    // whole text cache was cleaned, this update may take out many rows, and
+    // the garbage they leave makes the next check build whole.
     var whole = service.wantsWhole(changed);
     // A whole build indexes every file: they must be listed.
     if (whole and docs == null) {
@@ -1451,14 +1448,19 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     const extracted = service.extractMissing(arena, to_extract, false, &replaced) orelse return;
     const kept = service.keepReplaced(arena, &replaced, extracted, &changed, whole) orelse return;
     if (whole) docs = kept else changed.added = kept;
-    // What failed to re-extract keeps its attempts and backoff.
+    // What failed to re-extract keeps its attempts and backoff, and stays
+    // in the index as it was; what was extracted again is indexed again.
     var reextract_retry: []const RetryEntry = &.{};
-    var reextracted_count: usize = 0;
     if (!whole and changed.reextract.len > 0) {
-        const reextracted = service.extractMissing(arena, changed.reextract, true, null) orelse
+        // A copy: `extractMissing` compacts what it is given in place, and
+        // `changed.reextract` must stay in step with `reextract_ids`.
+        const to_reextract = arena.dupe(content.DocIn, changed.reextract) catch
+            return logOutOfMemory("extracting documents again");
+        const reextracted = service.extractMissing(arena, to_reextract, true, null) orelse
             return;
         reextract_retry = reextracted.retry;
-        reextracted_count = reextracted.docs.len;
+        reindexReextracted(arena, &changed, reextracted.docs) catch
+            return logOutOfMemory("indexing documents extracted again");
     }
     service.counters.extract_ns_last.store(sys.monotonicNs() - start_ns, .monotonic);
     if (service.stop.load(.acquire)) return;
@@ -1467,8 +1469,7 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     const retry = [_][]const RetryEntry{ extracted.retry, reextract_retry, changed.waiting };
     // Only documents to retry, which failed again.
     if (!whole and changed.gone.len == 0 and changed.added.len == 0) {
-        const bump = reextracted_count > 0 and service.index != null;
-        return service.finishUnbuilt(listed, &retry, bump);
+        return service.finishUnbuilt(listed, &retry);
     }
     const input: BuildInput = if (whole) .{ .whole = docs.? } else .{ .update = changed };
     if (!service.buildAndPublish(arena, input, changed, &retry)) return;
@@ -1477,19 +1478,47 @@ fn rebuild(service: *ContentService, arena: std.mem.Allocator, found: Found) voi
     if (listed != null) service.sweepText(.{ .delete = true });
 }
 
+/// Puts the unchanged documents whose text was extracted again through an
+/// update (#77): `extracted` is what `extractMissing` left of a copy of
+/// `changed.reextract`, in its order. Each is taken out under its id and
+/// added back as it is, so its postings come from the text cached now,
+/// not the one indexed before (none, after `TextCache.retryFailed`; the
+/// text of an older extractor, after a cache key suffix was bumped). Its
+/// text stays: `TextCache.dropStale` keeps the versions added again.
+fn reindexReextracted(
+    arena: std.mem.Allocator,
+    changed: *Diff,
+    extracted: []const content.DocIn,
+) std.mem.Allocator.Error!void {
+    assert(changed.reextract.len == changed.reextract_ids.len);
+    if (extracted.len == 0) return;
+    const gone = try arena.alloc(u32, changed.gone.len + extracted.len);
+    const added = try arena.alloc(content.DocIn, changed.added.len + extracted.len);
+    @memcpy(gone[0..changed.gone.len], changed.gone);
+    @memcpy(added[0..changed.added.len], changed.added);
+    var next: usize = 0;
+    for (changed.reextract, changed.reextract_ids) |doc, id| {
+        if (next == extracted.len) break;
+        if (!std.mem.eql(u8, doc.path, extracted[next].path)) continue;
+        gone[changed.gone.len + next] = id;
+        added[changed.added.len + next] = extracted[next];
+        next += 1;
+    }
+    assert(next == extracted.len);
+    changed.gone = gone;
+    changed.added = added;
+}
+
 /// The end of a check that built no index: what it listed and what is left
-/// to retry (`retry`, when it extracted) are kept, texts extracted again
-/// get a new version (`reextracted`: a query re-run finds them), and an
-/// index that could not be saved before is saved.
+/// to retry (`retry`, when it extracted) are kept, and an index that could
+/// not be saved before is saved.
 fn finishUnbuilt(
     service: *ContentService,
     listed: ?ListingStamp,
     retry: ?[]const []const RetryEntry,
-    reextracted: bool,
 ) void {
     service.commitListing(listed);
     if (retry) |parts| service.commitRetry(parts);
-    if (reextracted) service.publishVersionBump();
     if (service.worker.unsaved) service.retrySave();
     if (listed != null) service.sweepText(.{ .delete = true });
 }
@@ -3063,17 +3092,84 @@ test "content service: missing cached text is re-extracted and kept instead of d
     }).?;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(cached_txt)));
     try testing.expect(!sys.exists(cached_txt));
+    const version_before = service.indexVersion();
 
-    // Poke: must re-extract without rebuilding the index, and must NOT delete cached_txt!
+    // Poke: re-extracted, then indexed again from that text as an update
+    // (#77), which must NOT delete cached_txt as the text of a version gone.
     try pokeAndWait(service);
     try testing.expectEqual(@as(u32, 2), service.status().extractions);
-    try testing.expectEqual(@as(u32, 1), service.status().builds);
+    try testing.expectEqual(@as(u32, 2), service.status().builds);
+    try testing.expectEqual(@as(u32, 1), service.status().updates);
+    try testing.expect(service.indexVersion() > version_before);
     try testing.expect(sys.exists(cached_txt));
     try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "okapi")).len);
 
-    // Next poke: cached text is back, so nothing is extracted again.
+    // Next poke: cached text is back, so nothing is extracted or built again.
     try pokeAndWait(service);
     try testing.expectEqual(@as(u32, 2), service.status().extractions);
+    try testing.expectEqual(@as(u32, 2), service.status().builds);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "okapi")).len);
+}
+
+test "content service: a document indexed with an empty text is searchable once its text is extracted again" {
+    // #77: re-extraction only refilled the text cache, so a document indexed
+    // with no postings (an extraction that failed for a reason fixed since,
+    // `TextCache.retryFailed`) stayed unsearchable until the file changed.
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (!haveTool("zip") or !haveTool("unzip")) return error.SkipZigTest;
+    var odt_buffer: paths.Buffer = undefined;
+    const odt = try fixture.root.path(&odt_buffer, "doc.odt");
+    try writeOdt(odt, "quokkaword");
+    try setMtime(odt, sys.nowSeconds() - 200);
+    var text_path_buffer: paths.Buffer = undefined;
+    var text_path: [:0]const u8 = undefined;
+    {
+        const service = try fixture.start();
+        defer service.shutdown();
+        try waitChecks(service, 1);
+        try testing.expectEqual(@as(u32, 1), service.status().extractions);
+        try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "quokkaword")).len);
+        const stat = content_list.stat(odt, .document).?;
+        text_path = service.text_cache.path(&text_path_buffer, .{
+            .path = odt,
+            .mtime = stat.mtime,
+            .size = stat.size,
+            .source = .extracted,
+        }).?;
+    }
+    // An extraction that failed (an empty text), and no index: rebuilt from
+    // that text, the document is indexed with no postings.
+    try sys.writeFileAtomic(text_path, "");
+    // Empty texts deleted once already (`TextCache.retryFailed`): kept.
+    try fixture.cache.write("text/.failures-retried-v1", "");
+    var index_buffer: paths.Buffer = undefined;
+    const index_path = try fixture.cache.path(&index_buffer, "content.idx");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(index_path)));
+    {
+        const service = try fixture.start();
+        defer service.shutdown();
+        try waitChecks(service, 1);
+        try testing.expectEqual(@as(u32, 0), service.status().extractions);
+        try testing.expectEqual(@as(usize, 0), (try fixture.find(service, "quokkaword")).len);
+    }
+    // A version that fixed the failure deletes the empty texts once on start.
+    var marker_buffer: paths.Buffer = undefined;
+    const marker = try fixture.cache.path(&marker_buffer, "text/.failures-retried-v1");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink(marker)));
+    const service = try fixture.start();
+    defer service.shutdown();
+    try waitChecks(service, 1);
+    try testing.expectEqual(@as(u32, 1), service.status().extractions);
+    try testing.expect((sys.info(text_path) orelse return error.TestUnexpectedResult).size > 0);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "quokkaword")).len);
+    // Still found by later checks, which extract and build nothing more.
+    const builds = service.status().builds;
+    try pokeAndWait(service);
+    try testing.expectEqual(@as(u32, 1), service.status().extractions);
+    try testing.expectEqual(builds, service.status().builds);
+    try testing.expectEqual(@as(usize, 1), (try fixture.find(service, "quokkaword")).len);
 }
 
 test "content service: an upgrade with an unreadable index reuses texts cached under older names" {
