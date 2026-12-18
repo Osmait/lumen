@@ -54,6 +54,15 @@ const cache_entries_max = 100_000;
 /// Shorter queries are not cached: with one or two letters almost every
 /// name matches.
 const cache_query_bytes_min = 3;
+/// mtimes an engine keeps between keystrokes (`Engine.mtimes`); past it,
+/// the next query starts over.
+const mtimes_kept_max = 16_384;
+/// How long kept mtimes are trusted: a file edited meanwhile gets its
+/// bonus a little late, never for longer than this.
+const mtimes_kept_s = 60;
+/// What `Engine.mtimes` keeps for a file with no mtime to read (gone, a
+/// path too long, under a slow mount): no bonus.
+const no_mtime = std.math.minInt(i64);
 /// Ceiling of the recency bonus; bounds how many results need a `stat`.
 pub const recency_max = recency.bonus_max;
 /// Longest query, in bytes once spaces are dropped: the longest file name.
@@ -108,17 +117,55 @@ pub const Engine = struct {
     last_query: std.ArrayList(u8) = .empty,
     last_candidates: std.ArrayList(u32) = .empty,
     cache_valid: bool = false,
+    /// The mtime `byRecency` read for each id (or `no_mtime`), kept while
+    /// each query extends the one before: "car", "carg", "cargo" bring up
+    /// the same files, and each keystroke stat'ed them all again, on the
+    /// UI thread, with the index locked (#94).
+    mtimes: std.AutoHashMapUnmanaged(u32, i64) = .empty,
+    /// The folded query `mtimes` was read for, and when it started.
+    mtimes_query: std.ArrayList(u8) = .empty,
+    mtimes_since_s: i64 = 0,
 
     pub fn deinit(engine: *Engine, gpa: std.mem.Allocator) void {
         engine.last_query.deinit(gpa);
         engine.last_candidates.deinit(gpa);
+        engine.mtimes.deinit(gpa);
+        engine.mtimes_query.deinit(gpa);
         engine.* = undefined;
     }
 
+    /// Forgets what the last searches left: ids mean other entries now.
     pub fn reset(engine: *Engine) void {
         engine.last_query.clearRetainingCapacity();
         engine.last_candidates.clearRetainingCapacity();
         engine.cache_valid = false;
+        engine.mtimes.clearRetainingCapacity();
+        engine.mtimes_query.clearRetainingCapacity();
+    }
+
+    /// Keeps `mtimes` for `query_folded` if it extends the query they were
+    /// read for (or is that query), not too long ago; else starts over.
+    /// Out of memory, it starts over next time: they are only a cache.
+    fn keepMtimesFor(
+        engine: *Engine,
+        gpa: std.mem.Allocator,
+        query_folded: []const u8,
+        now_s: i64,
+    ) void {
+        const keep = engine.mtimes_query.items.len > 0 and
+            std.mem.startsWith(u8, query_folded, engine.mtimes_query.items) and
+            now_s -| engine.mtimes_since_s < mtimes_kept_s and
+            now_s >= engine.mtimes_since_s and
+            engine.mtimes.count() < mtimes_kept_max;
+        if (!keep) {
+            engine.mtimes.clearRetainingCapacity();
+            engine.mtimes_since_s = now_s;
+        }
+        engine.mtimes_query.clearRetainingCapacity();
+        engine.mtimes_query.appendSlice(gpa, query_folded) catch {
+            // With no query to extend, the next search starts over.
+            engine.mtimes.clearRetainingCapacity();
+        };
     }
 
     /// Whether `query_folded` only narrows the last query, so that its
@@ -184,7 +231,15 @@ pub const Engine = struct {
         pool.runBlocks(finalists.items.len, fine_block_entries, &fine_context, FineContext.block);
         std.mem.sort(Pair, hits.items, {}, lessThan);
 
-        if (options.recency) byRecency(pool, store, hits.items, limit, options.no_stat);
+        if (options.recency) {
+            const now_s = sys.nowSeconds();
+            engine.keepMtimesFor(gpa, query_folded, now_s);
+            try byRecency(gpa, pool, store, hits.items, limit, .{
+                .now = now_s,
+                .no_stat = options.no_stat,
+                .mtimes = &engine.mtimes,
+            });
+        }
 
         const take = @min(limit, hits.items.len);
         try out.ensureTotalCapacity(gpa, take);
@@ -644,16 +699,30 @@ const FineContext = struct {
     }
 };
 
+/// What `byRecency` needs besides the hits.
+const Recency = struct {
+    now: i64,
+    no_stat: []const []const u8,
+    /// mtimes read already (`Engine.mtimes`); those read now are added.
+    mtimes: *std.AutoHashMapUnmanaged(u32, i64),
+};
+
 const RecencyContext = struct {
     store: *const Store,
     hits: []Pair,
-    now: i64,
-    no_stat: []const []const u8,
+    recency: *const Recency,
+    /// The mtime found for each of `hits`, for `Recency.mtimes`.
+    mtimes: []i64,
 
+    /// On the pool: `recency.mtimes` is only read here, never written.
     fn block(context: *RecencyContext, start: usize, end: usize) void {
         var path_buffer: paths.Buffer = undefined;
-        for (context.hits[start..end]) |*hit| {
-            hit.score += recencyBonus(context, hit.id, &path_buffer);
+        for (context.hits[start..end], context.mtimes[start..end]) |*hit, *mtime| {
+            mtime.* = context.recency.mtimes.get(hit.id) orelse
+                readMtime(context, hit.id, &path_buffer);
+            if (mtime.* == no_mtime) continue;
+            // Saturating: an mtime is whatever the file system says.
+            hit.score += recency.bonus(context.recency.now -| mtime.*);
         }
     }
 };
@@ -668,17 +737,21 @@ const RecencyContext = struct {
 /// hits are stat'ed while they could still reach it. Capped at one round,
 /// a `notes.md` edited a moment ago below a thousand older ones (the same
 /// name, ids in scan order) never got its bonus, nor a place in the top.
+/// The mtimes of ids read before (`Recency.mtimes`, kept while the query
+/// is refined) are not read again.
 fn byRecency(
+    gpa: std.mem.Allocator,
     pool: *Pool,
     store: *const Store,
     hits: []Pair,
     limit: usize,
-    no_stat: []const []const u8,
-) void {
+    options: Recency,
+) std.mem.Allocator.Error!void {
     if (hits.len == 0) return;
     const cut_position = @min(limit, hits.len) - 1;
     const round_max = @max(limit, limit_counted_min) * recency_factor;
-    const now = sys.nowSeconds();
+    const mtimes = try gpa.alloc(i64, @min(round_max, hits.len));
+    defer gpa.free(mtimes);
     // `hits[0..stated]` have their bonus, sorted again; the rest have none.
     var stated: usize = 0;
     while (stated < hits.len) {
@@ -689,28 +762,33 @@ fn byRecency(
         while (round_end < hits.len and round_end - stated < round_max and
             hits[round_end].score >= floor) round_end += 1;
         if (round_end == stated) break;
+        const round_hits = hits[stated..round_end];
         var recency_context: RecencyContext = .{
             .store = store,
-            .hits = hits[stated..round_end],
-            .now = now,
-            .no_stat = no_stat,
+            .hits = round_hits,
+            .recency = &options,
+            .mtimes = mtimes[0..round_hits.len],
         };
-        pool.runBlocks(round_end - stated, recency_block_entries, &recency_context, RecencyContext.block);
+        pool.runBlocks(round_hits.len, recency_block_entries, &recency_context, RecencyContext.block);
+        // Kept for the next keystroke, up to a bound: one that does not
+        // fit (or finds no memory) is read again then.
+        for (round_hits, recency_context.mtimes) |hit, mtime| {
+            if (options.mtimes.count() >= mtimes_kept_max) break;
+            options.mtimes.put(gpa, hit.id, mtime) catch break;
+        }
         stated = round_end;
         std.mem.sort(Pair, hits[0..stated], {}, lessThan);
     }
 }
 
-/// Coarse on purpose: today vs this month vs old.
-fn recencyBonus(context: *const RecencyContext, id: u32, path_buffer: *paths.Buffer) i32 {
-    const now = context.now;
-    const path = context.store.path(id, path_buffer[0 .. path_buffer.len - 1]) orelse return 0;
-    if (path.len == 0) return 0;
-    for (context.no_stat) |folder| if (paths.isUnder(path, folder)) return 0;
+/// Entry `id`'s mtime, or `no_mtime`. The bonus it gives is coarse on
+/// purpose: today vs this month vs old.
+fn readMtime(context: *const RecencyContext, id: u32, path_buffer: *paths.Buffer) i64 {
+    const path = context.store.path(id, path_buffer[0 .. path_buffer.len - 1]) orelse return no_mtime;
+    if (path.len == 0) return no_mtime;
+    for (context.recency.no_stat) |folder| if (paths.isUnder(path, folder)) return no_mtime;
     path_buffer[path.len] = 0;
-    const mtime = sys.mtime(path_buffer[0..path.len :0]) orelse return 0;
-    // Saturating: an mtime is whatever the file system says.
-    return recency.bonus(now -| mtime);
+    return sys.mtime(path_buffer[0..path.len :0]) orelse no_mtime;
 }
 
 /// Reference: scores every entry with the fine scorer, no cascade, no cuts.
@@ -1151,6 +1229,57 @@ test "recency: nothing under a slow mount is stat'ed" {
     const slow = &.{directory};
     try engine.search(gpa, pool, &store, "recent_note", .{ .limit = 5, .no_stat = slow }, &got);
     try testing.expectEqual(plain, got.items[0].score);
+}
+
+test "recency: a refined query reuses the mtimes read, another one reads them again" {
+    const gpa = testing.allocator;
+    var temporary = testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var directory_buffer: paths.Buffer = undefined;
+    const directory = try sys.tmpDirAbs(&temporary, &directory_buffer);
+    var builder: store_mod.Builder = .empty;
+    const root = try builder.push(gpa, directory, store_mod.no_parent, store_mod.flag_dir, 0);
+    _ = try builder.push(gpa, "late_note.txt", root, 0, 1);
+    var store = try builder.finish(gpa);
+    defer store.deinit(gpa);
+    const pool = try Pool.create(gpa, testing.io, 2);
+    defer pool.destroy();
+    var engine: Engine = .empty;
+    defer engine.deinit(gpa);
+    var plain_engine: Engine = .empty;
+    defer plain_engine.deinit(gpa);
+    var got: std.ArrayList(Hit) = .empty;
+    defer got.deinit(gpa);
+    const Bonus = struct {
+        /// The recency bonus `engine` gives the file for `query`.
+        fn of(
+            searched: *Engine,
+            plain: *Engine,
+            searched_store: *const Store,
+            searching_pool: *Pool,
+            query: []const u8,
+            hits: *std.ArrayList(Hit),
+        ) !i32 {
+            try plain.search(gpa, searching_pool, searched_store, query, .{ .limit = 5, .recency = false }, hits);
+            const plain_score = hits.items[0].score;
+            try searched.search(gpa, searching_pool, searched_store, query, .{ .limit = 5 }, hits);
+            return hits.items[0].score - plain_score;
+        }
+    };
+
+    // Not on disk yet: no mtime, no bonus.
+    try testing.expectEqual(0, try Bonus.of(&engine, &plain_engine, &store, pool, "late_no", &got));
+    var path_buffer: paths.Buffer = undefined;
+    try sys.writeFile(try std.mem.printSentinel(&path_buffer, "{s}/late_note.txt", .{directory}, 0), "x");
+    // The next keystrokes, and the same query again: not read again.
+    try testing.expectEqual(0, try Bonus.of(&engine, &plain_engine, &store, pool, "late_not", &got));
+    try testing.expectEqual(0, try Bonus.of(&engine, &plain_engine, &store, pool, "late_not", &got));
+    // A query that does not extend the last one reads it again.
+    try testing.expectEqual(recency_max, try Bonus.of(&engine, &plain_engine, &store, pool, "late_n", &got));
+    // So does any query once the ids may mean other files.
+    try testing.expectEqual(recency_max, try Bonus.of(&engine, &plain_engine, &store, pool, "late_note", &got));
+    engine.reset();
+    try testing.expectEqual(0, engine.mtimes.count());
 }
 
 test "past candidates_max matches in all, the chunks stop keeping them" {
