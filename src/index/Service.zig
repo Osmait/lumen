@@ -505,7 +505,8 @@ pub fn search(
 ) std.mem.Allocator.Error!void {
     service.snapshot_loaded.waitUncancelable(service.io);
     // Exclusive, not shared: a search mutates the engines' refinement cache.
-    // Only the UI thread searches, so readers never queue behind each other.
+    // One thread searches (the UI's FileSearch worker, or the UI thread
+    // without it), so readers never queue behind each other.
     service.lock.lockUncancelable(service.io);
     defer service.lock.unlock(service.io);
     try service.live.search(arena, service.search_pool, query, .{ .limit = limit }, out);

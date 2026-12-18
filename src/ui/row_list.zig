@@ -107,6 +107,7 @@ pub fn resetRows(ui: *Ui) void {
     ui.pending = .empty;
     ui.pending_idle.cancel();
     ui.content_query.shown = null;
+    ui.file_query.shown = null;
     ui.ext_list.shown = null;
     ui.selected = null;
     ui.list.removeAll();

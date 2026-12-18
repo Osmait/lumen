@@ -11,6 +11,7 @@ const stats = @import("../stats.zig");
 const config = @import("config.zig");
 const search = @import("search.zig");
 const Ui = @import("Ui.zig");
+const FileSearch = Ui.FileSearch;
 
 const log = std.log.scoped(.ui);
 const labels = @import("labels.zig");
@@ -148,15 +149,57 @@ pub fn contentsHint(ui: *Ui, arena: std.mem.Allocator, typed_bytes: usize) [:0]c
 
 // ---------------------------------------------------------------- files
 
-/// Files matching `query`, from the index, as rows.
-pub fn fileItems(ui: *Ui, arena: std.mem.Allocator, query: []const u8, limit: usize) []Item {
+/// The best `limit` files for `query`, as rows. Through the worker, the
+/// answer to this very request when it is here; until then the last one's
+/// (from earlier keystrokes, for as many files), or none: the answer
+/// refreshes the view when it comes (`onFileResult`).
+pub fn fileItems(
+    ui: *Ui,
+    arena: std.mem.Allocator,
+    query: []const u8,
+    limit: usize,
+    start_ns: u64,
+) []Item {
+    const file_search = ui.file_search orelse return fileItemsInline(ui, arena, query, limit);
+    const latest = ui.file_query.latest;
+    const fresh = if (latest) |answer| isFileResultFresh(&ui.file_query, answer, query, limit) else false;
+    if (fresh) {
+        ui.file_query.keepLatest();
+    } else if (!ui.file_query.asking(FileSearch.clip(query))) {
+        ui.file_query.sent(file_search.submit(query, limit, start_ns), query);
+    }
+    const shown = latest orelse return &.{};
+    if (shown.limit != limit) return &.{};
+    ui.file_query.shown = shown;
+    return itemsFromFileHits(ui, arena, shown.hits);
+}
+
+/// Whether `answer` is the one to the last request, for `query` and
+/// `limit`: rows built from it are current.
+pub fn isFileResultFresh(
+    file_query: *const Ui.FileQuery,
+    answer: *const FileSearch.Result,
+    query: []const u8,
+    limit: usize,
+) bool {
+    return file_query.current(answer) and !file_query.pending and
+        answer.limit == limit and std.mem.eql(u8, answer.query, FileSearch.clip(query));
+}
+
+/// Without the worker: searched here, on the UI thread.
+fn fileItemsInline(ui: *Ui, arena: std.mem.Allocator, query: []const u8, limit: usize) []Item {
     const search_start_ns = stats.now();
     defer ui.search_ns += stats.now() - search_start_ns;
     const service = ui.files orelse return &.{};
     var hits: std.ArrayList(index.Live.Hit) = .empty;
     service.search(arena, query, limit, &hits) catch return &.{};
+    return itemsFromFileHits(ui, arena, hits.items);
+}
+
+/// A row per file hit. Everything a row shows is copied into `arena`.
+fn itemsFromFileHits(ui: *Ui, arena: std.mem.Allocator, hits: []const index.Live.Hit) []Item {
     var out: std.ArrayList(Item) = .empty;
-    for (hits.items) |hit| {
+    for (hits) |hit| {
         const path = arena.dupeSentinel(u8, hit.path, 0) catch continue;
         const slash = std.mem.findScalarLast(u8, hit.path, '/') orelse 0;
         const where = labels.homeRelative(arena, folderOf(hit.path, slash));
@@ -170,6 +213,48 @@ pub fn fileItems(ui: *Ui, arena: std.mem.Allocator, query: []const u8, limit: us
         }) catch break;
     }
     return out.items;
+}
+
+/// A file result arrived from the worker (on the GTK main loop).
+pub fn onFileResult(result: *FileSearch.Result, context: ?*anyopaque) void {
+    const ui: *Ui = @ptrCast(@alignCast(context.?));
+    if (!ui.file_query.current(result)) {
+        result.destroy(ui.gpa);
+        return;
+    }
+    if (result.err) |err| log.warn("file search for \"{s}\": {t}", .{ result.query, err });
+    // The rows copy what they show (`itemsFromFileHits`): nothing points
+    // into the answer replaced.
+    if (ui.file_query.take(result)) |replaced| {
+        if (ui.file_query.shown == replaced) ui.file_query.shown = null;
+        replaced.destroy(ui.gpa);
+    }
+    switch (ui.view) {
+        .files => {
+            ui.refresh();
+            // Latency from the keystroke that asked, not from this rebuild.
+            if (stats.pending) |*pending_stats| {
+                pending_stats.start_ns = result.start_ns;
+                pending_stats.search_ns = result.search_ns;
+            }
+        },
+        .root => {
+            // The other results are on screen already, maybe one of them
+            // selected since: the files join them, the selection stays. With
+            // the action panel open on a row they wait for the next
+            // keystroke (a rebuild closes it).
+            if (ui.panel.isOpen()) return;
+            ui.keepView();
+            ui.refresh();
+        },
+        else => {},
+    }
+}
+
+/// Forgets the file requests in flight and the last answer: the next file
+/// search goes to the index again.
+pub fn forgetFileQuery(ui: *Ui) void {
+    if (ui.file_query.forget()) |latest| latest.destroy(ui.gpa);
 }
 
 /// A file's item key is this and its path; lumen.icons names file types
