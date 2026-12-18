@@ -135,13 +135,19 @@ pub fn clients(arena: std.mem.Allocator) []Client {
     return all;
 }
 
-/// Most recently focused first.
+/// Most recently focused first; windows never focused last.
 pub fn sortByFocus(all: []Client) void {
     std.mem.sort(Client, all, {}, struct {
         fn lessThan(_: void, left: Client, right: Client) bool {
-            return left.focusHistoryID < right.focusHistoryID;
+            return focusRank(left.focusHistoryID) < focusRank(right.focusHistoryID);
         }
     }.lessThan);
+}
+
+/// Hyprland reports -1 for a window missing from its focus history (one that
+/// never had the focus): it ranks below every focused one, not above 0.
+fn focusRank(focus_history_id: i64) u64 {
+    return std.math.cast(u64, focus_history_id) orelse std.math.maxInt(u64);
 }
 
 /// Whether `address` is a lowercase hexadecimal Hyprland window address (`0x[0-9a-f]+`).
@@ -1118,14 +1124,16 @@ pub fn layoutCommands(
 
 const testing = std.testing;
 
-test "clients: recorded output, extra fields ignored, ordered by focus" {
+test "clients: recorded output, extra fields ignored, ordered by focus, never focused last" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const all = parse([]Client, arena.allocator(), @embedFile("testdata/hypr_clients.json")).?;
-    try testing.expectEqual(@as(usize, 3), all.len);
+    try testing.expectEqual(@as(usize, 4), all.len);
     sortByFocus(all);
     try testing.expectEqualStrings("com.mitchellh.ghostty", all[0].class);
     try testing.expectEqualStrings("🔊 voice | Server - Discord", all[2].title);
+    // Never focused (focusHistoryID -1): after every focused window.
+    try testing.expectEqualStrings("never focused", all[3].title);
     // The one on the special workspace is not mapped: the UI skips it.
     try testing.expect(!all[1].mapped);
     try testing.expectEqual(@as(i64, -99), all[1].workspace.id);
