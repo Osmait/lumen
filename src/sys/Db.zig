@@ -207,13 +207,40 @@ fn migrateClipboard(db: *Db) Error!bool {
             \\  FROM clipboard;
         , .{ seq_sql, head_sql }, 0) catch unreachable;
         try db.exec(sql);
+        // Dropping the table drops its AUTOINCREMENT high-water mark too,
+        // and the new one starts from the largest id left: with the newest
+        // entry deleted, its id would be given again, and a list still
+        // holding it would read or delete the new entry.
+        const issued = try db.clipboardIdsIssued();
         try db.exec(
             \\DROP TABLE clipboard;
             \\ALTER TABLE clipboard_new RENAME TO clipboard;
         );
+        if (issued) |last_id| {
+            try db.execArgs(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'clipboard'",
+                .{last_id},
+            );
+            if (c.sqlite3_changes(db.handle) == 0) {
+                try db.execArgs(
+                    "INSERT INTO sqlite_sequence (name, seq) VALUES ('clipboard', ?1)",
+                    .{last_id},
+                );
+            }
+        }
     }
     try db.exec("COMMIT");
     return rebuild;
+}
+
+/// The last id the `clipboard` table gave (its AUTOINCREMENT mark), if it
+/// has one: tables from before AUTOINCREMENT have none. `sqlite_sequence`
+/// exists here: `clipboard_new` uses AUTOINCREMENT.
+fn clipboardIdsIssued(db: *Db) Error!?i64 {
+    const stmt = try db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'clipboard'");
+    defer _ = c.sqlite3_finalize(stmt);
+    if (!try db.nextRow(stmt)) return null;
+    return c.sqlite3_column_int64(stmt, 0);
 }
 
 /// Gives back the pages a rebuilt table freed: the file would otherwise
@@ -1305,4 +1332,45 @@ test "a row an earlier version added, without head and length, still lists and i
     try std.testing.expectEqualStrings(long[0..head_chars], clips[0].head);
     const found = try db.clipsContaining(allocator, "quokka", head_chars);
     try std.testing.expectEqualSlices(ClipId, &.{clips[0].id}, found);
+}
+
+test "a rebuild keeps ids from being given again after the newest entry was deleted" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try test_dir.path(&path_buf, "deleted_newest.db");
+    {
+        var raw_handle: ?*c.sqlite3 = null;
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path.ptr, &raw_handle));
+        var old: Db = .{ .handle = raw_handle.? };
+        defer old.close();
+        // The schema before the stored head; ids 1 to 3 given, 3 deleted.
+        try old.exec(
+            \\CREATE TABLE clipboard (
+            \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\  hash INTEGER NOT NULL,
+            \\  content TEXT NOT NULL,
+            \\  created_at INTEGER NOT NULL,
+            \\  last_copied INTEGER NOT NULL,
+            \\  seq INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\INSERT INTO clipboard (hash, content, created_at, last_copied, seq)
+            \\  VALUES (1, 'one', 1, 1, 1), (2, 'two', 2, 2, 2), (3, 'three', 3, 3, 3);
+            \\DELETE FROM clipboard WHERE id = 3;
+        );
+    }
+    var db = try Db.open(path);
+    defer db.close();
+    try std.testing.expect(try db.hasColumn("clipboard", "head"));
+    try db.addClip("four", 4, Db.clip_entries_max);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const clips = try db.recentClips(arena.allocator(), 10);
+    try std.testing.expectEqualStrings("four", clips[0].head);
+    try std.testing.expect(clips[0].id.rowid() > 3);
+
+    // A table with no AUTOINCREMENT mark at all (an empty one) still works.
+    try db.clearClips();
+    try db.addClip("five", 5, Db.clip_entries_max);
+    try std.testing.expect((try db.recentClips(arena.allocator(), 10))[0].id.rowid() > 4);
 }
