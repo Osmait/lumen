@@ -33,6 +33,8 @@ const run = @import("../actions.zig");
 const index = @import("index");
 const stats = @import("../stats.zig");
 pub const ContentSearch = @import("ContentSearch.zig");
+pub const FileSearch = @import("FileSearch.zig");
+pub const FileQuery = @import("inflight.zig").Inflight(FileSearch.Result, FileSearch.query_bytes_max);
 const settings_mod = @import("../settings.zig");
 const Settings = settings_mod.Settings;
 const widgets = @import("widgets.zig");
@@ -65,9 +67,10 @@ const Kind = core.file_kind.Kind;
 
 const Ui = @This();
 
-/// For main: the content worker's callback and the end-to-end tests'
+/// For main: the search workers' callbacks and the end-to-end tests'
 /// `lumen --dump` and `lumen --key`.
 pub const onContentResult = file_results.onContentResult;
+pub const onFileResult = file_results.onFileResult;
 pub const dump = @import("dump.zig").dump;
 pub const injectKey = keyboard.injectKey;
 
@@ -88,6 +91,8 @@ files: ?*index.Service = null,
 contents: ?*index.ContentService = null,
 /// Runs content queries off the UI thread (null: run them inline).
 content_search: ?*ContentSearch = null,
+/// Runs file-name queries off the UI thread (null: run them inline).
+file_search: ?*FileSearch = null,
 
 // ------------------------------------------------------------- widgets
 
@@ -176,6 +181,10 @@ frecency: std.StringHashMapUnmanaged(f64) = .empty,
 /// only sends a new query keeps the rows built from `shown` on screen until
 /// its answer arrives.
 content_query: Inflight(ContentSearch.Result, ContentSearch.query_bytes_max) = .{},
+/// Queries sent to `file_search` (the Files view's, and the root view's
+/// files) and their answers. Forgotten when a view opens, so opening one
+/// always searches the index as it is then.
+file_query: FileQuery = .{},
 /// Time spent searching during the current refresh (for `lumen --stats`).
 search_ns: u64 = 0,
 /// When the last real key press reached the window (monotonic ns).
@@ -794,6 +803,8 @@ pub fn setViewWithQuery(self: *Ui, view: View, initial_query: [:0]const u8) void
     self.backspace_guard = .free;
     self.suppress_next_activate = false;
     _ = self.data_arena.reset(arena_keep);
+    // Its answer was the index as it was then: searched again.
+    file_results.forgetFileQuery(self);
     if (view == .ext) ext_view.enter(self);
     // A password preference hides what is typed.
     self.search_bar.entry.setVisibility(
@@ -1172,6 +1183,7 @@ test {
     _ = @import("search.zig");
     _ = @import("ClipFilter.zig");
     _ = @import("ClipSearch.zig");
+    _ = @import("FileSearch.zig");
     _ = @import("clip_view.zig");
     _ = @import("config.zig");
     _ = @import("dump.zig");

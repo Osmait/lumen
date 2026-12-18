@@ -673,6 +673,10 @@ fn shutdownCallback() void {
         ui.content_search = null;
         content_search.shutdown();
     }
+    if (ui.file_search) |file_search| {
+        ui.file_search = null;
+        file_search.shutdown();
+    }
     if (ui.contents) |content_service| {
         ui.contents = null;
         content_service.shutdown();
@@ -702,6 +706,17 @@ fn startFileIndex(ui: *Ui) void {
         return;
     };
     ui.files = file_service;
+    // Without it, file queries run on the UI thread (still correct).
+    ui.file_search = Ui.FileSearch.start(
+        ui.gpa,
+        ui.io,
+        file_service,
+        &Ui.onFileResult,
+        ui,
+    ) catch |err| blk: {
+        log.warn("file search worker: {t}", .{err});
+        break :blk null;
+    };
     const cache_dir = std.mem.print(&path_buffer, "{s}/lumen", .{cache_home}) catch return;
     // The content index borrows thread pools the file index keeps for it:
     // sharing the file index's own froze the UI behind content work. It

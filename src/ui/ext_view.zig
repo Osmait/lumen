@@ -263,6 +263,7 @@ fn registryCallback(registry: *Host.Registry, context: ?*anyopaque) void {
     // its rows while an answer is on its way (`search.answerPending`); once
     // it forgets which answer they show, it builds them again (MYP-437).
     ui.content_query.shown = null;
+    ui.file_query.shown = null;
     if (lost or (ui.view == .ext and command(ui) == null)) {
         ui.setView(.root);
     } else if (ui.view == .ext) {

@@ -5,10 +5,11 @@
 //! The root search scores apps, commands, scripts and extension items, and
 //! mixes in the calculator, extensions' answers and the best files; the
 //! clipboard and windows views filter their lists; settings-like views
-//! filter by section. Files and contents are searched straight from the
-//! index, the contents view through the ContentSearch worker, and a long
-//! clipboard history through the ClipSearch worker (clip_view.zig): their
-//! answers arrive later and refresh again. Main thread only.
+//! filter by section. Files and contents are searched in the indexes, file
+//! names through the FileSearch worker, contents through the ContentSearch
+//! worker, and a long clipboard history through the ClipSearch worker
+//! (clip_view.zig): their answers arrive later and refresh again. Main
+//! thread only.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -151,6 +152,7 @@ pub fn answerPending(ui: *Ui, start_ns: u64) bool {
     if (clip_view.answerPending(ui, query_text, start_ns)) return true;
     // An extension's search command keeps its rows until it answers.
     if (ui.view == .ext and ext_view.waitingForSearch(ui, query_text)) return true;
+    if (ui.view == .files) return fileAnswerPending(ui, query_text, start_ns);
     // In the contents view, the rows on screen are the last result's.
     if (ui.view != .contents) return false;
     const content_search = ui.content_search orelse return false;
@@ -162,6 +164,19 @@ pub fn answerPending(ui: *Ui, start_ns: u64) bool {
     // search under way stopped and started over.
     if (ui.content_query.asking(ContentSearch.clip(query_text))) return true;
     ui.content_query.sent(content_search.submit(query_text, start_ns), query_text);
+    return true;
+}
+
+/// In the Files view, the rows on screen are the last answer's: they stay
+/// until the answer to `query_text` comes (it refreshes then).
+fn fileAnswerPending(ui: *Ui, query_text: []const u8, start_ns: u64) bool {
+    const file_search = ui.file_search orelse return false;
+    if (query_text.len == 0) return false;
+    if (!ui.file_query.showingLatest()) return false;
+    const latest = ui.file_query.latest.?;
+    if (file_results.isFileResultFresh(&ui.file_query, latest, query_text, file_results_max)) return false;
+    if (ui.file_query.asking(Ui.FileSearch.clip(query_text))) return true;
+    ui.file_query.sent(file_search.submit(query_text, file_results_max, start_ns), query_text);
     return true;
 }
 
@@ -184,7 +199,7 @@ fn contentIndexVersion(ui: *const Ui) u64 {
 /// Builds the current view's rows for `query_text`.
 pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns: u64) void {
     switch (ui.view) {
-        .root => fillRoot(ui, arena, query_text),
+        .root => fillRoot(ui, arena, query_text, start_ns),
         .clipboard => if (query_text.len > 0) {
             clip_view.fill(ui, arena, query_text, start_ns);
         } else {
@@ -194,7 +209,7 @@ pub fn fill(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns:
         .windows => fillFiltered(ui, arena, query_text, .flat),
         .files => if (query_text.len > 0) {
             row_list.addSection(ui, "Files");
-            for (file_results.fileItems(ui, arena, query_text, file_results_max)) |item| {
+            for (file_results.fileItems(ui, arena, query_text, file_results_max, start_ns)) |item| {
                 row_list.addItem(ui, item);
             }
         },
@@ -299,7 +314,7 @@ fn fillSuggestions(ui: *Ui, arena: std.mem.Allocator) void {
     }
 }
 
-fn fillRoot(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8) void {
+fn fillRoot(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8, start_ns: u64) void {
     if (query_text.len == 0) return fillSuggestions(ui, arena);
 
     var had_section = false;
@@ -340,8 +355,10 @@ fn fillRoot(ui: *Ui, arena: std.mem.Allocator, query_text: []const u8) void {
     // visible without scrolling; the rest of the results follow.
     const files_wanted = query_text.len >= root_files_query_bytes_min and
         ui.settings.files_in_root;
+    // From the file search worker: until its answer comes, the last
+    // keystroke's files, and the answer refreshes the rows.
     const files = if (files_wanted)
-        file_results.fileItems(ui, arena, query_text, root_files_max)
+        file_results.fileItems(ui, arena, query_text, root_files_max, start_ns)
     else
         &.{};
     const shown = @min(hits.items.len, root_results_max);
@@ -419,6 +436,12 @@ pub fn emptyText(ui: *Ui, arena: std.mem.Allocator) [:0]const u8 {
         return file_results.contentsHint(ui, arena, query_text.len);
     }
     if (ui.view == .contents and ui.content_query.pending) return "Searching...";
+    if (ui.view == .files and ui.file_query.pending) return "Searching...";
+    const file_error = if (ui.file_query.latest) |result| result.err else null;
+    if (ui.view == .files and file_error != null) {
+        return arena.printSentinel("File search failed ({t})", .{file_error.?}, 0) catch
+            "File search failed";
+    }
     if (clip_view.searching(ui) and query_text.len > 0) return "Searching...";
     const content_error = if (ui.content_query.latest) |result| result.err else null;
     if (ui.view == .contents and content_error != null) {
@@ -482,4 +505,33 @@ test "clipboard view loads entries beyond 500 up to clipboard_keep_max" {
     try std.testing.expectEqual(@as(usize, 600), clips.len);
     try std.testing.expectEqualStrings("entry 599", clips[0].head);
     try std.testing.expectEqualStrings("entry 0", clips[599].head);
+}
+
+test "a file answer is current for its own request only: same query, same limit, none newer" {
+    const testing = std.testing;
+    var answer: Ui.FileSearch.Result = .{
+        .generation = 3,
+        .start_ns = 0,
+        .search_ns = 0,
+        .query = "cargo",
+        .limit = file_results_max,
+        .hits = &.{},
+        .arena = .init(testing.allocator),
+    };
+    defer answer.arena.deinit();
+    var file_query: Ui.FileQuery = .{};
+    file_query.sent(3, "cargo");
+    // On its way: the rows wait for it.
+    try testing.expect(!file_results.isFileResultFresh(&file_query, &answer, "cargo", file_results_max));
+    try testing.expectEqual(null, file_query.take(&answer));
+    try testing.expect(file_results.isFileResultFresh(&file_query, &answer, "cargo", file_results_max));
+    // Another query, or the root view's few files for the same one.
+    try testing.expect(!file_results.isFileResultFresh(&file_query, &answer, "cargo.t", file_results_max));
+    try testing.expect(!file_results.isFileResultFresh(&file_query, &answer, "cargo", root_files_max));
+    // Asked again (a view opened): not this answer any more.
+    file_query.sent(4, "cargo");
+    try testing.expect(!file_results.isFileResultFresh(&file_query, &answer, "cargo", file_results_max));
+    // Forgotten when a view opens: the next search goes to the index.
+    try testing.expectEqual(&answer, file_query.forget().?);
+    try testing.expect(!file_results.isFileResultFresh(&file_query, &answer, "cargo", file_results_max));
 }
