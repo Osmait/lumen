@@ -51,15 +51,7 @@ pub fn openWith(path: [:0]const u8, options: OpenOptions) Error!Db {
         \\  score REAL NOT NULL,
         \\  last_used INTEGER NOT NULL
         \\);
-        \\CREATE TABLE IF NOT EXISTS clipboard (
-        \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
-        \\  hash INTEGER NOT NULL,
-        \\  content TEXT NOT NULL,
-        \\  created_at INTEGER NOT NULL,
-        \\  last_copied INTEGER NOT NULL,
-        \\  seq INTEGER NOT NULL DEFAULT 0
-        \\);
-    );
+    ++ "CREATE TABLE IF NOT EXISTS clipboard" ++ clipboard_columns ++ ";");
     try db.migrateFrecency();
     const migrated = try db.migrateClipboard();
     try db.exec(
@@ -139,6 +131,12 @@ fn clipboardHasModernSchema(db: *Db) Error!bool {
         std.ascii.findIgnoreCase(sql, "unique") == null;
 }
 
+fn clipboardNeedsRebuild(db: *Db) Error!bool {
+    return !try db.clipboardHasModernSchema() or
+        !try db.hasColumn("clipboard", "seq") or
+        !try db.hasColumn("clipboard", "head");
+}
+
 /// Migrates legacy `frecency(key, count, last_used)` to `score REAL`.
 fn migrateFrecency(db: *Db) Error!void {
     if (try db.hasColumn("frecency", "score")) return;
@@ -160,50 +158,89 @@ fn migrateFrecency(db: *Db) Error!void {
     try db.exec("COMMIT");
 }
 
-/// Migrates legacy `clipboard` tables without `AUTOINCREMENT` or `seq`, or
-/// with a UNIQUE constraint, preserving existing ids, contents, and order.
+/// The clipboard table. `content` is last: SQLite reads a row's columns in
+/// order, so any column after a long entry costs reading all of it
+/// (overflow pages included), and the list needs only the others.
+/// `bytes` (content's length) and `head` (its first `head_chars`
+/// characters) are what `addClip` stores so the list and the long-entry
+/// search need not read `content`; they are NULL on rows an earlier
+/// version added (one still running, or run again), and read from
+/// `content` then.
+const clipboard_columns =
+    \\ (
+    \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\  hash INTEGER NOT NULL,
+    \\  created_at INTEGER NOT NULL,
+    \\  last_copied INTEGER NOT NULL,
+    \\  seq INTEGER NOT NULL DEFAULT 0,
+    \\  bytes INTEGER,
+    \\  head TEXT,
+    \\  content TEXT NOT NULL
+    \\)
+;
+
+/// `head` as `addClip` stores it, from `content`.
+const head_sql = std.fmt.comptimePrint("substr(content, 1, {d})", .{head_chars});
+
+/// Migrates legacy `clipboard` tables without `AUTOINCREMENT` or `seq`, with
+/// a UNIQUE constraint, or without the stored `bytes` and `head` (content
+/// before the other columns), preserving existing ids, contents, and order.
 /// Every earlier schema's UNIQUE kept the rows distinct, as `addClip` does.
 /// True when the table was rebuilt.
 fn migrateClipboard(db: *Db) Error!bool {
-    const has_modern = try db.clipboardHasModernSchema();
-    const has_seq = try db.hasColumn("clipboard", "seq");
-    if (has_modern and has_seq) return false;
+    if (!try db.clipboardNeedsRebuild()) return false;
     try db.exec("BEGIN IMMEDIATE");
     errdefer _ = c.sqlite3_exec(db.handle, "ROLLBACK", null, null, null);
-    const now_modern = try db.clipboardHasModernSchema();
-    const now_seq = try db.hasColumn("clipboard", "seq");
-    const rebuild = !now_modern or !now_seq;
+    const rebuild = try db.clipboardNeedsRebuild();
     if (rebuild) {
-        try db.exec(
-            \\CREATE TABLE clipboard_new (
-            \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
-            \\  hash INTEGER NOT NULL,
-            \\  content TEXT NOT NULL,
-            \\  created_at INTEGER NOT NULL,
-            \\  last_copied INTEGER NOT NULL,
-            \\  seq INTEGER NOT NULL DEFAULT 0
-            \\);
-        );
-        if (now_seq) {
-            try db.exec(
-                \\INSERT INTO clipboard_new (id, hash, content, created_at, last_copied, seq)
-                \\  SELECT id, hash, content, created_at, last_copied, seq FROM clipboard;
-            );
-        } else {
-            try db.exec(
-                \\INSERT INTO clipboard_new (id, hash, content, created_at, last_copied, seq)
-                \\  SELECT id, hash, content, created_at, last_copied,
-                \\    ROW_NUMBER() OVER (ORDER BY last_copied ASC, id ASC)
-                \\  FROM clipboard;
-            );
-        }
+        try db.exec("CREATE TABLE clipboard_new" ++ clipboard_columns ++ ";");
+        const seq_sql = if (try db.hasColumn("clipboard", "seq"))
+            "seq"
+        else
+            "ROW_NUMBER() OVER (ORDER BY last_copied ASC, id ASC)";
+        var sql_buffer: [512]u8 = undefined;
+        const sql = std.mem.printSentinel(&sql_buffer,
+            \\INSERT INTO clipboard_new
+            \\  (id, hash, created_at, last_copied, seq, bytes, head, content)
+            \\  SELECT id, hash, created_at, last_copied, {s},
+            \\    length(CAST(content AS BLOB)), {s}, content
+            \\  FROM clipboard;
+        , .{ seq_sql, head_sql }, 0) catch unreachable;
+        try db.exec(sql);
+        // Dropping the table drops its AUTOINCREMENT high-water mark too,
+        // and the new one starts from the largest id left: with the newest
+        // entry deleted, its id would be given again, and a list still
+        // holding it would read or delete the new entry.
+        const issued = try db.clipboardIdsIssued();
         try db.exec(
             \\DROP TABLE clipboard;
             \\ALTER TABLE clipboard_new RENAME TO clipboard;
         );
+        if (issued) |last_id| {
+            try db.execArgs(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'clipboard'",
+                .{last_id},
+            );
+            if (c.sqlite3_changes(db.handle) == 0) {
+                try db.execArgs(
+                    "INSERT INTO sqlite_sequence (name, seq) VALUES ('clipboard', ?1)",
+                    .{last_id},
+                );
+            }
+        }
     }
     try db.exec("COMMIT");
     return rebuild;
+}
+
+/// The last id the `clipboard` table gave (its AUTOINCREMENT mark), if it
+/// has one: tables from before AUTOINCREMENT have none. `sqlite_sequence`
+/// exists here: `clipboard_new` uses AUTOINCREMENT.
+fn clipboardIdsIssued(db: *Db) Error!?i64 {
+    const stmt = try db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'clipboard'");
+    defer _ = c.sqlite3_finalize(stmt);
+    if (!try db.nextRow(stmt)) return null;
+    return c.sqlite3_column_int64(stmt, 0);
 }
 
 /// Gives back the pages a rebuilt table freed: the file would otherwise
@@ -479,10 +516,12 @@ pub fn addClip(db: *Db, content: []const u8, now: i64, keep: u32) Error!void {
         );
     } else {
         _ = c.sqlite3_reset(existing_stmt);
-        try db.execArgs(
-            \\INSERT INTO clipboard (hash, content, created_at, last_copied, seq)
-            \\VALUES (?1, ?2, ?3, ?3, ?4)
-        , .{ hash, content, now, seq });
+        // `head` is cut by SQLite, as the migration and the fallback for
+        // rows without it cut it.
+        try db.execArgs(std.fmt.comptimePrint(
+            \\INSERT INTO clipboard (hash, created_at, last_copied, seq, bytes, head, content)
+            \\VALUES (?1, ?3, ?3, ?4, ?5, substr(?2, 1, {d}), ?2)
+        , .{head_chars}), .{ hash, content, now, seq, @as(i64, @intCast(content.len)) });
     }
     // What is past the newest `keep`, found through the recency index
     // (last_copied DESC, seq DESC).
@@ -531,7 +570,8 @@ pub const Clip = struct {
 };
 
 /// Characters of each entry `recentClips` loads: what a row shows and
-/// searches. The list loaded every entry whole, up to 500 of up to 1 MiB.
+/// searches. Stored apart (`head`): cutting it from `content` read every
+/// entry whole, up to 5,000 of up to 1 MiB, on each open of the list.
 pub const head_chars = 2000;
 
 /// Most recent first; the slice and strings live in `arena`.
@@ -543,8 +583,8 @@ pub fn recentClips(
     var list: std.ArrayList(Clip) = .empty;
     // Times have one-second resolution; `seq` breaks ties in copy/recopy order.
     const stmt = try db.prepare(
-        \\SELECT id, substr(content, 1, ?2), created_at, last_copied FROM clipboard
-        \\ORDER BY last_copied DESC, seq DESC LIMIT ?1
+        \\SELECT id, COALESCE(head, substr(content, 1, ?2)), created_at, last_copied
+        \\FROM clipboard ORDER BY last_copied DESC, seq DESC LIMIT ?1
     );
     defer _ = c.sqlite3_finalize(stmt);
     try db.bind(stmt, .{ limit, head_chars });
@@ -590,7 +630,7 @@ pub fn clipsContainingCancelable(
     const trimmed_needle = std.mem.trim(u8, folded_needle, " \t\r\n");
     const stmt = try db.prepare(
         \\SELECT id, content FROM clipboard
-        \\WHERE length(CAST(content AS BLOB)) > ?1
+        \\WHERE COALESCE(bytes, length(CAST(content AS BLOB))) > ?1
     );
     defer _ = c.sqlite3_finalize(stmt);
     try db.bind(stmt, .{std.math.cast(i64, scored_bytes) orelse std.math.maxInt(i64)});
@@ -1165,4 +1205,172 @@ test "trimClips and folded cancelable clipsContaining (MYP-740, 741, 775)" {
         error.Canceled,
         db.clipsContainingCancelable(arena.allocator(), "accion", 32, &cancel),
     );
+}
+
+/// Pages SQLite has fetched on `db` since the last call (cache hits and
+/// misses): what a query read, whether from memory or disk.
+fn pagesFetched(db: *Db) !i64 {
+    var total: i64 = 0;
+    for ([_]c_int{ c.SQLITE_DBSTATUS_CACHE_HIT, c.SQLITE_DBSTATUS_CACHE_MISS }) |op| {
+        var current: c_int = 0;
+        var highwater: c_int = 0;
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_status(db.handle, op, &current, &highwater, 1));
+        total += current;
+    }
+    return total;
+}
+
+test "the list and the long-entry search read the heads, not every entry whole" {
+    var db = try Db.open(Db.in_memory);
+    defer db.close();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    // 100 entries of 40 KB: 4 MB, about a thousand pages.
+    const entry_count = 100;
+    const entry = try allocator.alloc(u8, 40 << 10);
+    @memset(entry, 'a');
+    for (0..entry_count) |i| {
+        _ = std.fmt.printInt(entry[0..8], i, 10, .lower, .{ .width = 8, .fill = '0' });
+        try db.addClip(entry, @intCast(i), Db.clip_entries_max);
+    }
+    _ = try db.pagesFetched();
+    const clips = try db.recentClips(allocator, entry_count);
+    try std.testing.expectEqual(@as(usize, entry_count), clips.len);
+    try std.testing.expectEqual(@as(usize, head_chars), clips[0].head.len);
+    // A row's head and the start of its content fill about one page; the
+    // whole entry is eleven (measured: 103 pages, 1103 cutting the heads
+    // from content).
+    try std.testing.expect(try db.pagesFetched() < 3 * entry_count);
+    // No entry is longer than the bytes scored: none is read whole.
+    try std.testing.expectEqual(0, (try db.clipsContaining(allocator, "a", entry.len)).len);
+    try std.testing.expect(try db.pagesFetched() < 3 * entry_count);
+}
+
+test "a history from before the stored head and length migrates, content last" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try test_dir.path(&path_buf, "headless.db");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    // Two bytes a character, and text past the head.
+    var long: std.ArrayList(u8) = .empty;
+    for (0..head_chars + 10) |_| try long.appendSlice(allocator, "é");
+    try long.appendSlice(allocator, " quokka");
+    {
+        var raw_handle: ?*c.sqlite3 = null;
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path.ptr, &raw_handle));
+        var old: Db = .{ .handle = raw_handle.? };
+        defer old.close();
+        try old.exec(
+            \\CREATE TABLE clipboard (
+            \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\  hash INTEGER NOT NULL,
+            \\  content TEXT NOT NULL,
+            \\  created_at INTEGER NOT NULL,
+            \\  last_copied INTEGER NOT NULL,
+            \\  seq INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\CREATE INDEX clipboard_by_hash ON clipboard(hash);
+        );
+        try old.execArgs(
+            \\INSERT INTO clipboard (id, hash, content, created_at, last_copied, seq)
+            \\VALUES (4, ?1, ?2, 10, 10, 1), (6, ?3, 'short', 20, 20, 2)
+        , .{
+            @as(i64, @bitCast(std.hash.Wyhash.hash(0, long.items))),
+            long.items,
+            @as(i64, @bitCast(std.hash.Wyhash.hash(0, "short"))),
+        });
+    }
+
+    var db = try Db.open(path);
+    defer db.close();
+    try std.testing.expect(!(try db.migrateClipboard()));
+    // content is the last column.
+    try db.expectCount(
+        \\SELECT cid = (SELECT max(cid) FROM pragma_table_info('clipboard'))
+        \\FROM pragma_table_info('clipboard') WHERE name = 'content'
+    , 1);
+    // Every row has the head and length addClip would have stored.
+    try db.expectCount(std.fmt.comptimePrint(
+        \\SELECT count(*) FROM clipboard
+        \\WHERE head = substr(content, 1, {d}) AND bytes = length(CAST(content AS BLOB))
+    , .{head_chars}), 2);
+    const clips = try db.recentClips(allocator, 10);
+    try std.testing.expectEqual(@as(usize, 2), clips.len);
+    try std.testing.expectEqualStrings("short", clips[0].head);
+    try std.testing.expectEqual(@as(i64, 4), clips[1].id.rowid());
+    try std.testing.expectEqual(2 * head_chars, clips[1].head.len);
+    try std.testing.expectEqualStrings(long.items, (try db.clipContent(allocator, clips[1].id)).?);
+    const found = try db.clipsContaining(allocator, "quokka", head_chars);
+    try std.testing.expectEqualSlices(ClipId, &.{clips[1].id}, found);
+    // A recopy finds the migrated entry; a new one stores its head too.
+    try db.addClip(long.items, 30, 10);
+    try db.addClip("fresh", 31, 10);
+    try db.expectCount("SELECT count(*) FROM clipboard", 3);
+    try db.expectCount("SELECT count(*) FROM clipboard WHERE head IS NULL OR bytes IS NULL", 0);
+}
+
+test "a row an earlier version added, without head and length, still lists and is found" {
+    var db = try Db.open(Db.in_memory);
+    defer db.close();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const long = try allocator.alloc(u8, head_chars + " quokka".len);
+    @memset(long[0..head_chars], 'b');
+    @memcpy(long[head_chars..], " quokka");
+    // What an earlier version (still running, or run again) inserts.
+    try db.execArgs(
+        \\INSERT INTO clipboard (hash, content, created_at, last_copied, seq)
+        \\VALUES (1, ?1, 5, 5, 1)
+    , .{long});
+    const clips = try db.recentClips(allocator, 10);
+    try std.testing.expectEqual(@as(usize, 1), clips.len);
+    try std.testing.expectEqualStrings(long[0..head_chars], clips[0].head);
+    const found = try db.clipsContaining(allocator, "quokka", head_chars);
+    try std.testing.expectEqualSlices(ClipId, &.{clips[0].id}, found);
+}
+
+test "a rebuild keeps ids from being given again after the newest entry was deleted" {
+    var test_dir: os.TestDir = try .init();
+    defer test_dir.deinit();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try test_dir.path(&path_buf, "deleted_newest.db");
+    {
+        var raw_handle: ?*c.sqlite3 = null;
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path.ptr, &raw_handle));
+        var old: Db = .{ .handle = raw_handle.? };
+        defer old.close();
+        // The schema before the stored head; ids 1 to 3 given, 3 deleted.
+        try old.exec(
+            \\CREATE TABLE clipboard (
+            \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\  hash INTEGER NOT NULL,
+            \\  content TEXT NOT NULL,
+            \\  created_at INTEGER NOT NULL,
+            \\  last_copied INTEGER NOT NULL,
+            \\  seq INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\INSERT INTO clipboard (hash, content, created_at, last_copied, seq)
+            \\  VALUES (1, 'one', 1, 1, 1), (2, 'two', 2, 2, 2), (3, 'three', 3, 3, 3);
+            \\DELETE FROM clipboard WHERE id = 3;
+        );
+    }
+    var db = try Db.open(path);
+    defer db.close();
+    try std.testing.expect(try db.hasColumn("clipboard", "head"));
+    try db.addClip("four", 4, Db.clip_entries_max);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const clips = try db.recentClips(arena.allocator(), 10);
+    try std.testing.expectEqualStrings("four", clips[0].head);
+    try std.testing.expect(clips[0].id.rowid() > 3);
+
+    // A table with no AUTOINCREMENT mark at all (an empty one) still works.
+    try db.clearClips();
+    try db.addClip("five", 5, Db.clip_entries_max);
+    try std.testing.expect((try db.recentClips(arena.allocator(), 10))[0].id.rowid() > 4);
 }

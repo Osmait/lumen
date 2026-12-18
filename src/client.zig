@@ -172,7 +172,10 @@ fn storeCopy(
 ) noreturn {
     const head = encodeArguments(argv[1..]) orelse runFull(argv, envp);
     const copy_buffer = request[head.len..];
-    const copy_bytes = unix.readAll(0, copy_buffer, unix.deadline_ns_none) catch {
+    const copy_bytes = readCopy(0, copy_buffer, copy_wait_ns) catch |err| {
+        // An app that never closes the pipe would leave one of these
+        // processes behind per copy, for the rest of the session.
+        if (err == error.Timeout) _ = writeAll(2, "lumen: the copy did not arrive in time; not kept\n");
         linux.exit_group(1);
     };
     // A copy too large to keep is dropped here, as lumen-gtk would.
@@ -199,6 +202,15 @@ fn storeCopy(
     runFull(argv, envp);
 }
 
+/// Reads the copy on `fd` until end of input or `buffer` is full, waiting
+/// `wait_ns` at most in all.
+fn readCopy(fd: linux.fd_t, buffer: []u8, wait_ns: u64) unix.ReadError!usize {
+    return unix.readAll(fd, buffer, os.monotonicNs() + wait_ns);
+}
+
+/// How long `--clip-store` waits for the copy itself: generous, since an
+/// app may be slow to hand over a large one, but not forever.
+const copy_wait_ns = 30 * std.time.ns_per_s;
 /// How long `--clip-store` keeps trying a daemon too busy to take it.
 const busy_wait_ns = 10 * std.time.ns_per_s;
 /// The pause between those tries (each one tries for ~50 ms itself).
@@ -451,4 +463,26 @@ test "what goes over the socket" {
     try std.testing.expect(!passable(&.{ "--view", "ext" }));
     try std.testing.expect(!passable(&.{ "--install", "https://example.com/x.git" }));
     try std.testing.expectEqual(cli.Flag.clip_store, cli.parse("--clip-store").?);
+}
+
+test "a copy whose pipe never closes is given up, not waited for forever" {
+    var fds: [2]linux.fd_t = undefined;
+    try std.testing.expect(failed(linux.pipe2(&fds, .{ .CLOEXEC = true })) == null);
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    try std.testing.expect(writeAll(fds[1], "half a copy"));
+    var buffer: [64]u8 = undefined;
+    const start_ns = os.monotonicNs();
+    try std.testing.expectError(
+        error.Timeout,
+        readCopy(fds[0], &buffer, 50 * std.time.ns_per_ms),
+    );
+    try std.testing.expect(os.monotonicNs() - start_ns < std.time.ns_per_s);
+
+    // The rest arrives and the pipe closes in time: read up to the end.
+    try std.testing.expect(writeAll(fds[1], "the rest"));
+    _ = linux.close(fds[1]);
+    fds[1] = -1;
+    const copy_len = try readCopy(fds[0], &buffer, std.time.ns_per_s);
+    try std.testing.expectEqualStrings("the rest", buffer[0..copy_len]);
 }
